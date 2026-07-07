@@ -4467,6 +4467,7 @@ dependencies = [
     { name = "pathspec" },
     { name = "pendulum", marker = "python_full_version < '3.13'" },
     { name = "pluggy" },
+    { name = "prefect-azure" },
     { name = "prometheus-client" },
     { name = "pydantic" },
     { name = "pydantic-core" },
@@ -4676,6 +4677,7 @@ requires-dist = [
     { name = "pendulum", marker = "python_full_version < '3.13'", specifier = ">=3.1.0,<4" },
     { name = "pluggy", specifier = ">=1.6.0" },
     { name = "prefect-aws", marker = "extra == 'aws'", specifier = ">=0.5.8" },
+    { name = "prefect-azure", specifier = "==0.4.11" },
     { name = "prefect-azure", marker = "extra == 'azure'", specifier = ">=0.4.0" },
     { name = "prefect-bitbucket", marker = "extra == 'bitbucket'", specifier = ">=0.3.0" },
     { name = "prefect-dask", marker = "extra == 'dask'", specifier = ">=0.3.0" },
@@ -4825,7 +4827,7 @@ wheels = [
 
 [[package]]
 name = "prefect-azure"
-version = "0.4.13"
+version = "0.4.11"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiohttp" },
@@ -4836,9 +4838,9 @@ dependencies = [
     { name = "prefect-docker" },
     { name = "setuptools" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/a4/3e/5451d1ffdfd91af9b81fed528fabb2111c3a5b0f1aed43b813909a0a3cc2/prefect_azure-0.4.13.tar.gz", hash = "sha256:0e29a09d2e073d4a6e2b14889fc3f94978e1133300529cfd88ddabfcf481cc5b", size = 66701, upload-time = "2026-09-08T18:27:53.429Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/84/76/b62d9bc9c9d49674e00a819a4a8b7374729d5ce5bd4266f3c45c833ca226/prefect_azure-0.4.11.tar.gz", hash = "sha256:f510f89978f7c78411d39c0b6a075fa470e38424d0843b6d87035ee590f6fbe7", size = 63813, upload-time = "2026-06-05T19:38:08.341Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/de/2a/83a66d37044f63c7e5d9d634a1f50b9058327e494f8dca6e7c7c35f4a819/prefect_azure-0.4.13-py3-none-any.whl", hash = "sha256:fd32c2912884b8823c3c6d583a913cde850eceab62d761c5d2aa41d0aae1f0fa", size = 47068, upload-time = "2026-09-08T18:27:52.046Z" },
+    { url = "https://files.pythonhosted.org/packages/10/2e/a1430cde42d520e591af538c55fe521577ce765b17168bc61b169e1d948c/prefect_azure-0.4.11-py3-none-any.whl", hash = "sha256:a97e79bb741a00e5ddb99a79db0879773a7e524b827554d6ef6ea0e96b678881", size = 45073, upload-time = "2026-06-05T19:38:07Z" },
 ]
 
 [[package]]
