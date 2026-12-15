@@ -42,8 +42,11 @@ from prefect.server.schemas.states import (
     StateDetails,
     StateType,
 )
+from prefect.settings import temporary_settings
 from prefect.states import Cancelled, to_state_create
 from prefect.types._datetime import DateTime, now
+
+pytestmark = pytest.mark.clear_db
 
 
 @pytest.fixture(autouse=True)
@@ -173,6 +176,9 @@ async def test_flow_run_state_change_events_capture_order_on_short_gaps(
     start_of_test: DateTime,
     orchestration_parameters: Dict[str, Any],
 ):
+    # Ignore lifecycle events emitted while creating the flow/flow-run fixtures
+    AssertingEventsClient.reset()
+
     # send the pending state through orchestration so it is written to the DB
     pending_state: State = State(
         type=StateType.PENDING,
@@ -516,6 +522,53 @@ async def test_instrumenting_a_flow_with_tags(
     )
 
 
+async def test_instrumenting_a_flow_run_with_more_tags_than_an_event_can_relate(
+    session: AsyncSession,
+    flow: ORMFlow,
+    deployment: ORMDeployment,
+    flow_run: ORMFlowRun,
+    orchestration_parameters: dict[str, Any],
+):
+    """Regression test for https://github.com/PrefectHQ/prefect/issues/19064, where a
+    deployment with more tags than an event can relate failed every state change of
+    its flow runs."""
+    automation_id = uuid4()
+    deployment.tags = ["tag-a", "tag-b", "tag-c"]
+    flow_run.tags = ["tag-a", "tag-b", "tag-c", "tag-d"]
+    flow_run.deployment_id = deployment.id
+    flow_run.created_by = CreatedBy(
+        id=automation_id, type="AUTOMATION", display_value="I'm Triggered"
+    )
+    session.add_all([flow_run, deployment])
+    await session.commit()
+
+    transition = (StateType.PENDING, StateType.RUNNING)
+    context = FlowOrchestrationContext(
+        initial_state=State(type=transition[0]),
+        proposed_state=State(type=transition[1]),
+        run=flow_run,
+        session=session,
+        parameters=orchestration_parameters,
+    )
+
+    with temporary_settings(updates={"server.events.maximum_related_resources": 5}):
+        async with InstrumentFlowRunStateTransitions(context, *transition):
+            await context.validate_proposed_state()
+    await session.commit()
+
+    assert AssertingEventsClient.last
+    (event,) = AssertingEventsClient.last.events
+
+    # the tags that do not fit are left out, and the run's other resources stay
+    assert [(related.role, related.id) for related in event.related] == [
+        ("flow", f"prefect.flow.{flow.id}"),
+        ("deployment", f"prefect.deployment.{deployment.id}"),
+        ("tag", "prefect.tag.tag-a"),
+        ("tag", "prefect.tag.tag-b"),
+        ("creator", f"prefect.automation.{automation_id}"),
+    ]
+
+
 @pytest.fixture
 async def work_queue(session: AsyncSession):
     work_queue = await create_work_queue(
@@ -604,6 +657,9 @@ async def test_does_nothing_for_task_transitions(
         run=task_run,
         session=session,
     )
+
+    # Ignore lifecycle events emitted while creating the run's fixtures
+    AssertingEventsClient.reset()
 
     async with InstrumentFlowRunStateTransitions(context, *transition):
         await context.validate_proposed_state()
@@ -695,6 +751,9 @@ async def test_does_nothing_for_aborted_transitions(
         UglyRule,
     ]
 
+    # Ignore lifecycle events emitted while creating the run's fixtures
+    AssertingEventsClient.reset()
+
     async with AsyncExitStack() as stack:
         for rule in ugly_policy:
             context = await stack.enter_async_context(rule(context, *transition))
@@ -736,6 +795,9 @@ async def test_does_nothing_for_delayed_transitions(
         InstrumentFlowRunStateTransitions,
         ProcrastinatingRule,
     ]
+
+    # Ignore lifecycle events emitted while creating the run's fixtures
+    AssertingEventsClient.reset()
 
     async with AsyncExitStack() as stack:
         for rule in Procrastinating_policy:

@@ -6,7 +6,8 @@ import docker
 from pydantic import Field
 
 from prefect.blocks.core import Block
-from prefect.logging import get_run_logger
+from prefect.exceptions import MissingContextError
+from prefect.logging import get_logger, get_run_logger
 
 
 class _ContextManageableDockerClient(docker.DockerClient):
@@ -57,7 +58,7 @@ class DockerHost(Block):
     """
 
     _block_type_name = "Docker Host"
-    _logo_url = "https://cdn.sanity.io/images/3ugk85nk/production/14a315b79990200db7341e42553e23650b34bb96-250x250.png"  # noqa
+    _logo_url = "https://raw.githubusercontent.com/PrefectHQ/prefect/420d0d6a78bb6df1fc18bcf188fdad43c1d22ea9/assets/block-logos/docker.png"  # noqa
     _description = "Store settings for interacting with a Docker host."
 
     base_url: Optional[str] = Field(
@@ -90,7 +91,10 @@ class DockerHost(Block):
         Returns:
             A Docker Client.
         """
-        logger = get_run_logger()
+        try:
+            logger = get_run_logger()
+        except MissingContextError:
+            logger = get_logger("prefect.docker")
         client_kwargs = {
             "version": self.version,
             "timeout": self.timeout,

@@ -73,7 +73,6 @@
   const prefectApi = usePrefectApi()
   const serverSettings = await prefectApi.admin.getSettings()
   const showPromotionalContent = computed(() => serverSettings.server.ui.show_promotional_content)
-
   // Cache to localStorage for use in error toasts
   localStorage.setItem('prefect-show-promotional-content', String(showPromotionalContent.value))
   const flowRunsCountAllSubscription = useSubscription(api.flowRuns.getFlowRunsCount, [{}])

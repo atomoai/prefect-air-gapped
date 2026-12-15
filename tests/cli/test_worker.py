@@ -2,7 +2,10 @@ import os
 import signal
 import sys
 import tempfile
+import threading
+import uuid
 from pathlib import Path
+from typing import Any
 from unittest.mock import ANY, AsyncMock, MagicMock
 
 import anyio
@@ -11,14 +14,16 @@ import pytest
 import readchar
 import respx
 import uv
-from typer import Exit
+import uvicorn
 
-import prefect
+from prefect._internal.server_maintenance import reset_maintenance_backoff
 from prefect.client.orchestration import PrefectClient
 from prefect.client.schemas.actions import WorkPoolCreate
 from prefect.settings import (
     PREFECT_API_URL,
+    PREFECT_CLIENT_RETRY_JITTER_FACTOR,
     PREFECT_WORKER_PREFETCH_SECONDS,
+    PREFECT_WORKER_WEBSERVER_PORT,
     get_current_settings,
     temporary_settings,
 )
@@ -26,6 +31,8 @@ from prefect.testing.cli import invoke_and_assert
 from prefect.utilities.asyncutils import run_sync_in_worker_thread
 from prefect.utilities.processutils import open_process
 from prefect.workers.base import BaseJobConfiguration, BaseWorker
+
+pytestmark = [pytest.mark.usefixtures("asserting_events_worker"), pytest.mark.clear_db]
 
 
 class MockKubernetesWorker(BaseWorker):
@@ -38,7 +45,7 @@ class MockKubernetesWorker(BaseWorker):
 
 @pytest.fixture
 def interactive_console(monkeypatch):
-    monkeypatch.setattr("prefect.cli.worker.is_interactive", lambda: True)
+    monkeypatch.setattr("prefect.cli._app.is_interactive", lambda: True)
 
     # `readchar` does not like the fake stdin provided by typer isolation so we provide
     # a version that does not require a fd to be attached
@@ -47,7 +54,7 @@ def interactive_console(monkeypatch):
         position = sys.stdin.tell()
         if not sys.stdin.read():
             print("TEST ERROR: CLI is attempting to read input but stdin is empty.")
-            raise Exit(-2)
+            raise SystemExit(-2)
         else:
             sys.stdin.seek(position)
         return sys.stdin.read(1)
@@ -94,7 +101,11 @@ def mock_worker(monkeypatch):
     mock_worker_start = AsyncMock()
     mock_worker = MagicMock()
     mock_worker.return_value.start = mock_worker_start
-    monkeypatch.setattr(prefect.cli.worker, "lookup_type", lambda x, y: mock_worker)
+    import prefect.cli._worker_utils
+
+    monkeypatch.setattr(
+        prefect.cli._worker_utils, "lookup_type", lambda x, y: mock_worker
+    )
     return mock_worker
 
 
@@ -188,6 +199,171 @@ async def test_start_worker_creates_work_pool_with_base_config(
     }
 
 
+@pytest.fixture
+def unreachable_api(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def raise_connect_error(*args: object, **kwargs: object) -> None:
+        raise httpx.ConnectError("All connection attempts failed")
+
+    monkeypatch.setattr(PrefectClient, "read_work_pool", raise_connect_error)
+    monkeypatch.setattr(PrefectClient, "read_work_queues", raise_connect_error)
+
+
+@pytest.mark.usefixtures("use_hosted_api_server", "unreachable_api")
+def test_start_worker_when_api_is_unreachable(mock_worker: MagicMock):
+    invoke_and_assert(
+        command=[
+            "worker",
+            "start",
+            "-p",
+            "test-work-pool",
+            "-t",
+            "process",
+            "--run-once",
+        ],
+        expected_code=0,
+    )
+    mock_worker.return_value.start.assert_awaited_once_with(
+        run_once=True, with_healthcheck=False, printer=ANY
+    )
+
+
+@pytest.mark.usefixtures("use_hosted_api_server")
+def test_start_worker_healthcheck_answers_while_pool_check_waits_out_maintenance(
+    mock_worker: MagicMock,
+    process_work_pool,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    unused_tcp_port: int,
+):
+    healthcheck_created = threading.Event()
+    healthcheck_serving = threading.Event()
+    original_init = uvicorn.Server.__init__
+    original_startup = uvicorn.Server.startup
+
+    def init(self: uvicorn.Server, *args: Any, **kwargs: Any) -> None:
+        original_init(self, *args, **kwargs)
+        healthcheck_created.set()
+
+    async def startup(self: uvicorn.Server, *args: Any, **kwargs: Any) -> None:
+        await original_startup(self, *args, **kwargs)
+        healthcheck_serving.set()
+
+    monkeypatch.setattr(uvicorn.Server, "__init__", init)
+    monkeypatch.setattr(uvicorn.Server, "startup", startup)
+
+    health_during_maintenance: list[int | str] = []
+    original_sleep = anyio.sleep
+
+    async def sleep(delay: float) -> None:
+        if delay != 600:
+            await original_sleep(delay)
+            return
+        # Waiting out maintenance: check the healthcheck instead of sleeping.
+        if not healthcheck_created.is_set():
+            health_during_maintenance.append("healthcheck not created")
+            return
+        if not await anyio.to_thread.run_sync(healthcheck_serving.wait, 30):
+            health_during_maintenance.append("healthcheck did not start")
+            return
+        async with httpx.AsyncClient() as http:
+            response = await http.get(f"http://localhost:{unused_tcp_port}/health")
+        health_during_maintenance.append(response.status_code)
+
+    monkeypatch.setattr("anyio.sleep", sleep)
+
+    def in_maintenance_once(request: httpx.Request) -> httpx.Response | httpx.Request:
+        if work_pool_route.call_count == 0:
+            return httpx.Response(
+                503, headers={"Prefect-Maintenance": "true", "Retry-After": "600"}
+            )
+        return request
+
+    work_pool_route = respx_mock.get(
+        path__regex=rf"/work_pools/{process_work_pool.name}$"
+    ).mock(side_effect=in_maintenance_once)
+    respx_mock.route().pass_through()
+
+    try:
+        with temporary_settings(
+            {
+                PREFECT_CLIENT_RETRY_JITTER_FACTOR: 0,
+                PREFECT_WORKER_WEBSERVER_PORT: unused_tcp_port,
+            }
+        ):
+            invoke_and_assert(
+                command=[
+                    "worker",
+                    "start",
+                    "-p",
+                    process_work_pool.name,
+                    "-t",
+                    "process",
+                    "--run-once",
+                    "--with-healthcheck",
+                ],
+                expected_code=0,
+            )
+    finally:
+        reset_maintenance_backoff()
+
+    assert health_during_maintenance == [200]
+    mock_worker.return_value.start.assert_awaited_once_with(
+        run_once=True, with_healthcheck=False, printer=ANY
+    )
+
+
+@pytest.mark.parametrize(
+    ("status_code", "should_recommend_type"),
+    [
+        pytest.param(None, True, id="transport-error"),
+        pytest.param(503, True, id="server-error"),
+        pytest.param(401, False, id="authentication-error"),
+        pytest.param(403, False, id="authorization-error"),
+    ],
+)
+@pytest.mark.usefixtures("use_hosted_api_server")
+def test_start_worker_without_type_when_api_request_fails(
+    monkeypatch: pytest.MonkeyPatch,
+    status_code: int | None,
+    should_recommend_type: bool,
+):
+    request = httpx.Request("GET", "https://api.prefect.io/work_pools/test-work-pool")
+    api_error: httpx.HTTPError
+    if status_code is None:
+        api_error = httpx.ConnectError(
+            "All connection attempts failed", request=request
+        )
+    else:
+        message = {
+            401: "Unauthorized",
+            403: "Forbidden",
+            503: "Service unavailable",
+        }[status_code]
+        api_error = httpx.HTTPStatusError(
+            message,
+            request=request,
+            response=httpx.Response(status_code, request=request),
+        )
+
+    async def raise_api_error(*args: object, **kwargs: object) -> None:
+        raise api_error
+
+    monkeypatch.setattr(PrefectClient, "read_work_pool", raise_api_error)
+    monkeypatch.setattr(PrefectClient, "read_work_queues", raise_api_error)
+
+    invoke_and_assert(
+        command=["worker", "start", "-p", "test-work-pool", "--run-once"],
+        expected_code=1,
+        expected_output_contains=[
+            str(api_error),
+            *(["Provide a worker type with '--type'"] if should_recommend_type else []),
+        ],
+        expected_output_does_not_contain=(
+            None if should_recommend_type else "Provide a worker type with '--type'"
+        ),
+    )
+
+
 @pytest.mark.usefixtures("use_hosted_api_server")
 def test_start_worker_with_work_queue_names(mock_worker, process_work_pool):
     invoke_and_assert(
@@ -212,6 +388,7 @@ def test_start_worker_with_work_queue_names(mock_worker, process_work_pool):
         limit=None,
         heartbeat_interval_seconds=30,
         base_job_template=None,
+        create_pool_if_not_found=True,
     )
     mock_worker.return_value.start.assert_awaited_once_with(
         run_once=True, with_healthcheck=False, printer=ANY
@@ -258,6 +435,7 @@ def test_start_worker_with_specified_work_queues_paused(mock_worker, process_wor
         limit=None,
         heartbeat_interval_seconds=30,
         base_job_template=None,
+        create_pool_if_not_found=True,
     )
     mock_worker.return_value.start.assert_awaited_once_with(
         run_once=True, with_healthcheck=False, printer=ANY
@@ -296,6 +474,7 @@ def test_start_worker_with_all_work_queues_paused(mock_worker, process_work_pool
         limit=None,
         heartbeat_interval_seconds=30,
         base_job_template=None,
+        create_pool_if_not_found=True,
     )
     mock_worker.return_value.start.assert_awaited_once_with(
         run_once=True, with_healthcheck=False, printer=ANY
@@ -326,6 +505,7 @@ def test_start_worker_with_prefetch_seconds(mock_worker):
         limit=None,
         heartbeat_interval_seconds=30,
         base_job_template=None,
+        create_pool_if_not_found=True,
     )
     mock_worker.return_value.start.assert_awaited_once_with(
         run_once=True, with_healthcheck=False, printer=ANY
@@ -355,6 +535,7 @@ def test_start_worker_with_prefetch_seconds_from_setting_by_default(mock_worker)
         limit=None,
         heartbeat_interval_seconds=30,
         base_job_template=None,
+        create_pool_if_not_found=True,
     )
     mock_worker.return_value.start.assert_awaited_once_with(
         run_once=True, with_healthcheck=False, printer=ANY
@@ -385,6 +566,65 @@ def test_start_worker_with_limit(mock_worker):
         limit=5,
         heartbeat_interval_seconds=30,
         base_job_template=None,
+        create_pool_if_not_found=True,
+    )
+    mock_worker.return_value.start.assert_awaited_once_with(
+        run_once=True, with_healthcheck=False, printer=ANY
+    )
+
+
+@pytest.mark.usefixtures("use_hosted_api_server")
+def test_start_worker_create_pool_if_not_found_default(mock_worker):
+    """Omitting the flag passes create_pool_if_not_found=True (the default)."""
+    invoke_and_assert(
+        command=[
+            "worker",
+            "start",
+            "-p",
+            "test",
+            "--run-once",
+            "-t",
+            "process",
+        ],
+        expected_code=0,
+    )
+    mock_worker.assert_called_once_with(
+        name=None,
+        work_pool_name="test",
+        work_queues=None,
+        prefetch_seconds=ANY,
+        limit=None,
+        heartbeat_interval_seconds=30,
+        base_job_template=None,
+        create_pool_if_not_found=True,
+    )
+
+
+@pytest.mark.usefixtures("use_hosted_api_server")
+def test_start_worker_no_create_pool_if_not_found(mock_worker):
+    """--no-create-pool-if-not-found passes create_pool_if_not_found=False to the worker."""
+    invoke_and_assert(
+        command=[
+            "worker",
+            "start",
+            "-p",
+            "test",
+            "--run-once",
+            "-t",
+            "process",
+            "--no-create-pool-if-not-found",
+        ],
+        expected_code=0,
+    )
+    mock_worker.assert_called_once_with(
+        name=None,
+        work_pool_name="test",
+        work_queues=None,
+        prefetch_seconds=ANY,
+        limit=None,
+        heartbeat_interval_seconds=30,
+        base_job_template=None,
+        create_pool_if_not_found=False,
     )
     mock_worker.return_value.start.assert_awaited_once_with(
         run_once=True, with_healthcheck=False, printer=ANY
@@ -493,7 +733,7 @@ async def test_worker_does_not_run_with_push_pool(push_work_pool):
             ),
             (
                 "Workers are not required for push work pools. "
-                "See https://docs.prefect.io/latest/deploy/infrastructure-examples/serverless "
+                "See https://www.prefect.io/docs/latest/deploy/infrastructure-examples/serverless "
                 "for more details."
             ),
         ],
@@ -565,13 +805,15 @@ class TestInstallPolicyOption:
     async def test_install_policy_if_not_present(
         self, kubernetes_work_pool, monkeypatch
     ):
+        import prefect.cli._worker_utils
+
         run_process_mock = AsyncMock()
         lookup_type_mock = MagicMock()
         lookup_type_mock.side_effect = [KeyError, MockKubernetesWorker]
         monkeypatch.setattr(
             "prefect.utilities.processutils.run_process", run_process_mock
         )
-        monkeypatch.setattr("prefect.cli.worker.lookup_type", lookup_type_mock)
+        monkeypatch.setattr(prefect.cli._worker_utils, "lookup_type", lookup_type_mock)
         await run_sync_in_worker_thread(
             invoke_and_assert,
             command=[
@@ -598,13 +840,15 @@ class TestInstallPolicyOption:
 
     @pytest.mark.usefixtures("interactive_console")
     async def test_install_policy_prompt(self, kubernetes_work_pool, monkeypatch):
+        import prefect.cli._worker_utils
+
         run_process_mock = AsyncMock()
         lookup_type_mock = MagicMock()
         lookup_type_mock.side_effect = [KeyError, MockKubernetesWorker]
         monkeypatch.setattr(
             "prefect.utilities.processutils.run_process", run_process_mock
         )
-        monkeypatch.setattr("prefect.cli.worker.lookup_type", lookup_type_mock)
+        monkeypatch.setattr(prefect.cli._worker_utils, "lookup_type", lookup_type_mock)
         await run_sync_in_worker_thread(
             invoke_and_assert,
             command=[
@@ -634,13 +878,15 @@ class TestInstallPolicyOption:
 
     @pytest.mark.usefixtures("interactive_console")
     async def test_install_policy_prompt_decline(self, monkeypatch, prefect_client):
+        import prefect.cli._worker_utils
+
         run_process_mock = AsyncMock()
         lookup_type_mock = MagicMock()
         lookup_type_mock.side_effect = [KeyError, MockKubernetesWorker]
         monkeypatch.setattr(
             "prefect.utilities.processutils.run_process", run_process_mock
         )
-        monkeypatch.setattr("prefect.cli.worker.lookup_type", lookup_type_mock)
+        monkeypatch.setattr(prefect.cli._worker_utils, "lookup_type", lookup_type_mock)
         kubernetes_work_pool = await prefect_client.create_work_pool(
             work_pool=WorkPoolCreate(name="test-k8s-work-pool", type="kubernetes")
         )
@@ -670,13 +916,15 @@ class TestInstallPolicyOption:
     async def test_install_policy_if_not_present_overrides_prompt(
         self, kubernetes_work_pool, monkeypatch
     ):
+        import prefect.cli._worker_utils
+
         run_process_mock = AsyncMock()
         lookup_type_mock = MagicMock()
         lookup_type_mock.side_effect = [KeyError, MockKubernetesWorker]
         monkeypatch.setattr(
             "prefect.utilities.processutils.run_process", run_process_mock
         )
-        monkeypatch.setattr("prefect.cli.worker.lookup_type", lookup_type_mock)
+        monkeypatch.setattr(prefect.cli._worker_utils, "lookup_type", lookup_type_mock)
         await run_sync_in_worker_thread(
             invoke_and_assert,
             command=[
@@ -703,13 +951,15 @@ class TestInstallPolicyOption:
 
     @pytest.mark.usefixtures("interactive_console")
     async def test_install_policy_always(self, kubernetes_work_pool, monkeypatch):
+        import prefect.cli._worker_utils
+
         run_process_mock = AsyncMock()
         lookup_type_mock = MagicMock()
         lookup_type_mock.return_value = MockKubernetesWorker
         monkeypatch.setattr(
             "prefect.utilities.processutils.run_process", run_process_mock
         )
-        monkeypatch.setattr("prefect.cli.worker.lookup_type", lookup_type_mock)
+        monkeypatch.setattr(prefect.cli._worker_utils, "lookup_type", lookup_type_mock)
         await run_sync_in_worker_thread(
             invoke_and_assert,
             command=[
@@ -736,6 +986,8 @@ class TestInstallPolicyOption:
 
     @pytest.mark.usefixtures("interactive_console")
     async def test_install_policy_never(self, monkeypatch, prefect_client):
+        import prefect.cli._worker_utils
+
         kubernetes_work_pool = await prefect_client.create_work_pool(
             work_pool=WorkPoolCreate(name="test-k8s-work-pool", type="kubernetes")
         )
@@ -746,7 +998,7 @@ class TestInstallPolicyOption:
         monkeypatch.setattr(
             "prefect.utilities.processutils.run_process", run_process_mock
         )
-        monkeypatch.setattr("prefect.cli.worker.lookup_type", lookup_type_mock)
+        monkeypatch.setattr(prefect.cli._worker_utils, "lookup_type", lookup_type_mock)
         await run_sync_in_worker_thread(
             invoke_and_assert,
             command=[
@@ -768,26 +1020,67 @@ class TestInstallPolicyOption:
 
         run_process_mock.assert_not_called()
 
-        def test_start_with_prefect_agent_type(worker_type):
-            invoke_and_assert(
-                command=[
-                    "worker",
-                    "start",
-                    "--run-once",
-                    "-p",
-                    "test-work-pool",
-                    "-n",
-                    "test-worker",
-                    "-t",
-                    "prefect-agent",
-                ],
-                expected_code=1,
-                expected_output_contains=(
-                    "'prefect-agent' typed work pools work with Prefect Agents instead"
-                    " of Workers. Please use the 'prefect agent start' to start a"
-                    " Prefect Agent."
-                ),
-            )
+
+async def test_start_with_prefect_agent_type_pool(prefect_client: PrefectClient):
+    work_pool = await prefect_client.create_work_pool(
+        work_pool=WorkPoolCreate(
+            name=f"test-agent-pool-{uuid.uuid4()}", type="prefect-agent"
+        )
+    )
+
+    await run_sync_in_worker_thread(
+        invoke_and_assert,
+        command=[
+            "worker",
+            "start",
+            "--run-once",
+            "-p",
+            work_pool.name,
+            "-n",
+            "test-worker",
+        ],
+        expected_code=1,
+        expected_output_contains=[
+            "Workers cannot poll 'prefect-agent' typed work pools, and Prefect"
+            " Agents were removed in Prefect 3.",
+            "prefect work-pool create '<WORK POOL NAME>' --type process",
+            "https://www.prefect.io/docs/v3/how-to-guides/migrate/upgrade-agents-to-workers",
+        ],
+        expected_output_does_not_contain="prefect agent start",
+    )
+
+
+async def test_start_with_explicit_prefect_agent_type(prefect_client: PrefectClient):
+    work_pool = await prefect_client.create_work_pool(
+        work_pool=WorkPoolCreate(
+            name=f"test-process-pool-{uuid.uuid4()}", type="process"
+        )
+    )
+
+    await run_sync_in_worker_thread(
+        invoke_and_assert,
+        command=[
+            "worker",
+            "start",
+            "--run-once",
+            "-p",
+            work_pool.name,
+            "-n",
+            "test-worker",
+            "-t",
+            "prefect-agent",
+        ],
+        expected_code=1,
+        expected_output_contains=[
+            "'prefect-agent' is not a worker type; Prefect Agents were removed in"
+            " Prefect 3.",
+            "Remove `--type` to use the work pool's type",
+        ],
+        expected_output_does_not_contain=[
+            "prefect agent start",
+            "Workers cannot poll 'prefect-agent' typed work pools",
+        ],
+    )
 
 
 POLL_INTERVAL = 0.5

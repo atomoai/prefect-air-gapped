@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any, Callable, Optional, Union
 from pydantic import BaseModel
 from typing_extensions import ParamSpec, TypeAlias, TypeVar
 
-from prefect.types._datetime import now
+from prefect.types._datetime import _pendulum_call, now
 from prefect.utilities.callables import get_call_parameters
 from prefect.utilities.importtools import (
     AliasedModuleDefinition,
@@ -91,13 +91,21 @@ def generate_deprecation_message(
         if sys.version_info >= (3, 13):
             from whenever import PlainDateTime
 
+            _pdt_from_dt = (
+                PlainDateTime
+                if hasattr(PlainDateTime, "to_stdlib")
+                else PlainDateTime.from_py_datetime
+            )
+            # PlainDateTime requires a naive datetime; the warning only renders
+            # month and year, so any tzinfo on start_date is dropped.
+            _dt = _pdt_from_dt(start_date.replace(tzinfo=None)).add(months=6)
             end_date = (
-                PlainDateTime.from_py_datetime(start_date).add(months=6).py_datetime()
+                _dt.to_stdlib() if hasattr(_dt, "to_stdlib") else _dt.py_datetime()
             )
         else:
             import pendulum
 
-            end_date = pendulum.instance(start_date).add(months=6)
+            end_date = _pendulum_call(pendulum.instance(start_date), "add", months=6)
 
     if when:
         when = " when " + when

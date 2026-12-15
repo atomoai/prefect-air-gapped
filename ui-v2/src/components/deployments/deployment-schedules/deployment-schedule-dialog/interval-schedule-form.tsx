@@ -1,4 +1,6 @@
 import { zodResolver } from "@hookform/resolvers/zod";
+import { format, set } from "date-fns";
+import { fromZonedTime, toZonedTime } from "date-fns-tz";
 import { useEffect } from "react";
 import { useForm } from "react-hook-form";
 import { toast } from "sonner";
@@ -21,6 +23,7 @@ import {
 } from "@/components/ui/form";
 import { Icon } from "@/components/ui/icons";
 import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import {
 	Popover,
 	PopoverContent,
@@ -35,8 +38,10 @@ import {
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { TimezoneSelect } from "@/components/ui/timezone-select";
-import { cn } from "@/utils";
+import { cn, intervalToSeconds } from "@/utils";
 import { formatDate } from "@/utils/date";
+import { ScheduleParameterOverridesFormSection } from "./schedule-parameter-overrides-form-section";
+import type { ScheduleParameterOverrides } from "./use-schedule-parameter-overrides";
 
 const INTERVALS = [
 	{ label: "Seconds", value: "seconds" },
@@ -54,42 +59,67 @@ const INTERVAL_SECONDS = {
 } satisfies Record<Intervals, number>;
 
 const parseIntervalToTime = (
-	interval: number,
+	interval: number | string,
 ): { interval_value: number; interval_time: Intervals } => {
-	let remainingSeconds = interval;
+	const intervalSeconds = intervalToSeconds(interval);
+	let remainingSeconds = intervalSeconds;
 
-	const days = Math.floor(interval / INTERVAL_SECONDS.days);
+	const days = Math.floor(intervalSeconds / INTERVAL_SECONDS.days);
 	remainingSeconds %= INTERVAL_SECONDS.days;
 	if (remainingSeconds === 0) {
 		return { interval_value: days, interval_time: "days" } as const;
 	}
 
-	const hours = Math.floor(interval / INTERVAL_SECONDS.hours);
+	const hours = Math.floor(intervalSeconds / INTERVAL_SECONDS.hours);
 	remainingSeconds %= INTERVAL_SECONDS.hours;
 	if (remainingSeconds === 0) {
 		return { interval_value: hours, interval_time: "hours" } as const;
 	}
 
-	const minutes = Math.floor(interval / INTERVAL_SECONDS.minutes);
+	const minutes = Math.floor(intervalSeconds / INTERVAL_SECONDS.minutes);
 	remainingSeconds %= INTERVAL_SECONDS.minutes;
 	if (remainingSeconds === 0) {
 		return { interval_value: minutes, interval_time: "minutes" } as const;
 	}
 
 	return {
-		interval_value: remainingSeconds,
+		interval_value: intervalSeconds,
 		interval_time: "seconds",
 	} as const;
 };
+
+const TIME_INPUT_FORMAT = "HH:mm";
+
+/** Applies the time of day from an `<input type="time">` value to a date */
+const setTimeOfDay = (date: Date, time: string): Date => {
+	const [hours, minutes] = time.split(":").map(Number);
+	if (Number.isNaN(hours) || Number.isNaN(minutes)) {
+		return date;
+	}
+
+	return set(date, { hours, minutes, seconds: 0, milliseconds: 0 });
+};
+
+/** Applies the day of a calendar selection while keeping the current time of day */
+const setDayOfMonth = (date: Date, day: Date): Date =>
+	set(day, {
+		hours: date.getHours(),
+		minutes: date.getMinutes(),
+		seconds: date.getSeconds(),
+		milliseconds: date.getMilliseconds(),
+	});
 
 const formSchema = z.object({
 	active: z.boolean(),
 	schedule: z.object({
 		/** Coerce to solve common issue of transforming a string number to a number type */
-		interval_value: z.number().or(z.string()).pipe(z.coerce.number()),
+		interval_value: z
+			.number()
+			.or(z.string())
+			.pipe(z.coerce.number<string | number>()),
 		interval_time: z.enum(["seconds", "minutes", "hours", "days"]),
 		anchor_date: z.date(),
-		timezone: z.string().default("Etc/UTC"),
+		timezone: z.string().default("UTC"),
 	}),
 });
 type FormSchema = z.infer<typeof formSchema>;
@@ -99,8 +129,8 @@ const DEFAULT_VALUES: FormSchema = {
 	schedule: {
 		interval_value: 60,
 		interval_time: "minutes",
-		anchor_date: new Date(),
-		timezone: "Etc/UTC",
+		anchor_date: toZonedTime(new Date(), "UTC"),
+		timezone: "UTC",
 	},
 };
 
@@ -110,12 +140,14 @@ export type IntervalScheduleFormProps = {
 	scheduleToEdit?: DeploymentSchedule;
 	/** Callback after hitting Save or Update */
 	onSubmit: () => void;
+	parameterOverrides?: ScheduleParameterOverrides;
 };
 
 export const IntervalScheduleForm = ({
 	deployment_id,
 	scheduleToEdit,
 	onSubmit,
+	parameterOverrides,
 }: IntervalScheduleFormProps) => {
 	const { createDeploymentSchedule, isPending: createPending } =
 		useCreateDeploymentSchedule();
@@ -134,13 +166,17 @@ export const IntervalScheduleForm = ({
 			if ("interval" in schedule) {
 				const { interval, anchor_date, timezone } = schedule;
 				const { interval_value, interval_time } = parseIntervalToTime(interval);
+				const scheduleTimezone = timezone ?? "UTC";
 				form.reset({
 					active,
 					schedule: {
 						interval_value,
 						interval_time,
-						anchor_date: anchor_date ? new Date(anchor_date) : new Date(),
-						timezone: timezone ?? "Etc/UTC",
+						anchor_date: toZonedTime(
+							anchor_date ? new Date(anchor_date) : new Date(),
+							scheduleTimezone,
+						),
+						timezone: scheduleTimezone,
 					},
 				});
 			}
@@ -149,7 +185,17 @@ export const IntervalScheduleForm = ({
 		}
 	}, [form, scheduleToEdit]);
 
-	const handleSave = (values: FormSchema) => {
+	const handleSave = async (values: FormSchema) => {
+		if (parameterOverrides && !(await parameterOverrides.validate())) {
+			return;
+		}
+
+		/** The anchor date holds the wall clock time of the selected timezone */
+		const anchorDate = fromZonedTime(
+			values.schedule.anchor_date,
+			values.schedule.timezone,
+		).toISOString();
+
 		const onSettled = () => {
 			form.reset(DEFAULT_VALUES);
 			onSubmit();
@@ -160,12 +206,13 @@ export const IntervalScheduleForm = ({
 				{
 					deployment_id,
 					schedule_id: scheduleToEdit.id,
+					parameters: parameterOverrides?.values,
 					active: values.active,
 					schedule: {
 						interval:
 							values.schedule.interval_value *
 							INTERVAL_SECONDS[values.schedule.interval_time],
-						anchor_date: values.schedule.anchor_date.toISOString(),
+						anchor_date: anchorDate,
 						timezone: values.schedule.timezone,
 					},
 				},
@@ -186,12 +233,13 @@ export const IntervalScheduleForm = ({
 			createDeploymentSchedule(
 				{
 					deployment_id,
+					parameters: parameterOverrides?.values,
 					active: values.active,
 					schedule: {
 						interval:
 							values.schedule.interval_value *
 							INTERVAL_SECONDS[values.schedule.interval_time],
-						anchor_date: values.schedule.anchor_date.toISOString(),
+						anchor_date: anchorDate,
 						timezone: values.schedule.timezone,
 					},
 				},
@@ -258,13 +306,13 @@ export const IntervalScheduleForm = ({
 							control={form.control}
 							name="schedule.interval_time"
 							render={({ field }) => {
-								// nb: There's a select bug with shadcn that resets the value to "". For now, just have the users re-enter time interval
 								return (
 									<FormItem>
 										<FormLabel>Interval</FormLabel>
 										<Select
-											onValueChange={field.onChange}
-											defaultValue={field.value}
+											onValueChange={(value) => {
+												if (value) field.onChange(value);
+											}}
 											value={field.value}
 										>
 											<FormControl>
@@ -315,8 +363,26 @@ export const IntervalScheduleForm = ({
 										<Calendar
 											mode="single"
 											selected={field.value}
-											onSelect={field.onChange}
+											onSelect={(day) => {
+												if (day) {
+													field.onChange(setDayOfMonth(field.value, day));
+												}
+											}}
 										/>
+										<div className="flex flex-col gap-2 border-t p-3">
+											<Label htmlFor="anchor-time">Time</Label>
+											<Input
+												id="anchor-time"
+												type="time"
+												step={60}
+												value={format(field.value, TIME_INPUT_FORMAT)}
+												onChange={(e) =>
+													field.onChange(
+														setTimeOfDay(field.value, e.target.value),
+													)
+												}
+											/>
+										</div>
 									</PopoverContent>
 								</Popover>
 								<FormMessage />
@@ -341,11 +407,20 @@ export const IntervalScheduleForm = ({
 					/>
 				</div>
 
+				{parameterOverrides && (
+					<ScheduleParameterOverridesFormSection {...parameterOverrides} />
+				)}
+
 				<DialogFooter>
 					<DialogTrigger asChild>
 						<Button variant="outline">Close</Button>
 					</DialogTrigger>
-					<Button type="submit" loading={createPending || updatePending}>
+					<Button
+						type="submit"
+						loading={
+							createPending || updatePending || form.formState.isSubmitting
+						}
+					>
 						Save
 					</Button>
 				</DialogFooter>

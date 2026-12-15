@@ -1,5 +1,6 @@
 import datetime
-from typing import List
+from typing import Any, List
+from unittest import mock
 from uuid import uuid4
 
 import pytest
@@ -7,6 +8,7 @@ import sqlalchemy as sa
 from httpx._client import AsyncClient
 from starlette import status
 
+from prefect._internal.testing import retry_asserts
 from prefect.client.schemas.responses import DeploymentResponse
 from prefect.server import models, schemas
 from prefect.server.database.orm_models import Flow
@@ -21,6 +23,8 @@ from prefect.settings import (
 from prefect.types._datetime import now as now_fn
 from prefect.types._datetime import parse_datetime
 from prefect.utilities.callables import parameter_schema
+
+pytestmark = pytest.mark.clear_db
 
 
 def assert_status_events(deployment_name: str, events: List[str]):
@@ -275,6 +279,29 @@ class TestCreateDeployment:
 
         assert len(schedules) == 2
         assert schedules[0].id == first_schedule.id
+
+    async def test_create_deployment_hydrates_schedule_parameters(
+        self,
+        client: AsyncClient,
+        flow: Flow,
+    ):
+        response = await client.post(
+            "/deployments/",
+            json={
+                "name": "My Deployment",
+                "flow_id": str(flow.id),
+                "schedules": [
+                    {
+                        "schedule": {"interval": 3600},
+                        "parameters": {
+                            "x": {"__prefect_kind": "json", "value": '"str_of_json"'}
+                        },
+                    }
+                ],
+            },
+        )
+        assert response.status_code == 201
+        assert response.json()["schedules"][0]["parameters"] == {"x": "str_of_json"}
 
     async def test_default_work_queue_name_is_none(self, session, client, flow):
         data = DeploymentCreate(name="My Deployment", flow_id=flow.id).model_dump(
@@ -606,6 +633,7 @@ class TestCreateDeployment:
         assert deployment_response.job_variables == {"cpu": 24}
         assert deployment_response.work_pool_name == work_pool.name
         assert deployment_response.work_queue_name == work_queue_1.name
+        assert deployment_response.work_queue_id == work_queue_1.id
 
         deployment = await models.deployments.read_deployment(
             session=session, deployment_id=deployment_response.id
@@ -616,6 +644,31 @@ class TestCreateDeployment:
         assert deployment.flow_id == flow.id
         assert deployment.parameters == {"foo": "bar"}
         assert deployment.work_queue_id == work_queue_1.id
+
+    async def test_upsert_deployment_clears_job_variables_with_empty_dict(
+        self, client, flow, work_pool
+    ):
+        data = DeploymentCreate(
+            name="My Deployment",
+            flow_id=flow.id,
+            job_variables={"cpu": 24},
+            work_pool_name=work_pool.name,
+        ).model_dump(mode="json")
+        response = await client.post("/deployments/", json=data)
+        assert response.status_code == status.HTTP_201_CREATED
+        deployment_id = response.json()["id"]
+        assert response.json()["job_variables"] == {"cpu": 24}
+
+        data = DeploymentCreate(
+            name="My Deployment",
+            flow_id=flow.id,
+            job_variables={},
+            work_pool_name=work_pool.name,
+        ).model_dump(mode="json")
+        response = await client.post("/deployments/", json=data)
+        assert response.status_code == status.HTTP_200_OK
+        assert response.json()["id"] == deployment_id
+        assert response.json()["job_variables"] == {}
 
     async def test_create_deployment_with_only_work_pool(
         self,
@@ -649,6 +702,7 @@ class TestCreateDeployment:
         assert deployment_response.job_variables == {"cpu": 24}
         assert deployment_response.work_pool_name == work_pool.name
         assert deployment_response.work_queue_name == default_queue.name
+        assert deployment_response.work_queue_id == work_pool.default_queue_id
 
         deployment = await models.deployments.read_deployment(
             session=session, deployment_id=deployment_response.id
@@ -690,6 +744,9 @@ class TestCreateDeployment:
             session=session, work_pool_name=work_pool.name, work_queue_name="new-queue"
         )
         assert work_queue is not None
+
+        # Regression test for #19415: work_queue_id should be in API response
+        assert response.json()["work_queue_id"] == str(work_queue.id)
 
         deployment = await models.deployments.read_deployment(
             session=session, deployment_id=deployment_id
@@ -995,6 +1052,41 @@ class TestCreateDeployment:
             " 'string'" in response.text
         )
 
+    @pytest.mark.parametrize(
+        "ref",
+        [
+            "https://a.example.com/schema.json",
+            "http://b.example.com.namespace.svc/schema.json",
+            "http://169.254.169.254/latest/meta-data/",
+        ],
+    )
+    async def test_create_deployment_external_ref_schema_does_not_fetch(
+        self,
+        ref,
+        client,
+        flow,
+        work_pool,
+    ):
+        data = dict(
+            name="My Deployment",
+            flow_id=str(flow.id),
+            work_pool_name=work_pool.name,
+            enforce_parameter_schema=True,
+            parameter_openapi_schema={
+                "type": "object",
+                "properties": {"foo": {"$ref": ref}},
+            },
+            parameters={"foo": 1},
+        )
+
+        with mock.patch("urllib.request.urlopen") as urlopen:
+            urlopen.side_effect = AssertionError(
+                "validation attempted an outbound network request"
+            )
+            response = await client.post("/deployments/", json=data)
+            urlopen.assert_not_called()
+        assert response.status_code == 422, response.text
+
     async def test_create_deployment_enforces_schema_by_default(
         self,
         client,
@@ -1179,6 +1271,69 @@ class TestCreateDeployment:
         # Ensure that the schedules are removed
         assert response.status_code == 200
         assert response.json().get("schedules") == []
+
+    async def test_upsert_deployment_keeps_active_state_of_unchanged_schedules(
+        self,
+        client: AsyncClient,
+        flow: Flow,
+    ):
+        """Regression test for https://github.com/PrefectHQ/prefect/issues/19302"""
+        data = {
+            "name": "My Deployment",
+            "flow_id": str(flow.id),
+            # schedules without slugs that only differ in their parameters
+            "schedules": [
+                {"schedule": {"cron": "0 9 * * *"}, "parameters": {"x": 1}},
+                {"schedule": {"cron": "0 9 * * *"}, "parameters": {"x": 2}},
+            ],
+        }
+        response = await client.post("/deployments/", json=data)
+        assert response.status_code == 201
+        deployment_id = response.json()["id"]
+        ids = {s["parameters"]["x"]: s["id"] for s in response.json()["schedules"]}
+        response = await client.patch(
+            f"/deployments/{deployment_id}/schedules/{ids[1]}", json={"active": False}
+        )
+        assert response.status_code == 204
+
+        # upsert the same schedules without `active`
+        response = await client.post("/deployments/", json=data)
+        assert response.status_code == 200, response.text
+
+        assert {
+            schedule["parameters"]["x"]: schedule["active"]
+            for schedule in response.json()["schedules"]
+        } == {1: False, 2: True}
+
+    async def test_create_deployment_with_oversized_parameters_returns_422(
+        self,
+        client: AsyncClient,
+        flow: Flow,
+    ):
+        large_params = {"data": "x" * 1_000_000}
+        response = await client.post(
+            "/deployments/",
+            json={
+                "name": "Oversized Deployment",
+                "flow_id": str(flow.id),
+                "parameters": large_params,
+            },
+        )
+        assert response.status_code == 422
+
+    async def test_create_deployment_with_small_parameters_succeeds(
+        self,
+        client: AsyncClient,
+        flow: Flow,
+    ):
+        small_params = {"data": "x" * 100}
+        data = DeploymentCreate(
+            name="Small Params Deployment",
+            flow_id=flow.id,
+            parameters=small_params,
+        ).model_dump(mode="json")
+        response = await client.post("/deployments/", json=data)
+        assert response.status_code == 201
 
 
 class TestReadDeployment:
@@ -1575,8 +1730,87 @@ class TestPaginateDeployments:
         assert response.status_code == status.HTTP_200_OK
         assert response.json()["results"] == []
 
+    async def test_paginate_deployments_empty_like_filter_returns_all(
+        self, deployments, client
+    ):
+        """Empty like_ string should be treated as no filter, returning all deployments."""
+        deployment_filter = dict(
+            deployments=schemas.filters.DeploymentFilter(
+                flow_or_deployment_name=schemas.filters.DeploymentOrFlowNameFilter(
+                    like_=""
+                )
+            ).model_dump(mode="json")
+        )
+        response = await client.post("/deployments/paginate", json=deployment_filter)
+        assert response.status_code == status.HTTP_200_OK
+        assert response.json()["count"] == 2
+
+    async def test_paginate_deployments_empty_tags_all_filter_returns_all(
+        self, deployments, client
+    ):
+        """Empty all_ list should be treated as no filter, returning all deployments."""
+        deployment_filter = dict(
+            deployments=schemas.filters.DeploymentFilter(
+                tags=schemas.filters.DeploymentFilterTags(all_=[])
+            ).model_dump(mode="json")
+        )
+        response = await client.post("/deployments/paginate", json=deployment_filter)
+        assert response.status_code == status.HTTP_200_OK
+        assert response.json()["count"] == 2
+
+    async def test_paginate_deployments_empty_name_like_filter_returns_all(
+        self, deployments, client
+    ):
+        """Empty like_ string on name filter should be treated as no filter."""
+        deployment_filter = dict(
+            deployments=schemas.filters.DeploymentFilter(
+                name=schemas.filters.DeploymentFilterName(like_="")
+            ).model_dump(mode="json")
+        )
+        response = await client.post("/deployments/paginate", json=deployment_filter)
+        assert response.status_code == status.HTTP_200_OK
+        assert response.json()["count"] == 2
+
+    async def test_paginate_deployments_zero_limit(self, deployments, client):
+        response = await client.post("/deployments/paginate", json=dict(limit=0))
+        assert response.status_code == status.HTTP_200_OK
+
+        json = response.json()
+
+        assert json["results"] == []
+        assert json["count"] == 2
+        assert json["limit"] == 0
+        assert json["pages"] == 0
+        assert json["page"] == 1
+
 
 class TestUpdateDeployment:
+    async def test_openapi_documents_error_responses(self, client):
+        response = await client.get("/openapi.json")
+        responses = response.json()["paths"]["/deployments/{id}"]["patch"]["responses"]
+        assert set(responses) == {"204", "400", "404", "409", "422"}
+
+    async def test_update_deployment_clears_job_variables_with_empty_dict(
+        self, client, flow, work_pool
+    ):
+        data = DeploymentCreate(
+            name="My Deployment",
+            flow_id=flow.id,
+            job_variables={"cpu": 24},
+            work_pool_name=work_pool.name,
+        ).model_dump(mode="json")
+        response = await client.post("/deployments/", json=data)
+        assert response.status_code == status.HTTP_201_CREATED
+        deployment_id = response.json()["id"]
+
+        response = await client.patch(
+            f"/deployments/{deployment_id}", json={"job_variables": {}}
+        )
+        assert response.status_code == status.HTTP_204_NO_CONTENT
+
+        response = await client.get(f"/deployments/{deployment_id}")
+        assert response.json()["job_variables"] == {}
+
     async def test_update_deployment_with_schedule_allows_addition_of_concurrency(
         self, client, deployment
     ):
@@ -1918,6 +2152,57 @@ class TestUpdateDeployment:
         response = await client.get(f"/deployments/{deployment.id}")
         assert response.json()["parameters"] == {"x": value}
 
+    @pytest.mark.parametrize(
+        "existing_slug",
+        [None, "test-schedule"],
+        ids=["replaces-schedules", "updates-schedules-by-slug"],
+    )
+    async def test_update_deployment_hydrates_schedule_parameters(
+        self,
+        client: AsyncClient,
+        flow: Flow,
+        existing_slug: str | None,
+    ):
+        response = await client.post(
+            "/deployments/",
+            json={
+                "name": "My Deployment",
+                "flow_id": str(flow.id),
+                "schedules": [{"schedule": {"interval": 3600}, "slug": existing_slug}],
+            },
+        )
+        assert response.status_code == 201
+        deployment_id = response.json()["id"]
+
+        parameters = {"x": {"__prefect_kind": "json", "value": '"str_of_json"'}}
+        response = await client.patch(
+            f"/deployments/{deployment_id}",
+            json={
+                "schedules": [
+                    {
+                        "schedule": {"interval": 3600},
+                        "slug": "test-schedule",
+                        "parameters": parameters,
+                    },
+                    {
+                        "schedule": {"interval": 7200},
+                        "slug": "new-schedule",
+                        "parameters": parameters,
+                    },
+                ]
+            },
+        )
+        assert response.status_code == 204
+
+        response = await client.get(f"/deployments/{deployment_id}")
+        assert {
+            schedule["slug"]: schedule["parameters"]
+            for schedule in response.json()["schedules"]
+        } == {
+            "test-schedule": {"x": "str_of_json"},
+            "new-schedule": {"x": "str_of_json"},
+        }
+
     async def test_update_deployment_can_update_pull_steps(
         self,
         client,
@@ -2161,12 +2446,68 @@ class TestUpdateDeployment:
         }
         assert expected_interval_active_and_slug == interval_active_and_slug
 
+    async def test_update_deployment_with_existing_slug_clears_parameters_left_out(
+        self,
+        client,
+        flow,
+    ):
+        """
+        A schedule sent with a deployment update carries its full parameter
+        overrides, so leaving `parameters` out clears them. `prefect deploy` sends
+        schedules this way after the overrides are removed from `prefect.yaml`.
+        """
+        schedule = schemas.schedules.IntervalSchedule(
+            interval=datetime.timedelta(days=1)
+        )
+
+        data = DeploymentCreate(  # type: ignore
+            name="My Deployment",
+            flow_id=flow.id,
+            schedules=[
+                schemas.actions.DeploymentScheduleCreate(
+                    schedule=schedule,
+                    parameters={"foo": "bar"},
+                    slug="test-schedule",
+                ),
+            ],
+            enforce_parameter_schema=False,
+        ).model_dump(mode="json")
+        response = await client.post(
+            "/deployments/",
+            json=data,
+        )
+        assert response.status_code == 201
+        assert response.json()["schedules"][0]["parameters"] == {"foo": "bar"}
+
+        deployment_id = response.json()["id"]
+
+        update_data = schemas.actions.DeploymentUpdate(
+            schedules=[
+                schemas.actions.DeploymentScheduleUpdate(
+                    schedule=schedule,
+                    slug="test-schedule",
+                ),
+            ],
+        ).model_dump(mode="json", exclude_unset=True)
+
+        response = await client.patch(
+            f"/deployments/{deployment_id}",
+            json=update_data,
+        )
+        assert response.status_code == 204
+
+        response = await client.get(
+            f"/deployments/{deployment_id}",
+        )
+
+        assert response.json()["schedules"][0]["parameters"] == {}
+
     async def test_update_schedule_without_slug_and_specifying_active_defaults_to_true(
         self,
         client,
         flow,
     ):
-        """When a schedule is provided without active or a slug, active should default to true."""
+        """A changed schedule provided without active or a slug defaults to active."""
         schedule1 = schemas.schedules.IntervalSchedule(
             interval=datetime.timedelta(days=1)
         )
@@ -2214,6 +2555,165 @@ class TestUpdateDeployment:
         assert response.status_code == 200
         assert len(response.json()["schedules"]) == 1
         assert response.json()["schedules"][0]["active"] is True
+
+    @pytest.mark.parametrize(
+        "created, redeployed, expected_active",
+        [
+            pytest.param(
+                {"cron": "10 * * * *"},
+                {"schedule": {"cron": "10 * * * *"}},
+                False,
+                id="unchanged",
+            ),
+            pytest.param(
+                {"cron": "10 * * * *"},
+                {"schedule": {"cron": "10 * * * *"}, "active": True},
+                True,
+                id="explicit-active",
+            ),
+            # without an `anchor_date`, an interval is anchored when it's saved
+            pytest.param(
+                {"interval": 3600},
+                {"schedule": {"interval": 3600}},
+                False,
+                id="generated-anchor-date",
+            ),
+            pytest.param(
+                {"interval": 3600, "anchor_date": "2026-01-01T09:00Z"},
+                {"schedule": {"interval": 3600, "anchor_date": "2026-01-01T09:00Z"}},
+                False,
+                id="unchanged-anchor-date",
+            ),
+            pytest.param(
+                {"interval": 3600, "anchor_date": "2026-01-01T09:00Z"},
+                {"schedule": {"interval": 3600, "anchor_date": "2026-01-01T09:30Z"}},
+                True,
+                id="changed-anchor-date",
+            ),
+            # a bare minutely rrule gets a recent `DTSTART` that moves with each deploy
+            pytest.param(
+                {"rrule": "DTSTART:20261110T080000\nRRULE:FREQ=MINUTELY"},
+                {"schedule": {"rrule": "DTSTART:20261112T190500\nRRULE:FREQ=MINUTELY"}},
+                False,
+                id="generated-dtstart",
+            ),
+            pytest.param(
+                {"rrule": "DTSTART:20261110T080000\nRRULE:FREQ=MINUTELY"},
+                {"schedule": {"rrule": "DTSTART:20261112T190530\nRRULE:FREQ=MINUTELY"}},
+                True,
+                id="changed-dtstart",
+            ),
+            pytest.param(
+                {"rrule": "DTSTART:20261110T080000\nRRULE:FREQ=MINUTELY"},
+                {"schedule": {"rrule": "DTSTART:20990101T090000\nRRULE:FREQ=MINUTELY"}},
+                True,
+                id="future-dtstart",
+            ),
+        ],
+    )
+    async def test_update_deployment_keeps_active_state_of_unchanged_schedules(
+        self,
+        client: AsyncClient,
+        flow: Flow,
+        created: dict[str, Any],
+        redeployed: dict[str, Any],
+        expected_active: bool,
+    ):
+        """Regression test for https://github.com/PrefectHQ/prefect/issues/19302"""
+        response = await client.post(
+            "/deployments/",
+            json={
+                "name": "My Deployment",
+                "flow_id": str(flow.id),
+                "schedules": [{"schedule": created}],
+            },
+        )
+        assert response.status_code == 201
+        deployment_id = response.json()["id"]
+        (schedule,) = response.json()["schedules"]
+        response = await client.patch(
+            f"/deployments/{deployment_id}/schedules/{schedule['id']}",
+            json={"active": False},
+        )
+        assert response.status_code == 204
+
+        response = await client.patch(
+            f"/deployments/{deployment_id}", json={"schedules": [redeployed]}
+        )
+        assert response.status_code == 204, response.text
+
+        response = await client.get(f"/deployments/{deployment_id}")
+        assert [s["active"] for s in response.json()["schedules"]] == [expected_active]
+
+    async def test_update_deployment_matches_unchanged_schedules_first(
+        self,
+        client: AsyncClient,
+        flow: Flow,
+    ):
+        """Regression test for https://github.com/PrefectHQ/prefect/issues/19302"""
+        anchored = {"interval": 3600, "anchor_date": "2026-01-01T09:00Z"}
+        response = await client.post(
+            "/deployments/",
+            json={
+                "name": "My Deployment",
+                "flow_id": str(flow.id),
+                "schedules": [{"schedule": anchored, "active": False}],
+            },
+        )
+        assert response.status_code == 201
+        deployment_id = response.json()["id"]
+
+        # an interval without `anchor_date` doesn't take the unchanged schedule's state
+        response = await client.patch(
+            f"/deployments/{deployment_id}",
+            json={
+                "schedules": [{"schedule": {"interval": 3600}}, {"schedule": anchored}]
+            },
+        )
+        assert response.status_code == 204, response.text
+
+        response = await client.get(f"/deployments/{deployment_id}")
+        assert sorted(
+            (s["schedule"]["anchor_date"].startswith("2026-01-01T09:00"), s["active"])
+            for s in response.json()["schedules"]
+        ) == [(False, True), (True, False)]
+
+    async def test_update_deployment_allows_for_clients_generating_dtstart_early(
+        self,
+        client: AsyncClient,
+        flow: Flow,
+    ):
+        """Regression test for https://github.com/PrefectHQ/prefect/issues/19302"""
+        rrule = "RRULE:FREQ=MINUTELY"
+        response = await client.post(
+            "/deployments/",
+            json={
+                "name": "My Deployment",
+                "flow_id": str(flow.id),
+                "schedules": [
+                    {
+                        "schedule": {"rrule": f"DTSTART:20261110T080000\n{rrule}"},
+                        "active": False,
+                    }
+                ],
+            },
+        )
+        assert response.status_code == 201
+        deployment_id = response.json()["id"]
+
+        # a client whose clock is ahead adds a `DTSTART` that's in the server's future
+        ahead = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(
+            minutes=2
+        )
+        dtstart = ahead.strftime("DTSTART:%Y%m%dT%H%M00")
+        response = await client.patch(
+            f"/deployments/{deployment_id}",
+            json={"schedules": [{"schedule": {"rrule": f"{dtstart}\n{rrule}"}}]},
+        )
+        assert response.status_code == 204, response.text
+
+        response = await client.get(f"/deployments/{deployment_id}")
+        assert [s["active"] for s in response.json()["schedules"]] == [False]
 
     async def test_update_deployment_with_multiple_schedules_and_existing_slugs_422(
         self,
@@ -2557,6 +3057,346 @@ class TestUpdateDeployment:
             in response.json()["exception_detail"][0]["msg"]
         )
 
+    async def test_update_deployment_schedule_with_replaces_renames_slug(
+        self,
+        client: AsyncClient,
+        flow: Flow,
+    ):
+        """When a schedule has 'replaces', it should update the existing schedule with that slug."""
+        schedule1 = schemas.schedules.IntervalSchedule(
+            interval=datetime.timedelta(days=1)
+        )
+
+        # Create deployment with initial schedule
+        data = DeploymentCreate(  # type: ignore
+            name="test-deployment-replaces",
+            flow_id=flow.id,
+            schedules=[
+                schemas.actions.DeploymentScheduleCreate(
+                    schedule=schedule1,
+                    active=True,
+                    slug="old-schedule-slug",
+                ),
+            ],
+        ).model_dump(mode="json")
+
+        response = await client.post("/deployments/", json=data)
+        assert response.status_code == 201
+        deployment_id = response.json()["id"]
+        original_schedule_id = response.json()["schedules"][0]["id"]
+
+        # Update with replaces
+        schedule2 = schemas.schedules.IntervalSchedule(
+            interval=datetime.timedelta(days=2)
+        )
+        update_data = schemas.actions.DeploymentUpdate(
+            schedules=[
+                schemas.actions.DeploymentScheduleUpdate(
+                    schedule=schedule2,
+                    slug="new-schedule-slug",
+                    replaces="old-schedule-slug",
+                ),
+            ],
+        ).model_dump(mode="json", exclude_unset=True)
+
+        response = await client.patch(f"/deployments/{deployment_id}", json=update_data)
+        assert response.status_code == 204
+
+        # Verify the schedule was renamed, not recreated
+        response = await client.get(f"/deployments/{deployment_id}")
+        assert response.status_code == 200
+        schedules = response.json()["schedules"]
+        assert len(schedules) == 1
+        assert schedules[0]["slug"] == "new-schedule-slug"
+        assert schedules[0]["id"] == original_schedule_id  # Same schedule, just renamed
+        assert schedules[0]["schedule"]["interval"] == 172800.0  # 2 days in seconds
+
+    async def test_update_deployment_schedule_replaces_nonexistent_slug_warns_and_creates(
+        self,
+        client: AsyncClient,
+        flow: Flow,
+    ):
+        """When 'replaces' points to a non-existent slug, warn and create new schedule."""
+        schedule1 = schemas.schedules.IntervalSchedule(
+            interval=datetime.timedelta(days=1)
+        )
+
+        # Create deployment with initial schedule
+        data = DeploymentCreate(  # type: ignore
+            name="test-deployment-replaces-nonexistent",
+            flow_id=flow.id,
+            schedules=[
+                schemas.actions.DeploymentScheduleCreate(
+                    schedule=schedule1,
+                    active=True,
+                    slug="existing-slug",
+                ),
+            ],
+        ).model_dump(mode="json")
+
+        response = await client.post("/deployments/", json=data)
+        assert response.status_code == 201
+        deployment_id = response.json()["id"]
+
+        # Update with replaces pointing to non-existent slug
+        schedule2 = schemas.schedules.IntervalSchedule(
+            interval=datetime.timedelta(days=2)
+        )
+        update_data = schemas.actions.DeploymentUpdate(
+            schedules=[
+                schemas.actions.DeploymentScheduleUpdate(
+                    slug="existing-slug",  # Keep existing
+                ),
+                schemas.actions.DeploymentScheduleUpdate(
+                    schedule=schedule2,
+                    slug="new-slug",
+                    replaces="nonexistent-slug",  # This doesn't exist
+                ),
+            ],
+        ).model_dump(mode="json", exclude_unset=True)
+
+        response = await client.patch(f"/deployments/{deployment_id}", json=update_data)
+        assert response.status_code == 204
+
+        # Verify both schedules exist (original preserved, new created)
+        response = await client.get(f"/deployments/{deployment_id}")
+        assert response.status_code == 200
+        schedules = response.json()["schedules"]
+        assert len(schedules) == 2
+        slugs = {s["slug"] for s in schedules}
+        assert slugs == {"existing-slug", "new-slug"}
+
+    async def test_update_deployment_schedule_multiple_replaces_same_target_errors(
+        self,
+        client: AsyncClient,
+        flow: Flow,
+    ):
+        """When multiple schedules have 'replaces' pointing to the same slug, return 422."""
+        schedule1 = schemas.schedules.IntervalSchedule(
+            interval=datetime.timedelta(days=1)
+        )
+
+        # Create deployment with initial schedule
+        data = DeploymentCreate(  # type: ignore
+            name="test-deployment-replaces-conflict",
+            flow_id=flow.id,
+            schedules=[
+                schemas.actions.DeploymentScheduleCreate(
+                    schedule=schedule1,
+                    active=True,
+                    slug="target-slug",
+                ),
+            ],
+        ).model_dump(mode="json")
+
+        response = await client.post("/deployments/", json=data)
+        assert response.status_code == 201
+        deployment_id = response.json()["id"]
+
+        # Update with two schedules both replacing the same slug
+        schedule2 = schemas.schedules.IntervalSchedule(
+            interval=datetime.timedelta(days=2)
+        )
+        schedule3 = schemas.schedules.IntervalSchedule(
+            interval=datetime.timedelta(days=3)
+        )
+        update_data = schemas.actions.DeploymentUpdate(
+            schedules=[
+                schemas.actions.DeploymentScheduleUpdate(
+                    schedule=schedule2,
+                    slug="new-slug-1",
+                    replaces="target-slug",
+                ),
+                schemas.actions.DeploymentScheduleUpdate(
+                    schedule=schedule3,
+                    slug="new-slug-2",
+                    replaces="target-slug",  # Same target - should error
+                ),
+            ],
+        ).model_dump(mode="json", exclude_unset=True)
+
+        response = await client.patch(f"/deployments/{deployment_id}", json=update_data)
+        assert response.status_code == 422
+        assert (
+            "Multiple schedules have 'replaces' targeting the same slug"
+            in response.text
+        )
+
+    async def test_update_deployment_schedule_replaces_collision_with_existing_slug(
+        self,
+        client: AsyncClient,
+        flow: Flow,
+    ):
+        """When 'replaces' renames to a slug that already exists, return 422."""
+        schedule1 = schemas.schedules.IntervalSchedule(
+            interval=datetime.timedelta(days=1)
+        )
+        schedule2 = schemas.schedules.IntervalSchedule(
+            interval=datetime.timedelta(days=2)
+        )
+
+        # Create deployment with two schedules
+        data = DeploymentCreate(  # type: ignore
+            name="test-deployment-replaces-collision",
+            flow_id=flow.id,
+            schedules=[
+                schemas.actions.DeploymentScheduleCreate(
+                    schedule=schedule1,
+                    active=True,
+                    slug="old-slug",
+                ),
+                schemas.actions.DeploymentScheduleCreate(
+                    schedule=schedule2,
+                    active=True,
+                    slug="existing-slug",
+                ),
+            ],
+        ).model_dump(mode="json")
+
+        response = await client.post("/deployments/", json=data)
+        assert response.status_code == 201
+        deployment_id = response.json()["id"]
+
+        # Try to rename old-slug to existing-slug (collision)
+        schedule3 = schemas.schedules.IntervalSchedule(
+            interval=datetime.timedelta(days=3)
+        )
+        update_data = schemas.actions.DeploymentUpdate(
+            schedules=[
+                schemas.actions.DeploymentScheduleUpdate(
+                    schedule=schedule3,
+                    slug="existing-slug",  # This already exists!
+                    replaces="old-slug",
+                ),
+                schemas.actions.DeploymentScheduleUpdate(
+                    slug="existing-slug",  # Keep this one unchanged
+                ),
+            ],
+        ).model_dump(mode="json", exclude_unset=True)
+
+        response = await client.patch(f"/deployments/{deployment_id}", json=update_data)
+        assert response.status_code == 422
+        assert (
+            "Cannot rename schedule from 'old-slug' to 'existing-slug'" in response.text
+        )
+        assert "already exists" in response.text
+
+    async def test_update_deployment_schedule_replaces_chain_rename(
+        self,
+        client: AsyncClient,
+        flow: Flow,
+    ):
+        """Chain rename (a->b, b->c) should update both schedules without collisions."""
+        data = DeploymentCreate(  # type: ignore
+            name="test-deployment-chain-rename",
+            flow_id=flow.id,
+            schedules=[
+                schemas.actions.DeploymentScheduleCreate(
+                    schedule=schemas.schedules.IntervalSchedule(
+                        interval=datetime.timedelta(days=1)
+                    ),
+                    active=True,
+                    slug="a",
+                ),
+                schemas.actions.DeploymentScheduleCreate(
+                    schedule=schemas.schedules.IntervalSchedule(
+                        interval=datetime.timedelta(days=2)
+                    ),
+                    active=True,
+                    slug="b",
+                ),
+            ],
+        ).model_dump(mode="json")
+
+        response = await client.post("/deployments/", json=data)
+        assert response.status_code == 201
+        deployment_id = response.json()["id"]
+        schedules_by_slug = {s["slug"]: s["id"] for s in response.json()["schedules"]}
+        id_a = schedules_by_slug["a"]
+        id_b = schedules_by_slug["b"]
+
+        update_data = schemas.actions.DeploymentUpdate(
+            schedules=[
+                schemas.actions.DeploymentScheduleUpdate(
+                    slug="b",
+                    replaces="a",
+                ),
+                schemas.actions.DeploymentScheduleUpdate(
+                    slug="c",
+                    replaces="b",
+                ),
+            ],
+        ).model_dump(mode="json", exclude_unset=True)
+
+        response = await client.patch(f"/deployments/{deployment_id}", json=update_data)
+        assert response.status_code == 204
+
+        response = await client.get(f"/deployments/{deployment_id}")
+        assert response.status_code == 200
+        schedules = response.json()["schedules"]
+        assert len(schedules) == 2
+        updated_by_slug = {s["slug"]: s["id"] for s in schedules}
+        assert updated_by_slug["b"] == id_a
+        assert updated_by_slug["c"] == id_b
+
+    async def test_update_deployment_schedule_replaces_slug_swap(
+        self,
+        client: AsyncClient,
+        flow: Flow,
+    ):
+        """Slug swap (x->y, y->x) should update both schedules without collisions."""
+        data = DeploymentCreate(  # type: ignore
+            name="test-deployment-slug-swap",
+            flow_id=flow.id,
+            schedules=[
+                schemas.actions.DeploymentScheduleCreate(
+                    schedule=schemas.schedules.IntervalSchedule(
+                        interval=datetime.timedelta(days=1)
+                    ),
+                    active=True,
+                    slug="x",
+                ),
+                schemas.actions.DeploymentScheduleCreate(
+                    schedule=schemas.schedules.IntervalSchedule(
+                        interval=datetime.timedelta(days=2)
+                    ),
+                    active=True,
+                    slug="y",
+                ),
+            ],
+        ).model_dump(mode="json")
+
+        response = await client.post("/deployments/", json=data)
+        assert response.status_code == 201
+        deployment_id = response.json()["id"]
+        schedules_by_slug = {s["slug"]: s["id"] for s in response.json()["schedules"]}
+        id_x = schedules_by_slug["x"]
+        id_y = schedules_by_slug["y"]
+
+        update_data = schemas.actions.DeploymentUpdate(
+            schedules=[
+                schemas.actions.DeploymentScheduleUpdate(
+                    slug="y",
+                    replaces="x",
+                ),
+                schemas.actions.DeploymentScheduleUpdate(
+                    slug="x",
+                    replaces="y",
+                ),
+            ],
+        ).model_dump(mode="json", exclude_unset=True)
+
+        response = await client.patch(f"/deployments/{deployment_id}", json=update_data)
+        assert response.status_code == 204
+
+        response = await client.get(f"/deployments/{deployment_id}")
+        assert response.status_code == 200
+        schedules = response.json()["schedules"]
+        assert len(schedules) == 2
+        updated_by_slug = {s["slug"]: s["id"] for s in schedules}
+        assert updated_by_slug["y"] == id_x
+        assert updated_by_slug["x"] == id_y
+
 
 class TestGetScheduledFlowRuns:
     @pytest.fixture
@@ -2659,12 +3499,12 @@ class TestGetScheduledFlowRuns:
 
     async def test_get_scheduled_runs_for_a_deployment(
         self,
-        client,
+        ephemeral_client_with_lifespan,
         deployments,
         flow_runs,
     ):
         deployment_1, _deployment_2 = deployments
-        response = await client.post(
+        response = await ephemeral_client_with_lifespan.post(
             "/deployments/get_scheduled_flow_runs",
             json=dict(deployment_ids=[str(deployment_1.id)]),
         )
@@ -2673,16 +3513,24 @@ class TestGetScheduledFlowRuns:
             str(flow_run.id) for flow_run in flow_runs[:2]
         }
 
-        assert_status_events(deployment_1.name, ["prefect.deployment.ready"])
+        async for attempt in retry_asserts(max_attempts=10, delay=0.5):
+            with attempt:
+                assert_status_events(
+                    deployment_1.name,
+                    [
+                        "prefect.deployment.created",
+                        "prefect.deployment.ready",
+                    ],
+                )
 
     async def test_get_scheduled_runs_for_multiple_deployments(
         self,
-        client,
+        ephemeral_client_with_lifespan,
         deployments,
         flow_runs,
     ):
         deployment_1, deployment_2 = deployments
-        response = await client.post(
+        response = await ephemeral_client_with_lifespan.post(
             "/deployments/get_scheduled_flow_runs",
             json=dict(deployment_ids=[str(deployment_1.id), str(deployment_2.id)]),
         )
@@ -2691,17 +3539,31 @@ class TestGetScheduledFlowRuns:
             str(flow_run.id) for flow_run in flow_runs
         }
 
-        assert_status_events(deployment_1.name, ["prefect.deployment.ready"])
-        assert_status_events(deployment_2.name, ["prefect.deployment.ready"])
+        async for attempt in retry_asserts(max_attempts=10, delay=0.5):
+            with attempt:
+                assert_status_events(
+                    deployment_1.name,
+                    [
+                        "prefect.deployment.created",
+                        "prefect.deployment.ready",
+                    ],
+                )
+                assert_status_events(
+                    deployment_2.name,
+                    [
+                        "prefect.deployment.created",
+                        "prefect.deployment.ready",
+                    ],
+                )
 
     async def test_get_scheduled_runs_respects_limit(
         self,
-        client,
+        hosted_api_client,
         flow_runs,
         deployments,
     ):
         deployment_1, _deployment_2 = deployments
-        response = await client.post(
+        response = await hosted_api_client.post(
             "/deployments/get_scheduled_flow_runs",
             json=dict(deployment_ids=[str(deployment_1.id)], limit=1),
         )
@@ -2709,7 +3571,7 @@ class TestGetScheduledFlowRuns:
         assert {res["id"] for res in response.json()} == {str(flow_runs[0].id)}
 
         # limit should still be constrained by Orion settings though
-        response = await client.post(
+        response = await hosted_api_client.post(
             "/deployments/get_scheduled_flow_runs",
             json=dict(limit=9001),
         )
@@ -2717,13 +3579,13 @@ class TestGetScheduledFlowRuns:
 
     async def test_get_scheduled_runs_respects_scheduled_before(
         self,
-        client,
+        hosted_api_client,
         flow_runs,
         deployments,
     ):
         deployment_1, _deployment_2 = deployments
         # picks up one of the runs for the first deployment, but not the other
-        response = await client.post(
+        response = await hosted_api_client.post(
             "/deployments/get_scheduled_flow_runs",
             json=dict(
                 deployment_ids=[str(deployment_1.id)],
@@ -2735,13 +3597,13 @@ class TestGetScheduledFlowRuns:
 
     async def test_get_scheduled_runs_sort_order(
         self,
-        client,
+        hosted_api_client,
         flow_runs,
         deployments,
     ):
         """Should sort by next scheduled start time ascending"""
         deployment_1, deployment_2 = deployments
-        response = await client.post(
+        response = await hosted_api_client.post(
             "/deployments/get_scheduled_flow_runs",
             json=dict(deployment_ids=[str(deployment_1.id), str(deployment_2.id)]),
         )
@@ -2752,83 +3614,95 @@ class TestGetScheduledFlowRuns:
 
     async def test_get_scheduled_flow_runs_updates_last_polled_time_and_status(
         self,
-        client,
+        hosted_api_client,
         flow_runs,
         deployments,
     ):
         deployment_1, deployment_2 = deployments
 
-        response1 = await client.get(f"/deployments/{deployment_1.id}")
+        response1 = await hosted_api_client.get(f"/deployments/{deployment_1.id}")
         assert response1.status_code == 200
         assert response1.json()["last_polled"] is None
         assert response1.json()["status"] == "NOT_READY"
 
-        response2 = await client.get(f"/deployments/{deployment_2.id}")
+        response2 = await hosted_api_client.get(f"/deployments/{deployment_2.id}")
         assert response2.status_code == 200
         assert response2.json()["last_polled"] is None
         assert response2.json()["status"] == "NOT_READY"
 
-        updated_response = await client.post(
+        updated_response = await hosted_api_client.post(
             "/deployments/get_scheduled_flow_runs",
             json=dict(deployment_ids=[str(deployment_1.id)]),
         )
         assert updated_response.status_code == 200
 
-        updated_response_deployment_1 = await client.get(
-            f"/deployments/{deployment_1.id}"
-        )
-        assert updated_response_deployment_1.status_code == 200
+        async for attempt in retry_asserts(max_attempts=10, delay=0.5):
+            with attempt:
+                updated_response_deployment_1 = await hosted_api_client.get(
+                    f"/deployments/{deployment_1.id}"
+                )
+                assert updated_response_deployment_1.status_code == 200
 
-        assert (
-            updated_response_deployment_1.json()["last_polled"]
-            > (now_fn("UTC") - datetime.timedelta(minutes=1)).isoformat()
-        )
-        assert updated_response_deployment_1.json()["status"] == "READY"
+                assert updated_response_deployment_1.json()["last_polled"] is not None
+                assert (
+                    updated_response_deployment_1.json()["last_polled"]
+                    > (now_fn("UTC") - datetime.timedelta(minutes=1)).isoformat()
+                )
+                assert updated_response_deployment_1.json()["status"] == "READY"
 
-        same_response_deployment_2 = await client.get(f"/deployments/{deployment_2.id}")
-        assert same_response_deployment_2.status_code == 200
-        assert same_response_deployment_2.json()["last_polled"] is None
-        assert same_response_deployment_2.json()["status"] == "NOT_READY"
+                same_response_deployment_2 = await hosted_api_client.get(
+                    f"/deployments/{deployment_2.id}"
+                )
+                assert same_response_deployment_2.status_code == 200
+                assert same_response_deployment_2.json()["last_polled"] is None
+                assert same_response_deployment_2.json()["status"] == "NOT_READY"
 
     async def test_get_scheduled_flow_runs_updates_last_polled_time_and_status_multiple_deployments(
         self,
-        client,
+        hosted_api_client,
         flow_runs,
         deployments,
     ):
         deployment_1, deployment_2 = deployments
 
-        response_1 = await client.get(f"/deployments/{deployment_1.id}")
+        response_1 = await hosted_api_client.get(f"/deployments/{deployment_1.id}")
         assert response_1.status_code == 200
         assert response_1.json()["last_polled"] is None
         assert response_1.json()["status"] == "NOT_READY"
 
-        response_2 = await client.get(f"/deployments/{deployment_2.id}")
+        response_2 = await hosted_api_client.get(f"/deployments/{deployment_2.id}")
         assert response_2.status_code == 200
         assert response_2.json()["last_polled"] is None
         assert response_2.json()["status"] == "NOT_READY"
 
-        updated_response = await client.post(
+        updated_response = await hosted_api_client.post(
             "/deployments/get_scheduled_flow_runs",
             json=dict(deployment_ids=[str(deployment_1.id), str(deployment_2.id)]),
         )
         assert updated_response.status_code == 200
 
-        updated_response_1 = await client.get(f"/deployments/{deployment_1.id}")
-        assert updated_response_1.status_code == 200
-        assert (
-            updated_response_1.json()["last_polled"]
-            > (now_fn("UTC") - datetime.timedelta(minutes=1)).isoformat()
-        )
-        assert updated_response_1.json()["status"] == "READY"
+        async for attempt in retry_asserts(max_attempts=10, delay=0.5):
+            with attempt:
+                updated_response_1 = await hosted_api_client.get(
+                    f"/deployments/{deployment_1.id}"
+                )
+                assert updated_response_1.status_code == 200
+                assert updated_response_1.json()["last_polled"] is not None
+                assert (
+                    updated_response_1.json()["last_polled"]
+                    > (now_fn("UTC") - datetime.timedelta(minutes=1)).isoformat()
+                )
+                assert updated_response_1.json()["status"] == "READY"
 
-        updated_response_2 = await client.get(f"/deployments/{deployment_2.id}")
-        assert updated_response_2.status_code == 200
-        assert (
-            updated_response_2.json()["last_polled"]
-            > (now_fn("UTC") - datetime.timedelta(minutes=1)).isoformat()
-        )
-        assert updated_response_2.json()["status"] == "READY"
+                updated_response_2 = await hosted_api_client.get(
+                    f"/deployments/{deployment_2.id}"
+                )
+                assert updated_response_2.status_code == 200
+                assert (
+                    updated_response_2.json()["last_polled"]
+                    > (now_fn("UTC") - datetime.timedelta(minutes=1)).isoformat()
+                )
+                assert updated_response_2.json()["status"] == "READY"
 
 
 class TestDeleteDeployment:
@@ -3351,6 +4225,16 @@ class TestCreateFlowRunFromDeployment:
         assert response.status_code == status.HTTP_400_BAD_REQUEST
         assert "is not associated with a work pool" in response.json()["detail"]
 
+    async def test_openapi_documents_create_flow_run_responses(self, client):
+        response = await client.get("/openapi.json")
+        responses = response.json()["paths"]["/deployments/{id}/create_flow_run"][
+            "post"
+        ]["responses"]
+        assert set(responses) == {"200", "201", "400", "404", "409", "422"}
+        assert responses["201"]["content"]["application/json"]["schema"] == {
+            "$ref": "#/components/schemas/FlowRunResponse"
+        }
+
     async def test_create_flow_run_enforces_parameter_schema(
         self,
         deployment_with_parameter_schema,
@@ -3662,3 +4546,212 @@ class TestGetDeploymentWorkQueueCheck:
             assert (
                 q2["filter"]["deployment_ids"] == q3["filter"]["deployment_ids"] is None
             )
+
+
+class TestDeploymentCRUDEvents:
+    @pytest.fixture(autouse=True)
+    def patch_events_client(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(
+            "prefect.server.models.deployments.PrefectServerEventsClient",
+            AssertingEventsClient,
+        )
+
+    async def test_create_deployment_emits_created_event(
+        self, client, flow, flow_function
+    ):
+        data = DeploymentCreate(
+            name="events-test-deployment",
+            flow_id=flow.id,
+        ).model_dump(mode="json")
+        response = await client.post("/deployments/", json=data)
+        assert response.status_code == status.HTTP_201_CREATED
+        deployment_id = response.json()["id"]
+
+        AssertingEventsClient.assert_emitted_event_with(
+            event="prefect.deployment.created",
+            resource={
+                "prefect.resource.id": f"prefect.deployment.{deployment_id}",
+                "prefect.resource.name": "events-test-deployment",
+            },
+            related=[
+                {
+                    "prefect.resource.id": f"prefect.flow.{flow.id}",
+                    "prefect.resource.name": flow.name,
+                    "prefect.resource.role": "flow",
+                }
+            ],
+        )
+
+    async def test_upsert_existing_deployment_emits_updated_event(
+        self, client, deployment, flow
+    ):
+        data = DeploymentCreate(
+            name=deployment.name,
+            flow_id=flow.id,
+            description="updated via upsert",
+        ).model_dump(mode="json")
+        response = await client.post("/deployments/", json=data)
+        assert response.status_code == status.HTTP_200_OK
+
+        AssertingEventsClient.assert_emitted_event_with(
+            event="prefect.deployment.updated",
+            resource={
+                "prefect.resource.id": f"prefect.deployment.{deployment.id}",
+                "prefect.resource.name": deployment.name,
+            },
+        )
+
+    async def test_update_deployment_emits_updated_event(
+        self, client, deployment, flow
+    ):
+        response = await client.patch(
+            f"/deployments/{deployment.id}",
+            json={"description": "patched description"},
+        )
+        assert response.status_code == status.HTTP_204_NO_CONTENT
+
+        AssertingEventsClient.assert_emitted_event_with(
+            event="prefect.deployment.updated",
+            resource={
+                "prefect.resource.id": f"prefect.deployment.{deployment.id}",
+                "prefect.resource.name": deployment.name,
+            },
+            related=[
+                {
+                    "prefect.resource.id": f"prefect.flow.{flow.id}",
+                    "prefect.resource.name": flow.name,
+                    "prefect.resource.role": "flow",
+                }
+            ],
+            payload={
+                "updated_fields": ["description"],
+                "updates": {
+                    "description": {
+                        "from": None,
+                        "to": "patched description",
+                    }
+                },
+            },
+        )
+
+    async def test_update_deployment_with_no_changes_does_not_emit_event(
+        self, client, deployment
+    ):
+        # Patch with same description (None -> None should be no change)
+        response = await client.patch(
+            f"/deployments/{deployment.id}",
+            json={"tags": deployment.tags},
+        )
+        assert response.status_code == status.HTTP_204_NO_CONTENT
+
+        AssertingEventsClient.assert_no_emitted_event_with(
+            event="prefect.deployment.updated",
+        )
+
+    async def test_delete_deployment_emits_deleted_event(
+        self, client, deployment, flow
+    ):
+        deployment_id = deployment.id
+        deployment_name = deployment.name
+
+        response = await client.delete(f"/deployments/{deployment_id}")
+        assert response.status_code == status.HTTP_204_NO_CONTENT
+
+        AssertingEventsClient.assert_emitted_event_with(
+            event="prefect.deployment.deleted",
+            resource={
+                "prefect.resource.id": f"prefect.deployment.{deployment_id}",
+                "prefect.resource.name": deployment_name,
+            },
+            related=[
+                {
+                    "prefect.resource.id": f"prefect.flow.{flow.id}",
+                    "prefect.resource.name": flow.name,
+                    "prefect.resource.role": "flow",
+                }
+            ],
+        )
+
+    async def test_delete_nonexistent_deployment_does_not_emit_event(self, client):
+        response = await client.delete(f"/deployments/{uuid4()}")
+        assert response.status_code == status.HTTP_404_NOT_FOUND
+
+        AssertingEventsClient.assert_no_emitted_event_with(
+            event="prefect.deployment.deleted",
+        )
+
+    async def test_bulk_delete_deployments_emits_deleted_events(
+        self, client, flow, session
+    ):
+        # Create two deployments
+        dep1_data = DeploymentCreate(name="bulk-del-1", flow_id=flow.id).model_dump(
+            mode="json"
+        )
+        dep2_data = DeploymentCreate(name="bulk-del-2", flow_id=flow.id).model_dump(
+            mode="json"
+        )
+        r1 = await client.post("/deployments/", json=dep1_data)
+        r2 = await client.post("/deployments/", json=dep2_data)
+        dep1_id = r1.json()["id"]
+        dep2_id = r2.json()["id"]
+
+        # Reset events after creation
+        AssertingEventsClient.reset()
+
+        response = await client.post(
+            "/deployments/bulk_delete",
+            json={
+                "deployments": {
+                    "operator": "and_",
+                    "id": {"any_": [dep1_id, dep2_id]},
+                },
+            },
+        )
+        assert response.status_code == status.HTTP_200_OK
+
+        AssertingEventsClient.assert_emitted_event_with(
+            event="prefect.deployment.deleted",
+            resource={
+                "prefect.resource.id": f"prefect.deployment.{dep1_id}",
+                "prefect.resource.name": "bulk-del-1",
+            },
+        )
+        AssertingEventsClient.assert_emitted_event_with(
+            event="prefect.deployment.deleted",
+            resource={
+                "prefect.resource.id": f"prefect.deployment.{dep2_id}",
+                "prefect.resource.name": "bulk-del-2",
+            },
+        )
+
+    async def test_create_deployment_with_work_pool_includes_related_resources(
+        self, client, flow, work_pool, session
+    ):
+        data = DeploymentCreate(
+            name="wp-deployment",
+            flow_id=flow.id,
+            work_pool_name=work_pool.name,
+        ).model_dump(mode="json")
+        response = await client.post("/deployments/", json=data)
+        assert response.status_code == status.HTTP_201_CREATED
+        deployment_id = response.json()["id"]
+
+        AssertingEventsClient.assert_emitted_event_with(
+            event="prefect.deployment.created",
+            resource={
+                "prefect.resource.id": f"prefect.deployment.{deployment_id}",
+                "prefect.resource.name": "wp-deployment",
+            },
+            related=[
+                {
+                    "prefect.resource.id": f"prefect.flow.{flow.id}",
+                    "prefect.resource.name": flow.name,
+                    "prefect.resource.role": "flow",
+                },
+                {
+                    "prefect.resource.id": f"prefect.work-pool.{work_pool.id}",
+                    "prefect.resource.name": work_pool.name,
+                    "prefect.resource.role": "work-pool",
+                },
+            ],
+        )

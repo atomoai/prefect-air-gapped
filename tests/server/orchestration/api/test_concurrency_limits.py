@@ -10,6 +10,8 @@ from prefect.server.api.concurrency_limits_v2 import MinimalConcurrencyLimitResp
 from prefect.server.schemas.actions import ConcurrencyLimitCreate
 from prefect.settings import PREFECT_TASK_RUN_TAG_CONCURRENCY_SLOT_WAIT_SECONDS
 
+pytestmark = pytest.mark.clear_db
+
 
 class TestConcurrencyLimits:
     async def test_creating_concurrency_limits(self, session, client):
@@ -42,6 +44,40 @@ class TestConcurrencyLimits:
         assert upsert_response.status_code == status.HTTP_200_OK  # Update existing
         assert upsert_response.json()["concurrency_limit"] == 4242
         assert first_update < upsert_response.json()["updated"]
+
+    async def test_creating_concurrency_limit_of_zero(self, client: AsyncClient):
+        response = await client.post(
+            "/concurrency_limits/", json={"tag": "zero", "concurrency_limit": 0}
+        )
+        assert response.status_code == status.HTTP_201_CREATED
+        assert response.json()["concurrency_limit"] == 0
+
+    async def test_creating_negative_concurrency_limit_is_rejected(
+        self, client: AsyncClient
+    ):
+        response = await client.post(
+            "/concurrency_limits/", json={"tag": "negative", "concurrency_limit": -1}
+        )
+        assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+
+        read_response = await client.get("/concurrency_limits/tag/negative")
+        assert read_response.status_code == status.HTTP_404_NOT_FOUND
+
+    async def test_upserting_negative_concurrency_limit_is_rejected(
+        self, client: AsyncClient
+    ):
+        create_response = await client.post(
+            "/concurrency_limits/", json={"tag": "existing", "concurrency_limit": 3}
+        )
+        assert create_response.status_code == status.HTTP_201_CREATED
+
+        response = await client.post(
+            "/concurrency_limits/", json={"tag": "existing", "concurrency_limit": -1}
+        )
+        assert response.status_code == status.HTTP_422_UNPROCESSABLE_CONTENT
+
+        read_response = await client.get("/concurrency_limits/tag/existing")
+        assert read_response.json()["concurrency_limit"] == 3
 
     async def test_reading_concurrency_limits_by_id(self, session, client):
         data = ConcurrencyLimitCreate(

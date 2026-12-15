@@ -2,6 +2,7 @@ from datetime import datetime, timedelta, timezone
 from typing import List, Literal, Optional, Union
 from uuid import UUID
 
+import sqlalchemy as sa
 from fastapi import Body, Depends, HTTPException, Path
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -13,26 +14,36 @@ from prefect.server.concurrency.lease_storage import (
     ConcurrencyLimitLeaseMetadata,
     get_concurrency_lease_storage,
 )
-from prefect.server.database import PrefectDBInterface, provide_database_interface
+from prefect.server.database import PrefectDBInterface, aprovide_database_interface
 from prefect.server.schemas import actions
 from prefect.server.utilities.schemas import PrefectBaseModel
 from prefect.server.utilities.server import PrefectRouter
+from prefect.settings.context import get_current_settings
 from prefect.types._concurrency import ConcurrencyLeaseHolder
+from prefect.utilities.math import clamped_poisson_interval
 
 router: PrefectRouter = PrefectRouter(
     prefix="/v2/concurrency_limits", tags=["Concurrency Limits V2"]
 )
 
 
+def _global_concurrency_limit_response(
+    model: object, active_slots: float | int
+) -> schemas.responses.GlobalConcurrencyLimitResponse:
+    return schemas.responses.GlobalConcurrencyLimitResponse.model_validate(
+        model
+    ).model_copy(update={"active_slots": int(active_slots)})
+
+
 @router.post("/", status_code=status.HTTP_201_CREATED)
 async def create_concurrency_limit_v2(
     concurrency_limit: actions.ConcurrencyLimitV2Create,
-    db: PrefectDBInterface = Depends(provide_database_interface),
+    db: PrefectDBInterface = Depends(aprovide_database_interface),
 ) -> schemas.core.ConcurrencyLimitV2:
     """
     Create a task run concurrency limit.
 
-    For more information, see https://docs.prefect.io/v3/how-to-guides/workflows/global-concurrency-limits.
+    For more information, see https://www.prefect.io/docs/v3/how-to-guides/workflows/global-concurrency-limits.
     """
     async with db.session_context(begin_transaction=True) as session:
         model = await models.concurrency_limits_v2.create_concurrency_limit(
@@ -47,7 +58,7 @@ async def read_concurrency_limit_v2(
     id_or_name: Union[UUID, str] = Path(
         ..., description="The ID or name of the concurrency limit", alias="id_or_name"
     ),
-    db: PrefectDBInterface = Depends(provide_database_interface),
+    db: PrefectDBInterface = Depends(aprovide_database_interface),
 ) -> schemas.responses.GlobalConcurrencyLimitResponse:
     if isinstance(id_or_name, str):  # TODO: this seems like it shouldn't be necessary
         try:
@@ -56,40 +67,51 @@ async def read_concurrency_limit_v2(
             pass
     async with db.session_context() as session:
         if isinstance(id_or_name, UUID):
-            model = await models.concurrency_limits_v2.read_concurrency_limit(
-                session, concurrency_limit_id=id_or_name
-            )
+            where = db.ConcurrencyLimitV2.id == id_or_name
         else:
-            model = await models.concurrency_limits_v2.read_concurrency_limit(
-                session, name=id_or_name
-            )
+            where = db.ConcurrencyLimitV2.name == id_or_name
+        result = await session.execute(
+            sa.select(
+                db.ConcurrencyLimitV2,
+                models.concurrency_limits_v2.active_slots_after_decay(db).label(
+                    "active_slots"
+                ),
+            ).where(where)
+        )
+        row = result.first()
 
-    if not model:
+    if not row:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Concurrency Limit not found"
         )
 
-    return schemas.responses.GlobalConcurrencyLimitResponse.model_validate(model)
+    return _global_concurrency_limit_response(row[0], row.active_slots)
 
 
 @router.post("/filter")
 async def read_all_concurrency_limits_v2(
     limit: int = LimitBody(),
     offset: int = Body(0, ge=0),
-    db: PrefectDBInterface = Depends(provide_database_interface),
+    db: PrefectDBInterface = Depends(aprovide_database_interface),
 ) -> List[schemas.responses.GlobalConcurrencyLimitResponse]:
     async with db.session_context() as session:
-        concurrency_limits = (
-            await models.concurrency_limits_v2.read_all_concurrency_limits(
-                session=session,
-                limit=limit,
-                offset=offset,
-            )
-        )
+        query = sa.select(
+            db.ConcurrencyLimitV2,
+            models.concurrency_limits_v2.active_slots_after_decay(db).label(
+                "active_slots"
+            ),
+        ).order_by(db.ConcurrencyLimitV2.name)
+
+        if offset is not None:
+            query = query.offset(offset)
+        if limit is not None:
+            query = query.limit(limit)
+
+        result = await session.execute(query)
+        rows = result.all()
 
     return [
-        schemas.responses.GlobalConcurrencyLimitResponse.model_validate(limit)
-        for limit in concurrency_limits
+        _global_concurrency_limit_response(row[0], row.active_slots) for row in rows
     ]
 
 
@@ -99,7 +121,7 @@ async def update_concurrency_limit_v2(
     id_or_name: Union[UUID, str] = Path(
         ..., description="The ID or name of the concurrency limit", alias="id_or_name"
     ),
-    db: PrefectDBInterface = Depends(provide_database_interface),
+    db: PrefectDBInterface = Depends(aprovide_database_interface),
 ) -> None:
     if isinstance(id_or_name, str):  # TODO: this seems like it shouldn't be necessary
         try:
@@ -129,7 +151,7 @@ async def delete_concurrency_limit_v2(
     id_or_name: Union[UUID, str] = Path(
         ..., description="The ID or name of the concurrency limit", alias="id_or_name"
     ),
-    db: PrefectDBInterface = Depends(provide_database_interface),
+    db: PrefectDBInterface = Depends(aprovide_database_interface),
 ) -> None:
     if isinstance(id_or_name, str):  # TODO: this seems like it shouldn't be necessary
         try:
@@ -217,6 +239,24 @@ async def _generate_concurrency_locked_response(
     limits: list[schemas.core.ConcurrencyLimitV2],
     slots: int,
 ) -> HTTPException:
+    """
+    Generate a 423 Locked response when concurrency slots cannot be acquired.
+
+    Calculates an appropriate Retry-After header value based on the blocking limit's
+    characteristics. For limits without slot decay, caps avg_slot_occupancy_seconds
+    at a configured maximum to prevent excessive retry delays from long-running tasks:
+
+    - Tag-based limits (name starts with "tag:"): Capped at tag_concurrency_slot_wait_seconds
+      (default 30s) to restore V1 behavior that users relied on
+    - Other limits: Capped at maximum_concurrency_slot_wait_seconds (default 30s) to allow
+      more uniform queues while still preventing astronomical delays
+
+    Low average occupancies are always respected (e.g., 2s stays 2s, not forced higher).
+    Limits with slot decay use the decay rate directly without capping.
+
+    The final retry value includes jitter via clamped_poisson_interval to prevent
+    thundering herd when many tasks retry simultaneously.
+    """
     active_limits = [limit for limit in limits if bool(limit.active)]
 
     await models.concurrency_limits_v2.bulk_update_denied_slots(
@@ -234,13 +274,22 @@ async def _generate_concurrency_locked_response(
     blocking_limit = max((limit for limit in active_limits), key=num_blocking_slots)
     blocking_slots = num_blocking_slots(blocking_limit)
 
-    wait_time_per_slot = (
-        blocking_limit.avg_slot_occupancy_seconds
-        if blocking_limit.slot_decay_per_second == 0.0
-        else (1.0 / blocking_limit.slot_decay_per_second)
-    )
+    if blocking_limit.slot_decay_per_second == 0.0:
+        settings = get_current_settings()
+        max_wait = (
+            settings.server.tasks.tag_concurrency_slot_wait_seconds
+            if blocking_limit.name.startswith("tag:")
+            else settings.server.concurrency.maximum_concurrency_slot_wait_seconds
+        )
+        wait_time_per_slot = min(blocking_limit.avg_slot_occupancy_seconds, max_wait)
+        # Cap the total wait time at max_wait to prevent excessive retry delays
+        # when denied_slots accumulates from burst traffic
+        average_interval = min(wait_time_per_slot * blocking_slots, max_wait)
+    else:
+        wait_time_per_slot = 1.0 / blocking_limit.slot_decay_per_second
+        average_interval = wait_time_per_slot * blocking_slots
 
-    retry_after = wait_time_per_slot * blocking_slots
+    retry_after = clamped_poisson_interval(average_interval=average_interval)
 
     return HTTPException(
         status_code=status.HTTP_423_LOCKED,
@@ -253,13 +302,13 @@ async def _generate_concurrency_locked_response(
 @router.post("/increment", status_code=status.HTTP_200_OK)
 async def bulk_increment_active_slots(
     slots: int = Body(..., gt=0),
-    names: List[str] = Body(..., min_items=1),
+    names: List[str] = Body(..., min_length=1),
     mode: Literal["concurrency", "rate_limit"] = Body("concurrency"),
     create_if_missing: Optional[bool] = Body(
         None,
         deprecated="Limits must be explicitly created before acquiring concurrency slots.",
     ),
-    db: PrefectDBInterface = Depends(provide_database_interface),
+    db: PrefectDBInterface = Depends(aprovide_database_interface),
 ) -> List[MinimalConcurrencyLimitResponse]:
     async with db.session_context(begin_transaction=True) as session:
         acquired_limits, acquired = await _acquire_concurrency_slots(
@@ -288,7 +337,7 @@ async def bulk_increment_active_slots(
 @router.post("/increment-with-lease", status_code=status.HTTP_200_OK)
 async def bulk_increment_active_slots_with_lease(
     slots: int = Body(..., gt=0),
-    names: List[str] = Body(..., min_items=1),
+    names: List[str] = Body(..., min_length=1),
     mode: Literal["concurrency", "rate_limit"] = Body("concurrency"),
     lease_duration: float = Body(
         300,  # 5 minutes
@@ -300,7 +349,7 @@ async def bulk_increment_active_slots_with_lease(
         None,
         description="The holder of the lease with type (flow_run, task_run, or deployment) and id.",
     ),
-    db: PrefectDBInterface = Depends(provide_database_interface),
+    db: PrefectDBInterface = Depends(aprovide_database_interface),
 ) -> ConcurrencyLimitWithLeaseResponse:
     async with db.session_context(begin_transaction=True) as session:
         acquired_limits, acquired = await _acquire_concurrency_slots(
@@ -313,7 +362,10 @@ async def bulk_increment_active_slots_with_lease(
     if acquired:
         lease_storage = get_concurrency_lease_storage()
         lease = await lease_storage.create_lease(
-            resource_ids=[limit.id for limit in acquired_limits],
+            # Only active limits were incremented. Releasing the lease decrements
+            # its `resource_ids`, so an inactive limit enabled later must not be
+            # among them or the release would free another holder's slot.
+            resource_ids=[limit.id for limit in acquired_limits if limit.active],
             ttl=timedelta(seconds=lease_duration),
             metadata=ConcurrencyLimitLeaseMetadata(
                 slots=slots,
@@ -342,13 +394,13 @@ async def bulk_increment_active_slots_with_lease(
 @router.post("/decrement", status_code=status.HTTP_200_OK)
 async def bulk_decrement_active_slots(
     slots: int = Body(..., gt=0),
-    names: List[str] = Body(..., min_items=1),
+    names: List[str] = Body(..., min_length=1),
     occupancy_seconds: Optional[float] = Body(None, gt=0.0),
     create_if_missing: bool = Body(
         None,
         deprecated="Limits must be explicitly created before decrementing active slots.",
     ),
-    db: PrefectDBInterface = Depends(provide_database_interface),
+    db: PrefectDBInterface = Depends(aprovide_database_interface),
 ) -> List[MinimalConcurrencyLimitResponse]:
     async with db.session_context(begin_transaction=True) as session:
         limits = await models.concurrency_limits_v2.bulk_read_concurrency_limits(
@@ -380,7 +432,7 @@ async def bulk_decrement_active_slots_with_lease(
         description="The ID of the lease corresponding to the concurrency limits to decrement.",
         embed=True,
     ),
-    db: PrefectDBInterface = Depends(provide_database_interface),
+    db: PrefectDBInterface = Depends(aprovide_database_interface),
 ) -> None:
     lease_storage = get_concurrency_lease_storage()
     lease = await lease_storage.read_lease(lease_id)

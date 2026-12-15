@@ -16,24 +16,28 @@ jobs:
   benchmark:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
+          filter: blob:none
 
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       # For PRs, checkout the base branch to compare against
       - name: Checkout base branch
         if: github.base_ref
-        uses: actions/checkout@v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           ref: ${{ github.base_ref }}
           clean: true
           fetch-depth: 0
+          filter: blob:none
 
       - name: Clean Docker system
         run: |
@@ -49,7 +53,6 @@ jobs:
             --platform linux/amd64,linux/arm64 \
             --no-cache \
             --progress=plain \
-            --build-arg NODE_VERSION=20.19.0 \
             .
           end_time=$(date +%s)
           base_time=$((end_time - start_time))
@@ -58,11 +61,13 @@ jobs:
       # For PRs, checkout back to the PR's HEAD
       - name: Checkout PR branch
         if: github.base_ref
-        uses: actions/checkout@v5
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           ref: ${{ github.head_ref }}
           clean: true
           fetch-depth: 0
+          filter: blob:none
 
       - name: Clean Docker system again
         run: |
@@ -86,14 +91,14 @@ jobs:
         run: |
           CURRENT_TIME=${{ steps.build_time.outputs.build_time }}
 
-          if [ "${{ github.base_ref }}" != "" ]; then
+          if [ "$GITHUB_BASE_REF" != "" ]; then
             BASE_TIME=${{ steps.base_build_time.outputs.base_time }}
 
             echo "### 🏗️ Docker Build Time Comparison" >> $GITHUB_STEP_SUMMARY
             echo "" >> $GITHUB_STEP_SUMMARY
             echo "| Branch | Build Time | Difference |" >> $GITHUB_STEP_SUMMARY
             echo "|--------|------------|------------|" >> $GITHUB_STEP_SUMMARY
-            echo "| base (${{ github.base_ref }}) | ${BASE_TIME}s | - |" >> $GITHUB_STEP_SUMMARY
+            echo "| base ($GITHUB_BASE_REF) | ${BASE_TIME}s | - |" >> $GITHUB_STEP_SUMMARY
 
             DIFF=$((CURRENT_TIME - BASE_TIME))
             PERCENT=$(echo "scale=2; ($CURRENT_TIME - $BASE_TIME) * 100 / $BASE_TIME" | bc)
@@ -106,7 +111,7 @@ jobs:
               DIFF_TEXT="✨ No change"
             fi
 
-            echo "| current (${{ github.head_ref }}) | ${CURRENT_TIME}s | $DIFF_TEXT |" >> $GITHUB_STEP_SUMMARY
+            echo "| current ($GITHUB_HEAD_REF) | ${CURRENT_TIME}s | $DIFF_TEXT |" >> $GITHUB_STEP_SUMMARY
 
             # Fail if build time increased by more than 5%
             if (( $(echo "$PERCENT > 5" | bc -l) )); then

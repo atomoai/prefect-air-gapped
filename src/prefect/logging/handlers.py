@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import inspect
-import json
 import logging
 import sys
 import time
@@ -9,18 +8,19 @@ import traceback
 import uuid
 import warnings
 from contextlib import asynccontextmanager
-from typing import TYPE_CHECKING, Any, Dict, TextIO, Type
+from typing import TYPE_CHECKING, Any, Callable, Dict, TextIO, Type, cast
 
+import orjson
 from rich.console import Console
 from rich.highlighter import Highlighter, NullHighlighter
 from rich.theme import Theme
 from typing_extensions import Self
 
-import prefect.context
 from prefect._internal.concurrency.api import create_call, from_sync
 from prefect._internal.concurrency.event_loop import get_running_loop
 from prefect._internal.concurrency.services import BatchedQueueService
 from prefect._internal.concurrency.threads import in_global_loop
+from prefect.client.base import ServerType, determine_server_type
 from prefect.client.orchestration import get_client
 from prefect.client.schemas.actions import LogCreate
 from prefect.exceptions import MissingContextError
@@ -49,22 +49,67 @@ if TYPE_CHECKING:
     from prefect.client.schemas.objects import FlowRun, TaskRun
 
 
-class APILogWorker(BatchedQueueService[Dict[str, Any]]):
+_api_log_sink: Callable[[Dict[str, Any]], None] | None = None
+
+
+def set_api_log_sink(sink: Callable[[Dict[str, Any]], None] | None) -> None:
+    global _api_log_sink
+    _api_log_sink = sink
+
+
+def emit_api_log(log: Dict[str, Any]) -> None:
+    if _api_log_sink is not None:
+        _api_log_sink(log)
+        return
+
+    APILogWorker.instance().send(log)
+
+
+class APILogWorker(BatchedQueueService[bytes]):
     @property
     def max_batch_size(self) -> int:
+        # A batch takes logs until it reaches this size, and the last log it takes
+        # can be a maximum size log. Leave room for that log and for the opening
+        # bracket of the request body, so the request fits in the configured
+        # batch size. A batch always takes at least one log.
         return max(
             PREFECT_LOGGING_TO_API_BATCH_SIZE.value()
-            - PREFECT_LOGGING_TO_API_MAX_LOG_SIZE.value(),
-            PREFECT_LOGGING_TO_API_MAX_LOG_SIZE.value(),
+            - PREFECT_LOGGING_TO_API_MAX_LOG_SIZE.value()
+            - 1,
+            1,
         )
 
     @property
     def min_interval(self) -> float | None:
         return PREFECT_LOGGING_TO_API_BATCH_INTERVAL.value()
 
-    async def _handle_batch(self, items: list[dict[str, Any]]):
+    def send(self, item: Dict[str, Any] | bytes) -> None:
+        """
+        Queue a log to send to the API.
+
+        Accepts a `LogCreate`-compatible dict, such as one returned by
+        `APILogHandler.prepare`, or its serialized JSON. Logs are queued as JSON
+        so each one is held once and is not serialized again when its batch is
+        sent.
+        """
+        if isinstance(item, dict):
+            payload = orjson.dumps(
+                {key: value for key, value in item.items() if key != "__payload_size__"}
+            )
+            # orjson output can take far more memory than its length, about 1 KiB
+            # for a short log. Copy it so a backlog of queued logs holds only the
+            # JSON.
+            item = memoryview(payload).tobytes()
+        super().send(item)
+
+    async def _handle_batch(self, items: list[bytes]):
         try:
-            await self._client.create_logs(items)
+            await self._client.request(
+                "POST",
+                "/logs/",
+                content=b"[" + b",".join(items) + b"]",
+                headers={"Content-Type": "application/json"},
+            )
         except Exception as e:
             # Roughly replicate the behavior of the stdlib logger error handling
             if logging.raiseExceptions and sys.stderr:
@@ -91,8 +136,10 @@ class APILogWorker(BatchedQueueService[Dict[str, Any]]):
         # Ensure a unique worker is retrieved per relevant logging settings
         return super().instance(*settings, *args)
 
-    def _get_size(self, item: Dict[str, Any]) -> int:
-        return item.pop("__payload_size__", None) or len(json.dumps(item).encode())
+    def _get_size(self, item: bytes) -> int:
+        # Count the comma or closing bracket that follows each log in the request
+        # body, so a full batch stays within the configured batch size
+        return len(item) + 1
 
 
 class APILogHandler(logging.Handler):
@@ -145,7 +192,9 @@ class APILogHandler(logging.Handler):
         Send a log to the `APILogWorker`
         """
         try:
-            profile = prefect.context.get_settings_context()
+            from prefect.context import get_settings_context
+
+            profile = get_settings_context()
 
             if not profile.settings.logging.to_api.enabled:
                 return  # Respect the global settings toggle
@@ -153,7 +202,7 @@ class APILogHandler(logging.Handler):
                 return  # Do not send records that have opted out
 
             log = self.prepare(record)
-            APILogWorker.instance().send(log)
+            emit_api_log(log)
 
         except Exception:
             self.handleError(record)
@@ -198,7 +247,9 @@ class APILogHandler(logging.Handler):
 
         if not flow_run_id:
             try:
-                context = prefect.context.get_run_context()
+                from prefect.context import get_run_context
+
+                context = get_run_context()
             except MissingContextError:
                 raise MissingContextError(
                     f"Logger {record.name!r} attempted to send logs to the API without"
@@ -262,21 +313,21 @@ class APILogHandler(logging.Handler):
                 message=truncated_message,
             ).model_dump(mode="json")
 
-            log["__payload_truncated__"] = True
             log["__payload_size__"] = self._get_payload_size(log)
 
         return log
 
     def _get_payload_size(self, log: Dict[str, Any]) -> int:
-        return len(json.dumps(log).encode())
+        return len(orjson.dumps(log))
 
 
 class WorkerAPILogHandler(APILogHandler):
     def emit(self, record: logging.LogRecord) -> None:
-        # Open-source API servers do not currently support worker logs, and
-        # worker logs only have an associated worker ID when connected to Cloud,
-        # so we won't send worker logs to the API unless they have a worker ID.
-        if not getattr(record, "worker_id", None):
+        # Standalone worker logs (as opposed to run logs) are Cloud-only.
+        if (
+            not getattr(record, "worker_id", None)
+            or determine_server_type() != ServerType.CLOUD
+        ):
             return
         super().emit(record)
 
@@ -307,6 +358,43 @@ class WorkerAPILogHandler(APILogHandler):
             )
 
         return log
+
+
+class _SafeStreamHandler(StreamHandler):
+    """A StreamHandler that gracefully handles closed streams during teardown.
+
+    The stdlib StreamHandler.emit() catches ValueError internally and routes
+    it to handleError(), which prints a noisy traceback to sys.stderr. We
+    suppress that for ValueError so background threads logging after stream
+    teardown stay silent.
+
+    Context-managed locking also prevents asynchronous cancellation from
+    leaving the handler locked on Python 3.12 and earlier.
+    """
+
+    def handle(self, record: logging.LogRecord) -> bool:
+        filtered = self.filter(record)
+        if isinstance(filtered, logging.LogRecord):
+            record = filtered
+        if filtered:
+            lock = self.lock
+            assert lock is not None
+            with lock:
+                self.emit(record)
+        return cast(bool, filtered)
+
+    def flush(self) -> None:
+        lock = self.lock
+        assert lock is not None
+        with lock:
+            if self.stream and hasattr(self.stream, "flush"):
+                self.stream.flush()
+
+    def handleError(self, record: logging.LogRecord) -> None:
+        _, exc, _ = sys.exc_info()
+        if isinstance(exc, ValueError) and "closed file" in str(exc):
+            return
+        super().handleError(record)
 
 
 class PrefectConsoleHandler(StreamHandler):

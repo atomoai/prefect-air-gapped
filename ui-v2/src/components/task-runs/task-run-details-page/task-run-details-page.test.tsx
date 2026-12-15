@@ -75,6 +75,9 @@ describe("TaskRunDetailsPage", () => {
 			http.get(buildApiUrl("/ui/task_runs/:id"), () => {
 				return HttpResponse.json(mockTaskRun);
 			}),
+			http.post(buildApiUrl("/logs/filter"), () => {
+				return HttpResponse.json([]);
+			}),
 		);
 	});
 
@@ -145,7 +148,7 @@ describe("TaskRunDetailsPage", () => {
 		});
 
 		// Open the dropdown menu
-		const moreButton = screen.getByRole("button", { expanded: false });
+		const moreButton = screen.getByRole("button", { name: "Open menu" });
 		await user.click(moreButton);
 
 		// Wait for the dropdown menu to be visible and click the Copy ID option
@@ -182,7 +185,7 @@ describe("TaskRunDetailsPage", () => {
 		});
 
 		// Open the dropdown menu
-		const moreButton = screen.getByRole("button", { expanded: false });
+		const moreButton = screen.getByRole("button", { name: "Open menu" });
 		await user.click(moreButton);
 
 		// Wait for the dropdown menu to be visible and click the Delete option

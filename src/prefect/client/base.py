@@ -1,4 +1,5 @@
 import copy
+import math
 import sys
 import threading
 import time
@@ -7,6 +8,7 @@ from collections import defaultdict
 from collections.abc import AsyncGenerator, Awaitable, MutableMapping
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from logging import Logger
 from typing import TYPE_CHECKING, Any, Callable, Optional, Protocol, runtime_checkable
 
@@ -18,7 +20,9 @@ from typing_extensions import Self
 
 import prefect
 from prefect._internal.compatibility.starlette import status
+from prefect._internal.server_maintenance import record_maintenance_backoff
 from prefect.client import constants
+from prefect.client.attribution import get_attribution_headers
 from prefect.client.schemas.objects import CsrfToken
 from prefect.exceptions import PrefectHTTPStatusError
 from prefect.logging import get_logger
@@ -41,6 +45,20 @@ APP_LIFESPANS_REF_COUNTS: dict[tuple[int, int], int] = {}
 # Blocks concurrent access to the above dicts per thread. The index should be the thread
 # identity.
 APP_LIFESPANS_LOCKS: dict[int, anyio.Lock] = defaultdict(anyio.Lock)
+
+
+def _record_if_maintenance_backoff(
+    response: Optional[Response],
+    exc_info: Optional[tuple[Any, ...]],
+    retry_seconds: float,
+) -> None:
+    # After a retryable exception, `response` is still the previous attempt's.
+    if (
+        exc_info is None
+        and response is not None
+        and response.headers.get("Prefect-Maintenance") == "true"
+    ):
+        record_maintenance_backoff(retry_seconds)
 
 
 logger: Logger = get_logger("client")
@@ -176,6 +194,31 @@ class PrefectResponse(httpx.Response):
         return new_response
 
 
+def _parse_retry_after(value: str) -> float | None:
+    """
+    Parse a `Retry-After` header value into a number of seconds to wait.
+
+    Supports both forms allowed by RFC 9110: delay-seconds and HTTP-date. Returns
+    `None` if the value cannot be interpreted so callers can fall back to their
+    default backoff.
+    """
+    try:
+        seconds = float(value)
+    except ValueError:
+        try:
+            retry_at = parsedate_to_datetime(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if retry_at.tzinfo is None:
+            retry_at = retry_at.replace(tzinfo=timezone.utc)
+        seconds = (retry_at - datetime.now(timezone.utc)).total_seconds()
+
+    if not math.isfinite(seconds):
+        return None
+
+    return max(0.0, seconds)
+
+
 class PrefectHttpxAsyncClient(httpx.AsyncClient):
     """
     A Prefect wrapper for the async httpx client with support for retry-after headers
@@ -198,7 +241,11 @@ class PrefectHttpxAsyncClient(httpx.AsyncClient):
         self.csrf_token: Optional[str] = None
         self.csrf_token_expiration: Optional[datetime] = None
         self.csrf_client_id: uuid.UUID = uuid.uuid4()
+        self._csrf_token_lock: anyio.Lock = anyio.Lock()
         self.raise_on_all_errors: bool = raise_on_all_errors
+        # Track whether we've successfully connected to the server.
+        # Used to determine retry behavior for ConnectError.
+        self._has_connected: bool = False
 
         super().__init__(*args, **kwargs)
 
@@ -257,12 +304,14 @@ class PrefectHttpxAsyncClient(httpx.AsyncClient):
 
         is_change_request = request.method.lower() in {"post", "put", "patch", "delete"}
 
-        if self.enable_csrf_support and is_change_request:
-            await self._add_csrf_headers(request=request)
-
         while try_count <= PREFECT_CLIENT_MAX_RETRIES.value():
             retry_seconds = None
             exc_info = None
+
+            # Attach the client's current token to every attempt, since another
+            # request may have refreshed it while this one waited to retry
+            if self.enable_csrf_support and is_change_request:
+                await self._add_csrf_headers(request=request)
 
             try:
                 response = await send(request, *send_args, **send_kwargs)
@@ -279,17 +328,21 @@ class PrefectHttpxAsyncClient(httpx.AsyncClient):
                 # We got a response; check if it's a CSRF error, otherwise
                 # return immediately if it is not retryable
                 if (
-                    response.status_code == status.HTTP_403_FORBIDDEN
+                    is_change_request
+                    and response.status_code == status.HTTP_403_FORBIDDEN
                     and "Invalid CSRF token" in response.text
                 ):
-                    # We got a CSRF error, clear the token and try again
-                    self.csrf_token = None
-                    await self._add_csrf_headers(request)
+                    # Discard the token only if this request sent it; otherwise
+                    # another request has already replaced it
+                    if self.csrf_token == request.headers.get("Prefect-Csrf-Token"):
+                        self.csrf_token = None
                 elif response.status_code not in retry_codes:
                     return response
 
                 if "Retry-After" in response.headers:
-                    retry_seconds = float(response.headers["Retry-After"])
+                    retry_seconds = _parse_retry_after(response.headers["Retry-After"])
+
+            retry_after_from_header = retry_seconds is not None
 
             # Use an exponential back-off if not set in a header
             if retry_seconds is None:
@@ -298,7 +351,7 @@ class PrefectHttpxAsyncClient(httpx.AsyncClient):
             # Add jitter
             jitter_factor = PREFECT_CLIENT_RETRY_JITTER_FACTOR.value()
             if retry_seconds > 0 and jitter_factor > 0:
-                if response is not None and "Retry-After" in response.headers:
+                if retry_after_from_header:
                     # Always wait for _at least_ retry seconds if requested by the API
                     retry_seconds = bounded_poisson_interval(
                         retry_seconds, retry_seconds * (1 + jitter_factor)
@@ -323,6 +376,7 @@ class PrefectHttpxAsyncClient(httpx.AsyncClient):
                 f" {try_count}/{PREFECT_CLIENT_MAX_RETRIES.value() + 1}.",
                 exc_info=exc_info,
             )
+            _record_if_maintenance_backoff(response, exc_info, retry_seconds)
             await anyio.sleep(retry_seconds)
 
         assert response is not None, (
@@ -331,6 +385,16 @@ class PrefectHttpxAsyncClient(httpx.AsyncClient):
 
         # We ran out of retries, return the failed response
         return response
+
+    def _add_attribution_headers(self, request: Request) -> None:
+        """
+        Add attribution headers to identify the source of API requests.
+
+        These headers help Cloud track which flow runs, deployments, and workers
+        are generating API requests for usage attribution and rate limit debugging.
+        """
+        for header_name, header_value in get_attribution_headers().items():
+            request.headers[header_name] = header_value
 
     async def send(self, request: Request, *args: Any, **kwargs: Any) -> Response:
         """
@@ -343,6 +407,29 @@ class PrefectHttpxAsyncClient(httpx.AsyncClient):
         - 503 Service unavailable
         - Any additional status codes provided in `PREFECT_CLIENT_RETRY_EXTRA_CODES`
         """
+        # Add attribution headers for usage tracking
+        self._add_attribution_headers(request)
+
+        # Base exceptions that are always retried
+        retry_exceptions: tuple[type[Exception], ...] = (
+            httpx.ReadTimeout,
+            httpx.PoolTimeout,
+            httpx.ConnectTimeout,
+            # `ConnectionResetError` when reading socket raises as a `ReadError`
+            httpx.ReadError,
+            # Sockets can be closed during writes resulting in a `WriteError`
+            httpx.WriteError,
+            # Uvicorn bug, see https://github.com/PrefectHQ/prefect/issues/7512
+            httpx.RemoteProtocolError,
+            # HTTP2 bug, see https://github.com/PrefectHQ/prefect/issues/7442
+            httpx.LocalProtocolError,
+        )
+
+        # Only retry ConnectError after we've successfully connected once.
+        # This allows fast failure on initial connection issues (e.g., wrong URL)
+        # while still providing resilience during server restarts.
+        if self._has_connected:
+            retry_exceptions = retry_exceptions + (httpx.ConnectError,)
 
         super_send = super().send
         response = await self._send_with_retry(
@@ -357,20 +444,11 @@ class PrefectHttpxAsyncClient(httpx.AsyncClient):
                 status.HTTP_408_REQUEST_TIMEOUT,
                 *PREFECT_CLIENT_RETRY_EXTRA_CODES.value(),
             },
-            retry_exceptions=(
-                httpx.ReadTimeout,
-                httpx.PoolTimeout,
-                httpx.ConnectTimeout,
-                # `ConnectionResetError` when reading socket raises as a `ReadError`
-                httpx.ReadError,
-                # Sockets can be closed during writes resulting in a `WriteError`
-                httpx.WriteError,
-                # Uvicorn bug, see https://github.com/PrefectHQ/prefect/issues/7512
-                httpx.RemoteProtocolError,
-                # HTTP2 bug, see https://github.com/PrefectHQ/prefect/issues/7442
-                httpx.LocalProtocolError,
-            ),
+            retry_exceptions=retry_exceptions,
         )
+
+        # Mark that we've successfully connected to the server
+        self._has_connected = True
 
         # Convert to a Prefect response to add nicer errors messages
         response = PrefectResponse.from_httpx_response(response)
@@ -381,42 +459,69 @@ class PrefectHttpxAsyncClient(httpx.AsyncClient):
         return response
 
     async def _add_csrf_headers(self, request: Request):
-        now = datetime.now(timezone.utc)
-
         if not self.enable_csrf_support:
             return
 
-        if not self.csrf_token or (
-            self.csrf_token_expiration and now > self.csrf_token_expiration
-        ):
-            token_request = self.build_request(
-                "GET", f"/csrf-token?client={self.csrf_client_id}"
+        csrf_token = self._get_usable_csrf_token()
+        if csrf_token is None:
+            # The server replaces this client's token on every refresh, so refresh
+            # one request at a time and let waiting requests reuse the new token.
+            # If a refresh fails, the next waiting request tries its own rather than
+            # raising the same error. Requests then recover as soon as the server
+            # does, at the cost of failing one refresh at a time while it is down.
+            async with self._csrf_token_lock:
+                csrf_token = self._get_usable_csrf_token()
+                if csrf_token is None and self.enable_csrf_support:
+                    csrf_token = await self._refresh_csrf_token()
+
+            # The server does not issue CSRF tokens
+            if csrf_token is None:
+                return
+
+        request.headers["Prefect-Csrf-Token"] = csrf_token
+        request.headers["Prefect-Csrf-Client"] = str(self.csrf_client_id)
+
+    async def _refresh_csrf_token(self) -> str | None:
+        """
+        Request a new CSRF token and return it, or disable CSRF support and return
+        `None` if the server does not issue tokens.
+        """
+        token_request = self.build_request(
+            "GET", f"/csrf-token?client={self.csrf_client_id}"
+        )
+
+        try:
+            token_response = await self.send(token_request)
+        except PrefectHTTPStatusError as exc:
+            old_server = exc.response.status_code == status.HTTP_404_NOT_FOUND
+            unconfigured_server = (
+                exc.response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+                and "CSRF protection is disabled." in exc.response.text
             )
 
-            try:
-                token_response = await self.send(token_request)
-            except PrefectHTTPStatusError as exc:
-                old_server = exc.response.status_code == status.HTTP_404_NOT_FOUND
-                unconfigured_server = (
-                    exc.response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
-                    and "CSRF protection is disabled." in exc.response.text
-                )
+            if old_server or unconfigured_server:
+                # The token endpoint is either unavailable, suggesting an
+                # older server, or CSRF protection is disabled. In either
+                # case we should disable CSRF support.
+                self.enable_csrf_support = False
+                return None
 
-                if old_server or unconfigured_server:
-                    # The token endpoint is either unavailable, suggesting an
-                    # older server, or CSRF protection is disabled. In either
-                    # case we should disable CSRF support.
-                    self.enable_csrf_support = False
-                    return
+            raise
 
-                raise
+        token: CsrfToken = CsrfToken.model_validate(token_response.json())
+        self.csrf_token = token.token
+        self.csrf_token_expiration = token.expiration
+        return token.token
 
-            token: CsrfToken = CsrfToken.model_validate(token_response.json())
-            self.csrf_token = token.token
-            self.csrf_token_expiration = token.expiration
-
-        request.headers["Prefect-Csrf-Token"] = self.csrf_token
-        request.headers["Prefect-Csrf-Client"] = str(self.csrf_client_id)
+    def _get_usable_csrf_token(self) -> str | None:
+        """Return the client's CSRF token, or `None` if it is missing or expired."""
+        csrf_token = self.csrf_token
+        if csrf_token and not (
+            self.csrf_token_expiration
+            and datetime.now(timezone.utc) > self.csrf_token_expiration
+        ):
+            return csrf_token
+        return None
 
 
 class PrefectHttpxSyncClient(httpx.Client):
@@ -441,7 +546,15 @@ class PrefectHttpxSyncClient(httpx.Client):
         self.csrf_token: Optional[str] = None
         self.csrf_token_expiration: Optional[datetime] = None
         self.csrf_client_id: uuid.UUID = uuid.uuid4()
+        # Reentrant as a safeguard. The token request is sent while this lock is
+        # held and, being a GET, never reaches the CSRF handling that takes it; if
+        # it ever did, a `threading.Lock` would hang the thread silently, whereas
+        # the async client's `anyio.Lock` raises on re-entry.
+        self._csrf_token_lock: threading.RLock = threading.RLock()
         self.raise_on_all_errors: bool = raise_on_all_errors
+        # Track whether we've successfully connected to the server.
+        # Used to determine retry behavior for ConnectError.
+        self._has_connected: bool = False
 
         super().__init__(*args, **kwargs)
 
@@ -500,12 +613,14 @@ class PrefectHttpxSyncClient(httpx.Client):
 
         is_change_request = request.method.lower() in {"post", "put", "patch", "delete"}
 
-        if self.enable_csrf_support and is_change_request:
-            self._add_csrf_headers(request=request)
-
         while try_count <= PREFECT_CLIENT_MAX_RETRIES.value():
             retry_seconds = None
             exc_info = None
+
+            # Attach the client's current token to every attempt, since another
+            # request may have refreshed it while this one waited to retry
+            if self.enable_csrf_support and is_change_request:
+                self._add_csrf_headers(request=request)
 
             try:
                 response = send(request, *send_args, **send_kwargs)
@@ -522,17 +637,23 @@ class PrefectHttpxSyncClient(httpx.Client):
                 # We got a response; check if it's a CSRF error, otherwise
                 # return immediately if it is not retryable
                 if (
-                    response.status_code == status.HTTP_403_FORBIDDEN
+                    is_change_request
+                    and response.status_code == status.HTTP_403_FORBIDDEN
                     and "Invalid CSRF token" in response.text
                 ):
-                    # We got a CSRF error, clear the token and try again
-                    self.csrf_token = None
-                    self._add_csrf_headers(request)
+                    # Discard the token only if this request sent it; otherwise
+                    # another request has already replaced it. Compare under the
+                    # lock so a refresh in another thread cannot land in between.
+                    with self._csrf_token_lock:
+                        if self.csrf_token == request.headers.get("Prefect-Csrf-Token"):
+                            self.csrf_token = None
                 elif response.status_code not in retry_codes:
                     return response
 
                 if "Retry-After" in response.headers:
-                    retry_seconds = float(response.headers["Retry-After"])
+                    retry_seconds = _parse_retry_after(response.headers["Retry-After"])
+
+            retry_after_from_header = retry_seconds is not None
 
             # Use an exponential back-off if not set in a header
             if retry_seconds is None:
@@ -541,7 +662,7 @@ class PrefectHttpxSyncClient(httpx.Client):
             # Add jitter
             jitter_factor = PREFECT_CLIENT_RETRY_JITTER_FACTOR.value()
             if retry_seconds > 0 and jitter_factor > 0:
-                if response is not None and "Retry-After" in response.headers:
+                if retry_after_from_header:
                     # Always wait for _at least_ retry seconds if requested by the API
                     retry_seconds = bounded_poisson_interval(
                         retry_seconds, retry_seconds * (1 + jitter_factor)
@@ -566,6 +687,7 @@ class PrefectHttpxSyncClient(httpx.Client):
                 f" {try_count}/{PREFECT_CLIENT_MAX_RETRIES.value() + 1}.",
                 exc_info=exc_info,
             )
+            _record_if_maintenance_backoff(response, exc_info, retry_seconds)
             time.sleep(retry_seconds)
 
         assert response is not None, (
@@ -574,6 +696,16 @@ class PrefectHttpxSyncClient(httpx.Client):
 
         # We ran out of retries, return the failed response
         return response
+
+    def _add_attribution_headers(self, request: Request) -> None:
+        """
+        Add attribution headers to identify the source of API requests.
+
+        These headers help Cloud track which flow runs, deployments, and workers
+        are generating API requests for usage attribution and rate limit debugging.
+        """
+        for header_name, header_value in get_attribution_headers().items():
+            request.headers[header_name] = header_value
 
     def send(self, request: Request, *args: Any, **kwargs: Any) -> Response:
         """
@@ -586,6 +718,29 @@ class PrefectHttpxSyncClient(httpx.Client):
         - 503 Service unavailable
         - Any additional status codes provided in `PREFECT_CLIENT_RETRY_EXTRA_CODES`
         """
+        # Add attribution headers for usage tracking
+        self._add_attribution_headers(request)
+
+        # Base exceptions that are always retried
+        retry_exceptions: tuple[type[Exception], ...] = (
+            httpx.ReadTimeout,
+            httpx.PoolTimeout,
+            httpx.ConnectTimeout,
+            # `ConnectionResetError` when reading socket raises as a `ReadError`
+            httpx.ReadError,
+            # Sockets can be closed during writes resulting in a `WriteError`
+            httpx.WriteError,
+            # Uvicorn bug, see https://github.com/PrefectHQ/prefect/issues/7512
+            httpx.RemoteProtocolError,
+            # HTTP2 bug, see https://github.com/PrefectHQ/prefect/issues/7442
+            httpx.LocalProtocolError,
+        )
+
+        # Only retry ConnectError after we've successfully connected once.
+        # This allows fast failure on initial connection issues (e.g., wrong URL)
+        # while still providing resilience during server restarts.
+        if self._has_connected:
+            retry_exceptions = retry_exceptions + (httpx.ConnectError,)
 
         super_send = super().send
         response = self._send_with_retry(
@@ -600,20 +755,11 @@ class PrefectHttpxSyncClient(httpx.Client):
                 status.HTTP_408_REQUEST_TIMEOUT,
                 *PREFECT_CLIENT_RETRY_EXTRA_CODES.value(),
             },
-            retry_exceptions=(
-                httpx.ReadTimeout,
-                httpx.PoolTimeout,
-                httpx.ConnectTimeout,
-                # `ConnectionResetError` when reading socket raises as a `ReadError`
-                httpx.ReadError,
-                # Sockets can be closed during writes resulting in a `WriteError`
-                httpx.WriteError,
-                # Uvicorn bug, see https://github.com/PrefectHQ/prefect/issues/7512
-                httpx.RemoteProtocolError,
-                # HTTP2 bug, see https://github.com/PrefectHQ/prefect/issues/7442
-                httpx.LocalProtocolError,
-            ),
+            retry_exceptions=retry_exceptions,
         )
+
+        # Mark that we've successfully connected to the server
+        self._has_connected = True
 
         # Convert to a Prefect response to add nicer errors messages
         response = PrefectResponse.from_httpx_response(response)
@@ -624,42 +770,69 @@ class PrefectHttpxSyncClient(httpx.Client):
         return response
 
     def _add_csrf_headers(self, request: Request):
-        now = datetime.now(timezone.utc)
-
         if not self.enable_csrf_support:
             return
 
-        if not self.csrf_token or (
-            self.csrf_token_expiration and now > self.csrf_token_expiration
-        ):
-            token_request = self.build_request(
-                "GET", f"/csrf-token?client={self.csrf_client_id}"
+        csrf_token = self._get_usable_csrf_token()
+        if csrf_token is None:
+            # The server replaces this client's token on every refresh, so refresh
+            # one request at a time and let waiting requests reuse the new token.
+            # If a refresh fails, the next waiting request tries its own rather than
+            # raising the same error. Requests then recover as soon as the server
+            # does, at the cost of failing one refresh at a time while it is down.
+            with self._csrf_token_lock:
+                csrf_token = self._get_usable_csrf_token()
+                if csrf_token is None and self.enable_csrf_support:
+                    csrf_token = self._refresh_csrf_token()
+
+            # The server does not issue CSRF tokens
+            if csrf_token is None:
+                return
+
+        request.headers["Prefect-Csrf-Token"] = csrf_token
+        request.headers["Prefect-Csrf-Client"] = str(self.csrf_client_id)
+
+    def _refresh_csrf_token(self) -> str | None:
+        """
+        Request a new CSRF token and return it, or disable CSRF support and return
+        `None` if the server does not issue tokens.
+        """
+        token_request = self.build_request(
+            "GET", f"/csrf-token?client={self.csrf_client_id}"
+        )
+
+        try:
+            token_response = self.send(token_request)
+        except PrefectHTTPStatusError as exc:
+            old_server = exc.response.status_code == status.HTTP_404_NOT_FOUND
+            unconfigured_server = (
+                exc.response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
+                and "CSRF protection is disabled." in exc.response.text
             )
 
-            try:
-                token_response = self.send(token_request)
-            except PrefectHTTPStatusError as exc:
-                old_server = exc.response.status_code == status.HTTP_404_NOT_FOUND
-                unconfigured_server = (
-                    exc.response.status_code == status.HTTP_422_UNPROCESSABLE_ENTITY
-                    and "CSRF protection is disabled." in exc.response.text
-                )
+            if old_server or unconfigured_server:
+                # The token endpoint is either unavailable, suggesting an
+                # older server, or CSRF protection is disabled. In either
+                # case we should disable CSRF support.
+                self.enable_csrf_support = False
+                return None
 
-                if old_server or unconfigured_server:
-                    # The token endpoint is either unavailable, suggesting an
-                    # older server, or CSRF protection is disabled. In either
-                    # case we should disable CSRF support.
-                    self.enable_csrf_support = False
-                    return
+            raise
 
-                raise
+        token: CsrfToken = CsrfToken.model_validate(token_response.json())
+        self.csrf_token = token.token
+        self.csrf_token_expiration = token.expiration
+        return token.token
 
-            token: CsrfToken = CsrfToken.model_validate(token_response.json())
-            self.csrf_token = token.token
-            self.csrf_token_expiration = token.expiration
-
-        request.headers["Prefect-Csrf-Token"] = self.csrf_token
-        request.headers["Prefect-Csrf-Client"] = str(self.csrf_client_id)
+    def _get_usable_csrf_token(self) -> str | None:
+        """Return the client's CSRF token, or `None` if it is missing or expired."""
+        csrf_token = self.csrf_token
+        if csrf_token and not (
+            self.csrf_token_expiration
+            and datetime.now(timezone.utc) > self.csrf_token_expiration
+        ):
+            return csrf_token
+        return None
 
 
 class ServerType(AutoEnum):

@@ -3,9 +3,7 @@ import { CalendarIcon } from "@radix-ui/react-icons";
 import {
 	addDays,
 	addSeconds,
-	differenceInSeconds,
 	endOfDay,
-	endOfToday,
 	format,
 	isAfter,
 	isBefore,
@@ -14,8 +12,6 @@ import {
 	parseISO,
 	startOfDay,
 	startOfMinute,
-	startOfToday,
-	subSeconds,
 } from "date-fns";
 import {
 	secondsInDay,
@@ -49,6 +45,7 @@ import {
 	TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { cn } from "@/utils";
+import { mapValueToRange } from "./date-range-utils";
 
 // Types mirrored from legacy Vue `prefect-design/src/types/dateRange.ts`
 export type DateRangeSelectSpanValue = { type: "span"; seconds: number };
@@ -225,75 +222,6 @@ function getDateRangeSelectValueLabel(
 	}
 }
 
-// Map DateRangeSelectValue to concrete start/end and a span length for prev/next stepping
-type DateRangeWithTimeSpan = {
-	startDate: Date;
-	endDate: Date;
-	timeSpanInSeconds: number;
-};
-function nowWithoutMilliseconds(): Date {
-	const d = new Date();
-	d.setMilliseconds(0);
-	return d;
-}
-function getMultiplierForUnit(unit: DateRangeSelectAroundUnit): number {
-	switch (unit) {
-		case "second":
-			return 1;
-		case "minute":
-			return secondsInMinute;
-		case "hour":
-			return secondsInHour;
-		case "day":
-			return secondsInDay;
-	}
-}
-function mapValueToRange(
-	source: DateRangeSelectValue,
-): DateRangeWithTimeSpan | null {
-	if (!source) return null;
-	switch (source.type) {
-		case "range": {
-			const timeSpanInSeconds = differenceInSeconds(
-				source.endDate,
-				source.startDate,
-			);
-			return {
-				startDate: source.startDate,
-				endDate: source.endDate,
-				timeSpanInSeconds,
-			};
-		}
-		case "span": {
-			const now = nowWithoutMilliseconds();
-			const then = addSeconds(now, source.seconds);
-			const [startDate, endDate] = [now, then].sort(
-				(a, b) => a.getTime() - b.getTime(),
-			);
-			const timeSpanInSeconds = Math.abs(source.seconds);
-			return { startDate, endDate, timeSpanInSeconds };
-		}
-		case "around": {
-			const seconds = Math.abs(
-				source.quantity * getMultiplierForUnit(source.unit),
-			);
-			const startDate = subSeconds(source.date, seconds);
-			const endDate = addSeconds(source.date, seconds);
-			const timeSpanInSeconds = differenceInSeconds(endDate, startDate);
-			return { startDate, endDate, timeSpanInSeconds };
-		}
-		case "period": {
-			// Only Today supported currently
-			const startDate = startOfToday();
-			const endDate = endOfToday();
-			const timeSpanInSeconds = differenceInSeconds(endDate, startDate);
-			return { startDate, endDate, timeSpanInSeconds };
-		}
-		default:
-			return null;
-	}
-}
-
 export function RichDateRangeSelector({
 	value,
 	onValueChange,
@@ -319,6 +247,10 @@ export function RichDateRangeSelector({
 
 	function apply(next: DateRangeSelectValue) {
 		onValueChange(next);
+		setOpen(false);
+		setMode(null);
+	}
+	function cancel() {
 		setOpen(false);
 		setMode(null);
 	}
@@ -397,7 +329,7 @@ export function RichDateRangeSelector({
 					<Button
 						variant="outline"
 						size="icon"
-						className="-ml-px"
+						className="rounded-r-none bg-card dark:bg-background"
 						onClick={previous}
 						disabled={previousDisabled}
 						aria-label="Previous range"
@@ -422,7 +354,7 @@ export function RichDateRangeSelector({
 						id={id}
 						variant="outline"
 						className={cn(
-							"rounded-none border-x-0 min-w-64 justify-start text-left font-normal",
+							"rounded-none border-x-0 min-w-64 flex-1 justify-start text-left font-normal bg-card dark:bg-background",
 							isPlaceholder && "text-muted-foreground",
 						)}
 						disabled={disabled}
@@ -450,8 +382,12 @@ export function RichDateRangeSelector({
 								onApply={apply}
 							/>
 						)}
-						{mode === "around" && <AroundView onApply={apply} />}
-						{mode === "range" && <RangeView onApply={apply} />}
+						{mode === "around" && (
+							<AroundView onApply={apply} onCancel={cancel} />
+						)}
+						{mode === "range" && (
+							<RangeView onApply={apply} onCancel={cancel} />
+						)}
 					</div>
 				</PopoverContent>
 			</Popover>
@@ -460,7 +396,7 @@ export function RichDateRangeSelector({
 				<Button
 					variant="outline"
 					size="icon"
-					className="rounded-none -ml-px"
+					className="rounded-none -ml-px bg-card dark:bg-background"
 					onClick={clear}
 					aria-label="Clear date range"
 				>
@@ -473,7 +409,7 @@ export function RichDateRangeSelector({
 					<Button
 						variant="outline"
 						size="icon"
-						className="-ml-px"
+						className="rounded-l-none -ml-px bg-card dark:bg-background"
 						onClick={nextStep}
 						disabled={nextDisabled}
 						aria-label="Next range"
@@ -569,7 +505,7 @@ function RelativeView({
 		const [quantitySearch = ""] = search.match(/\d+/) ?? [];
 		const [unitSearch = ""] = search.match(/[a-zA-Z]+/) ?? [];
 		const [directionSearch = ""] = search.match(/[+-]+/) ?? [];
-		const parsed = Number.parseInt(quantitySearch);
+		const parsed = Number.parseInt(quantitySearch, 10);
 		const quantity = Number.isNaN(parsed) ? 1 : parsed;
 
 		const spans: Option[] = [
@@ -672,8 +608,10 @@ function RelativeView({
 // ----- Around a time -----
 function AroundView({
 	onApply,
+	onCancel,
 }: {
 	onApply: (value: DateRangeSelectValue) => void;
+	onCancel: () => void;
 }) {
 	const [dateIso, setDateIso] = React.useState<string | undefined>(undefined);
 	const [quantity, setQuantity] = React.useState<number>(15);
@@ -716,7 +654,7 @@ function AroundView({
 				</Select>
 			</div>
 			<div className="flex gap-2 justify-end">
-				<Button variant="ghost" onClick={() => onApply(null)}>
+				<Button variant="ghost" onClick={onCancel}>
 					Cancel
 				</Button>
 				<Button onClick={commit}>Apply</Button>
@@ -728,8 +666,10 @@ function AroundView({
 // ----- Range (date range calendar) -----
 function RangeView({
 	onApply,
+	onCancel,
 }: {
 	onApply: (value: DateRangeSelectValue) => void;
+	onCancel: () => void;
 }) {
 	const [range, setRange] = React.useState<{ from?: Date; to?: Date }>({});
 
@@ -828,7 +768,7 @@ function RangeView({
 				mode="range"
 				selected={selectedRange}
 				onSelect={handleCalendarSelect}
-				initialFocus
+				autoFocus
 				classNames={{ root: "mx-auto" }}
 			/>
 			<div className="grid grid-cols-1 gap-3">
@@ -922,12 +862,24 @@ function RangeView({
 				</div>
 			</div>
 			<div className="flex gap-2 justify-end">
-				<Button variant="ghost" onClick={() => onApply(null)}>
+				<Button variant="ghost" onClick={onCancel}>
 					Cancel
 				</Button>
-				<Button onClick={commit} disabled={!range.from || !range.to}>
-					Apply
-				</Button>
+				<Tooltip>
+					<TooltipTrigger asChild>
+						<span
+							tabIndex={!range.from || !range.to ? 0 : -1}
+							className="inline-flex"
+						>
+							<Button onClick={commit} disabled={!range.from || !range.to}>
+								Apply
+							</Button>
+						</span>
+					</TooltipTrigger>
+					{(!range.from || !range.to) && (
+						<TooltipContent>Select both a start and end date</TooltipContent>
+					)}
+				</Tooltip>
 			</div>
 		</div>
 	);

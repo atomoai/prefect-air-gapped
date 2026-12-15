@@ -2,6 +2,7 @@
 title: How to run flows in a long-lived Docker container
 sidebarTitle: Run flows in a static container
 description: Learn how to serve a flow in a long-lived Docker container
+keywords: ["Docker", "long-lived container", "serve", "static container"]
 ---
 
 The `.serve` method allows you to easily elevate a flow to a deployment, listening for scheduled work to execute [as a local process](/v3/how-to-guides/deployment_infra/run-flows-in-local-processes).
@@ -211,6 +212,12 @@ You can customize the host and port using environment variables:
 PREFECT_RUNNER_SERVER_HOST=0.0.0.0  # Allow external connections
 PREFECT_RUNNER_SERVER_PORT=8080      # Port for health checks
 ```
+
+### When the health check reports unhealthy
+
+The health endpoint returns `503` when the runner has not polled for scheduled runs within `PREFECT_RUNNER_SERVER_MISSED_POLLS_TOLERANCE` × `PREFECT_RUNNER_POLL_FREQUENCY` seconds (20 seconds by default). Before its first poll, the runner has the same window from when the webserver starts.
+
+When the API answers with a `Prefect-Maintenance: true` header, as Prefect Cloud does during a maintenance window, the runner waits out the `Retry-After` it was given and then tries again. The open source Prefect server does not send this header. While the runner waits, the window counts from the later of the last poll and the end of the last maintenance back-off, so the runner reports healthy throughout the maintenance and has the full window to poll again after it ends. Restarting the runner would not end the maintenance sooner, and it would stop the flow runs the runner is executing.
 
 ### Docker with health checks
 

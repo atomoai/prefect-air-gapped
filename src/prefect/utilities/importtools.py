@@ -1,4 +1,5 @@
 import ast
+import hashlib
 import importlib
 import importlib.util
 import os
@@ -95,7 +96,16 @@ def load_script_as_module(path: str) -> ModuleType:
 
     # fall back in case of filenames with the same names as modules
     if module_name in sys.modules:
-        module_name = f"__prefect_loader_{id(path)}__"
+        # Key on the resolved absolute path (via a short stable hash) so that
+        # repeated loads of the same file reuse the same `sys.modules` slot
+        # rather than leaking a fresh entry every call. Previously this used
+        # `id(path)`, which is the identity of the Python string argument --
+        # fresh on every call site -- so callers that loaded the same file in
+        # a loop grew `sys.modules` unboundedly.
+        path_digest = hashlib.sha1(
+            str(Path(path).resolve()).encode("utf-8")
+        ).hexdigest()[:16]
+        module_name = f"__prefect_loader_{path_digest}__"
 
     spec = importlib.util.spec_from_file_location(
         module_name,
@@ -107,13 +117,21 @@ def load_script_as_module(path: str) -> ModuleType:
         assert spec.loader is not None
 
     module = importlib.util.module_from_spec(spec)
-    sys.modules[module_name] = module
 
     try:
         with _get_sys_path_lock():
             sys.path.insert(0, working_directory)
             sys.path.insert(0, parent_path)
-            spec.loader.exec_module(module)
+            sys.modules[module_name] = module
+            try:
+                spec.loader.exec_module(module)
+            except BaseException:
+                # Match the import system: drop a module whose execution failed so
+                # later imports of the same name re-run it instead of getting a
+                # half-run module
+                if sys.modules.get(module_name) is module:
+                    del sys.modules[module_name]
+                raise
     except Exception as exc:
         raise ScriptError(user_exc=exc, path=path) from exc
 

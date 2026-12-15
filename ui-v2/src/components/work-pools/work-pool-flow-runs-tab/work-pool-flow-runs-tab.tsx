@@ -5,12 +5,10 @@ import {
 	buildPaginateFlowRunsQuery,
 	type FlowRunsCountFilter,
 	type FlowRunsPaginateFilter,
-	type FlowRunWithFlow,
 } from "@/api/flow-runs";
 import { buildListFlowsQuery, type Flow } from "@/api/flows";
 import { FlowRunsList } from "@/components/flow-runs/flow-runs-list";
 import { StateFilter } from "@/components/flow-runs/flow-runs-list/flow-runs-filters/state-filter";
-import type { FlowRunState } from "@/components/flow-runs/flow-runs-list/flow-runs-filters/state-filters.constants";
 import {
 	FlowRunsPagination,
 	type PaginationState,
@@ -32,9 +30,7 @@ export const WorkPoolFlowRunsTab = ({
 		page: 1,
 	});
 	const [searchTerm, setSearchTerm] = useState("");
-	const [selectedStates, setSelectedStates] = useState<Set<FlowRunState>>(
-		new Set(),
-	);
+	const [selectedStates, setSelectedStates] = useState<Set<string>>(new Set());
 
 	// Debounce the search term to avoid too many API calls
 	const debouncedSearchTerm = useDebounce(searchTerm, 500);
@@ -170,7 +166,7 @@ export const WorkPoolFlowRunsTab = ({
 					flow,
 				};
 			})
-			.filter((flowRun) => flowRun !== null) as FlowRunWithFlow[];
+			.filter((flowRun) => flowRun !== null);
 	}, [paginatedData?.results, flows]);
 
 	const handleSearchChange = useCallback(
@@ -190,7 +186,7 @@ export const WorkPoolFlowRunsTab = ({
 	);
 
 	const handleStateFilterChange = useCallback(
-		(newSelectedStates: Set<FlowRunState>) => {
+		(newSelectedStates: Set<string>) => {
 			setSelectedStates(newSelectedStates);
 			// Reset to first page when filtering
 			setPagination((prev) => ({ ...prev, page: 1 }));

@@ -5,7 +5,9 @@ import orjson
 import pydantic
 import pytest
 
+from prefect.client.orchestration import PrefectClient
 from prefect.client.schemas.objects import FlowRunInput
+from prefect.client.schemas.responses import SetStateStatus
 from prefect.context import FlowRunContext
 from prefect.flows import flow
 from prefect.input import (
@@ -22,6 +24,7 @@ from prefect.input.run_input import (
     run_input_subclass_from_type,
     send_input,
 )
+from prefect.server.database import orm_models
 from prefect.states import Paused, Running, Suspended
 
 
@@ -91,7 +94,7 @@ async def test_save_stores_provided_description(flow_run_context):
 
 
 def test_save_works_sync():
-    @flow
+    @flow(name=f"test_save_works_sync_{uuid4()}")
     def test_flow():
         keyset = keyset_from_base_key("person")
         Person.save(keyset)
@@ -140,7 +143,7 @@ async def test_load_populates_metadata(flow_run_context):
 
 
 async def test_load_works_sync():
-    @flow
+    @flow(name=f"test_load_works_sync_{uuid4()}")
     def test_flow():
         keyset = keyset_from_base_key("person")
         create_flow_run_input(
@@ -180,8 +183,7 @@ async def test_load_fails_validation_raises_exception(flow_run_context):
     )
 
     with pytest.raises(pydantic.ValidationError, match="boolean"):
-        person = await Person.load(keyset)
-        assert isinstance(person, Person)
+        await Person.load(keyset)
 
 
 async def test_load_from_flow_run_input(flow_run_context):
@@ -204,6 +206,42 @@ async def test_load_from_flow_run_input(flow_run_context):
         receiver=flow_run_context.flow_run.id,
         sender=flow_run_input.sender,
     )
+
+
+class Count(RunInput):
+    count: int
+
+
+async def test_load_after_resume_preserves_integer_beyond_64_bit_range(
+    flow_run: orm_models.FlowRun, prefect_client: PrefectClient
+):
+    count = 2**64 + 1
+    paused = Paused(pause_key="1")
+    keyset = keyset_from_paused_state(paused)
+    paused.state_details.run_input_keyset = keyset
+    await prefect_client.set_flow_run_state(flow_run.id, Running(), force=True)
+    await prefect_client.set_flow_run_state(flow_run.id, paused, force=True)
+    await Count.save(keyset, flow_run_id=flow_run.id)
+
+    result = await prefect_client.resume_flow_run(
+        flow_run.id, run_input={"count": count}
+    )
+    assert result.status == SetStateStatus.ACCEPT
+
+    assert (await Count.load(keyset, flow_run_id=flow_run.id)).count == count
+    assert read_flow_run_input(
+        keyset["response"], flow_run_id=flow_run.id, _sync=True
+    ) == {"count": count}
+
+
+def test_load_from_flow_run_input_preserves_integer_beyond_64_bit_range():
+    flow_run_input = FlowRunInput(
+        flow_run_id=uuid4(),
+        key="count-response",
+        value=f'{{"count": {2**64 + 1}}}',
+    )
+
+    assert Count.load_from_flow_run_input(flow_run_input).count == 2**64 + 1
 
 
 async def test_with_initial_data(flow_run_context):
@@ -267,7 +305,7 @@ async def test_respond_functions_sync(flow_run):
 
     person = Person.load_from_flow_run_input(flow_run_input)
 
-    @flow
+    @flow(name=f"test_respond_functions_sync_{uuid4()}")
     def test_flow():
         person.respond(Place(city="New York", state="NY"))
 
@@ -359,7 +397,7 @@ async def test_automatic_input_send_to(flow_run):
 
 
 async def test_automatic_input_send_to_works_sync(flow_run):
-    @flow
+    @flow(name=f"test_automatic_input_send_to_works_sync_{uuid4()}")
     def test_flow():
         send_input(1, flow_run_id=flow_run.id)
 
@@ -429,7 +467,7 @@ async def test_send_to_works_sync(flow_run):
 
     person = Person.load_from_flow_run_input(flow_run_input)
 
-    @flow
+    @flow(name=f"test_send_to_works_sync_{uuid4()}")
     def test_flow():
         person.send_to(flow_run_id=flow_run.id)
 
@@ -488,13 +526,6 @@ async def test_automatic_input_can_receive_metadata(flow_run):
     assert received.value == 1
 
 
-async def test_automatic_input_can_receive_without_metadata(flow_run):
-    await send_input(1, flow_run_id=flow_run.id)
-
-    received = await receive_input(int, flow_run_id=flow_run.id, timeout=0.1).next()
-    assert received == 1
-
-
 async def test_automatic_input_receive_multiple_values(flow_run):
     async def send():
         for city in [("New York", "NY"), ("Boston", "MA"), ("Chicago", "IL")]:
@@ -526,7 +557,7 @@ async def test_automatic_input_receive_works_sync(flow_run):
 
     received = []
 
-    @flow
+    @flow(name=f"test_automatic_input_receive_works_sync_{uuid4()}")
     def test_flow():
         for city in receive_input(
             Tuple[str, str], flow_run_id=flow_run.id, timeout=5, poll_interval=0.1
@@ -604,22 +635,6 @@ async def test_automatic_input_receive_can_can_raise_timeout_errors_as_generator
             pass
 
 
-async def test_automatic_input_receive_can_can_raise_timeout_errors_as_generator_sync(
-    flow_run,
-):
-    with pytest.raises(TimeoutError):
-        async for _ in receive_input(
-            int,
-            flow_run_id=flow_run.id,
-            timeout=0,
-            poll_interval=0.1,
-            # Normally the loop would just exit, but this causes it to raise
-            # when it doesn't receive a value for `timeout` seconds.
-            raise_timeout_error=True,
-        ):
-            pass
-
-
 async def test_automatic_input_receive_run_input_subclass(flow_run):
     await send_input(Place(city="New York", state="NY"), flow_run_id=flow_run.id)
 
@@ -659,7 +674,7 @@ async def test_receive_works_sync(flow_run):
 
     received = []
 
-    @flow
+    @flow(name=f"test_receive_works_sync_{uuid4()}")
     def test_flow():
         for place in Place.receive(
             flow_run_id=flow_run.id, timeout=5, poll_interval=0.1
@@ -729,7 +744,7 @@ async def test_receive_can_raise_timeout_errors_as_generator(flow_run):
 def test_receive_can_raise_timeout_errors_as_generator_sync(flow_run):
     with pytest.raises(TimeoutError):
 
-        @flow
+        @flow(name=f"test_receive_can_raise_timeout_errors_as_generator_sync_{uuid4()}")
         def test_flow():
             for _ in Place.receive(
                 flow_run_id=flow_run.id,
@@ -780,3 +795,107 @@ def test_with_initial_data_preserves_optional_type_annotations():
     assert instance_overridden.name == "Bob"
     assert instance_overridden.email == "bob@example.com"
     assert instance_overridden.age == 25
+
+
+class TestAsyncDispatchMigration:
+    """Tests for the async_dispatch migration of run_input methods."""
+
+    async def test_asave_stores_schema(self, flow_run_context):
+        """Test that asave (explicit async) stores schema correctly."""
+        keyset = keyset_from_base_key("person")
+        await Person.asave(keyset)
+        schema = await read_flow_run_input(key=keyset["schema"])
+        assert set(schema["properties"].keys()) == {
+            "name",
+            "email",
+            "human",
+        }
+
+    async def test_aload_returns_instance(self, flow_run_context):
+        """Test that aload (explicit async) returns correct instance."""
+        keyset = keyset_from_base_key("person")
+        await create_flow_run_input(
+            keyset["response"],
+            value={"name": "Bob", "email": "bob@bob.bob", "human": True},
+        )
+
+        person = await Person.aload(keyset)
+        assert isinstance(person, Person)
+        assert person.name == "Bob"
+        assert person.email == "bob@bob.bob"
+        assert person.human is True
+
+    async def test_arespond_sends_input(self, flow_run):
+        """Test that arespond (explicit async) sends input correctly."""
+        flow_run_input = FlowRunInput(
+            flow_run_id=uuid4(),
+            key="person-response",
+            value=orjson.dumps(
+                {"name": "Bob", "email": "bob@example.com", "human": True}
+            ).decode(),
+            sender=f"prefect.flow-run.{flow_run.id}",
+        )
+
+        person = Person.load_from_flow_run_input(flow_run_input)
+        await person.arespond(Place(city="New York", state="NY"))
+
+        place = await Place.receive(flow_run_id=flow_run.id, timeout=0.1).next()
+        assert isinstance(place, Place)
+        assert place.city == "New York"
+        assert place.state == "NY"
+
+    async def test_asend_to_sends_input(self, flow_run):
+        """Test that asend_to (explicit async) sends input correctly."""
+        flow_run_input = FlowRunInput(
+            flow_run_id=uuid4(),
+            key="person-response",
+            value=orjson.dumps(
+                {"name": "Bob", "email": "bob@example.com", "human": True}
+            ).decode(),
+        )
+
+        person = Person.load_from_flow_run_input(flow_run_input)
+        await person.asend_to(flow_run_id=flow_run.id)
+
+        received = await Person.receive(flow_run_id=flow_run.id, timeout=0.1).next()
+        assert isinstance(received, Person)
+        assert person.name == "Bob"
+        assert person.email == "bob@example.com"
+        assert person.human is True
+
+    async def test_asend_input_sends_input(self, flow_run):
+        """Test that asend_input (explicit async) sends input correctly."""
+        from prefect.input.run_input import asend_input
+
+        await asend_input(1, flow_run_id=flow_run.id)
+
+        received = await receive_input(int, flow_run_id=flow_run.id, timeout=0.1).next()
+        assert received == 1
+
+    async def test_anext_returns_input(self, flow_run):
+        """Test that anext (explicit async) returns input correctly."""
+        await send_input(1, flow_run_id=flow_run.id)
+
+        handler = receive_input(int, flow_run_id=flow_run.id, timeout=0.1)
+        received = await handler.anext()
+        assert received == 1
+
+    async def test_filter_for_inputs_returns_inputs(self, flow_run):
+        """Test that filter_for_inputs (async) returns inputs correctly."""
+        await send_input(1, flow_run_id=flow_run.id)
+
+        handler = receive_input(int, flow_run_id=flow_run.id, timeout=0.1)
+        inputs = await handler.filter_for_inputs()
+        assert len(inputs) == 1
+
+    def test_filter_for_inputs_sync_returns_inputs(self, flow_run):
+        """Test that filter_for_inputs_sync returns inputs correctly."""
+
+        @flow(name=f"test_filter_for_inputs_sync_returns_inputs_{uuid4()}")
+        def test_flow():
+            send_input(1, flow_run_id=flow_run.id)
+            handler = receive_input(int, flow_run_id=flow_run.id, timeout=0.1)
+            inputs = handler.filter_for_inputs_sync()
+            assert len(inputs) == 1
+
+        test_flow()

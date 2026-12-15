@@ -3,15 +3,13 @@ from __future__ import annotations
 import warnings
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
+from uuid import UUID
 
 from httpx import HTTPStatusError
 
-from prefect.client.base import ServerType
 from prefect.client.orchestration.base import BaseAsyncClient, BaseClient
 
 if TYPE_CHECKING:
-    from uuid import UUID
-
     from prefect.client.schemas.actions import (
         WorkPoolCreate,
         WorkPoolUpdate,
@@ -25,7 +23,10 @@ if TYPE_CHECKING:
         WorkerMetadata,
         WorkPool,
     )
-    from prefect.client.schemas.responses import WorkerFlowRunResponse
+    from prefect.client.schemas.responses import (
+        WorkerFlowRunResponse,
+        WorkPoolConcurrencyStatus,
+    )
 
 from prefect.exceptions import ObjectAlreadyExists, ObjectNotFound, ObjectUnsupported
 
@@ -38,18 +39,16 @@ class WorkPoolClient(BaseClient):
         heartbeat_interval_seconds: float | None = None,
         get_worker_id: bool = False,
         worker_metadata: "WorkerMetadata | None" = None,
-    ) -> "UUID | None":
+    ) -> UUID | None:
         """
         Sends a worker heartbeat for a given work pool.
 
         Args:
             work_pool_name: The name of the work pool to heartbeat against.
             worker_name: The name of the worker sending the heartbeat.
-            return_id: Whether to return the worker ID. Note: will return `None` if the connected server does not support returning worker IDs, even if `return_id` is `True`.
+            get_worker_id: Whether to return the worker ID. Note: will return `None` if the connected server does not support returning worker IDs, even if `get_worker_id` is `True`.
             worker_metadata: Metadata about the worker to send to the server.
         """
-        from uuid import UUID
-
         params: dict[str, Any] = {
             "name": worker_name,
             "heartbeat_interval_seconds": heartbeat_interval_seconds,
@@ -65,19 +64,9 @@ class WorkPoolClient(BaseClient):
             path_params={"work_pool_name": work_pool_name},
             json=params,
         )
-        from prefect.settings import get_current_settings
-
-        if (
-            (
-                self.server_type == ServerType.CLOUD
-                or get_current_settings().testing.test_mode
-            )
-            and get_worker_id
-            and resp.status_code == 200
-        ):
+        if get_worker_id and resp.status_code == 200:
             return UUID(resp.text)
-        else:
-            return None
+        return None
 
     def read_workers_for_work_pool(
         self,
@@ -316,6 +305,47 @@ class WorkPoolClient(BaseClient):
 
         return WorkerFlowRunResponse.model_validate_list(response.json())
 
+    def read_work_pool_concurrency_status(
+        self,
+        work_pool_name: str,
+        page: int = 1,
+        limit: int | None = None,
+        flow_run_limit: int = 10,
+    ) -> "WorkPoolConcurrencyStatus":
+        """
+        Reads concurrency status for a work pool.
+
+        Args:
+            work_pool_name: The name of the work pool.
+            page: Page number (1-indexed).
+            limit: Max queues per page (server default if None).
+            flow_run_limit: Max flow runs per queue (0-200).
+
+        Returns:
+            Paginated concurrency status with per-queue breakdown.
+        """
+        from prefect.client.schemas.responses import WorkPoolConcurrencyStatus
+
+        body: dict[str, Any] = {"page": page}
+        if limit is not None:
+            body["limit"] = limit
+        body["flow_run_limit"] = flow_run_limit
+
+        try:
+            response = self.request(
+                "POST",
+                "/work_pools/{name}/concurrency_status",
+                path_params={"name": work_pool_name},
+                json=body,
+            )
+        except HTTPStatusError as e:
+            if e.response.status_code == 404:
+                raise ObjectNotFound(http_exc=e) from e
+            else:
+                raise
+
+        return WorkPoolConcurrencyStatus.model_validate(response.json())
+
 
 class WorkPoolAsyncClient(BaseAsyncClient):
     async def send_worker_heartbeat(
@@ -325,18 +355,16 @@ class WorkPoolAsyncClient(BaseAsyncClient):
         heartbeat_interval_seconds: float | None = None,
         get_worker_id: bool = False,
         worker_metadata: "WorkerMetadata | None" = None,
-    ) -> "UUID | None":
+    ) -> UUID | None:
         """
         Sends a worker heartbeat for a given work pool.
 
         Args:
             work_pool_name: The name of the work pool to heartbeat against.
             worker_name: The name of the worker sending the heartbeat.
-            return_id: Whether to return the worker ID. Note: will return `None` if the connected server does not support returning worker IDs, even if `return_id` is `True`.
+            get_worker_id: Whether to return the worker ID. Note: will return `None` if the connected server does not support returning worker IDs, even if `get_worker_id` is `True`.
             worker_metadata: Metadata about the worker to send to the server.
         """
-        from uuid import UUID
-
         params: dict[str, Any] = {
             "name": worker_name,
             "heartbeat_interval_seconds": heartbeat_interval_seconds,
@@ -352,19 +380,9 @@ class WorkPoolAsyncClient(BaseAsyncClient):
             path_params={"work_pool_name": work_pool_name},
             json=params,
         )
-        from prefect.settings import get_current_settings
-
-        if (
-            (
-                self.server_type == ServerType.CLOUD
-                or get_current_settings().testing.test_mode
-            )
-            and get_worker_id
-            and resp.status_code == 200
-        ):
+        if get_worker_id and resp.status_code == 200:
             return UUID(resp.text)
-        else:
-            return None
+        return None
 
     async def read_workers_for_work_pool(
         self,
@@ -481,6 +499,8 @@ class WorkPoolAsyncClient(BaseAsyncClient):
                 json=work_pool.model_dump(mode="json", exclude_unset=True),
             )
         except HTTPStatusError as e:
+            if e.response.status_code == 403 and "plan does not support" in str(e):
+                raise ObjectUnsupported(http_exc=e) from e
             if e.response.status_code == 409:
                 if overwrite:
                     existing_work_pool = await self.read_work_pool(
@@ -599,3 +619,44 @@ class WorkPoolAsyncClient(BaseAsyncClient):
                 raise
 
         return WorkerFlowRunResponse.model_validate_list(response.json())
+
+    async def read_work_pool_concurrency_status(
+        self,
+        work_pool_name: str,
+        page: int = 1,
+        limit: int | None = None,
+        flow_run_limit: int = 10,
+    ) -> "WorkPoolConcurrencyStatus":
+        """
+        Reads concurrency status for a work pool.
+
+        Args:
+            work_pool_name: The name of the work pool.
+            page: Page number (1-indexed).
+            limit: Max queues per page (server default if None).
+            flow_run_limit: Max flow runs per queue (0-200).
+
+        Returns:
+            Paginated concurrency status with per-queue breakdown.
+        """
+        from prefect.client.schemas.responses import WorkPoolConcurrencyStatus
+
+        body: dict[str, Any] = {"page": page}
+        if limit is not None:
+            body["limit"] = limit
+        body["flow_run_limit"] = flow_run_limit
+
+        try:
+            response = await self.request(
+                "POST",
+                "/work_pools/{name}/concurrency_status",
+                path_params={"name": work_pool_name},
+                json=body,
+            )
+        except HTTPStatusError as e:
+            if e.response.status_code == 404:
+                raise ObjectNotFound(http_exc=e) from e
+            else:
+                raise
+
+        return WorkPoolConcurrencyStatus.model_validate(response.json())

@@ -7,6 +7,7 @@ import { TaskRunConcurrencyLimitDetails } from "@/components/concurrency/task-ru
 import { TaskRunConcurrencyLimitHeader } from "@/components/concurrency/task-run-concurrency-limits/task-run-concurrency-limit-header";
 import { Card } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
+import { usePageTitle } from "@/hooks/use-page-title";
 import {
 	type Dialogs,
 	TaskRunConcurrencyLimitDialog,
@@ -24,6 +25,7 @@ export const TaskRunConcurrencyLimitPage = ({
 	const { data } = useSuspenseQuery(
 		buildConcurrenyLimitDetailsActiveRunsQuery(id),
 	);
+	usePageTitle(`Concurrency Limit: ${data.taskRunConcurrencyLimit.tag}`);
 
 	const handleOpenDeleteDialog = () => setOpenDialog("delete");
 	const handleOpenResetDialog = () => setOpenDialog("reset");
@@ -46,18 +48,32 @@ export const TaskRunConcurrencyLimitPage = ({
 					onDelete={handleOpenDeleteDialog}
 					onReset={handleOpenResetDialog}
 				/>
-				<div className="grid gap-4" style={{ gridTemplateColumns: "3fr 1fr" }}>
-					<TaskRunConcurrencyLimitTabNavigation>
-						<Await
-							promise={activeTaskRunsPromise}
-							fallback={<SkeletonLoading length={numActiveTaskRuns} />}
+				<div className="flex flex-col xl:flex-row xl:gap-8">
+					<div className="flex-1 min-w-0">
+						<TaskRunConcurrencyLimitTabNavigation
+							detailsContent={
+								<TaskRunConcurrencyLimitDetails
+									data={taskRunConcurrencyLimit}
+								/>
+							}
 						>
-							{(activeTaskRuns) => (
-								<TaskRunConcurrencyLimitActiveTaskRuns data={activeTaskRuns} />
-							)}
-						</Await>
-					</TaskRunConcurrencyLimitTabNavigation>
-					<TaskRunConcurrencyLimitDetails data={taskRunConcurrencyLimit} />
+							<Await
+								promise={activeTaskRunsPromise}
+								fallback={<SkeletonLoading length={numActiveTaskRuns} />}
+							>
+								{(activeTaskRuns) => (
+									<TaskRunConcurrencyLimitActiveTaskRuns
+										data={activeTaskRuns}
+									/>
+								)}
+							</Await>
+						</TaskRunConcurrencyLimitTabNavigation>
+					</div>
+					<aside className="w-full xl:w-80 xl:shrink-0 hidden xl:block">
+						<div className="sticky top-8">
+							<TaskRunConcurrencyLimitDetails data={taskRunConcurrencyLimit} />
+						</div>
+					</aside>
 				</div>
 			</div>
 			<TaskRunConcurrencyLimitDialog

@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { createWrapper } from "@tests/utils";
 import { describe, expect, it, vi } from "vitest";
@@ -15,7 +15,7 @@ const MOCK_DATA = {
 };
 
 describe("TaskRunConcurrencyLimitsCreateDialog", () => {
-	it.skip("calls onSubmit upon entering form data", async () => {
+	it("calls onSubmit upon entering form data", async () => {
 		const user = userEvent.setup();
 
 		// ------------ Setup
@@ -38,6 +38,49 @@ describe("TaskRunConcurrencyLimitsCreateDialog", () => {
 		await user.click(screen.getByRole("button", { name: /add/i }));
 
 		// ------------ Assert
-		expect(mockOnSubmitFn).toHaveBeenCalledOnce();
+		await waitFor(() => expect(mockOnSubmitFn).toHaveBeenCalledOnce());
+	});
+
+	it("allows concurrency limit of 0", async () => {
+		const user = userEvent.setup();
+
+		const mockOnSubmitFn = vi.fn();
+		render(
+			<TaskRunConcurrencyLimitsCreateDialog
+				onOpenChange={vi.fn()}
+				onSubmit={mockOnSubmitFn}
+			/>,
+			{ wrapper: createWrapper() },
+		);
+
+		const limitInput = screen.getByLabelText("Concurrency Limit");
+		await user.clear(limitInput);
+		await user.type(limitInput, "0");
+		await user.type(screen.getByLabelText(/tag/i), "my-tag");
+		await user.click(screen.getByRole("button", { name: /add/i }));
+
+		await waitFor(() => expect(mockOnSubmitFn).toHaveBeenCalledOnce());
+	});
+
+	it("shows validation error when concurrency limit is negative", async () => {
+		const user = userEvent.setup();
+
+		render(
+			<TaskRunConcurrencyLimitsCreateDialog
+				onOpenChange={vi.fn()}
+				onSubmit={vi.fn()}
+			/>,
+			{ wrapper: createWrapper() },
+		);
+
+		const limitInput = screen.getByLabelText("Concurrency Limit");
+		await user.clear(limitInput);
+		await user.type(limitInput, "-5");
+		await user.type(screen.getByLabelText(/tag/i), "my-tag");
+		await user.click(screen.getByRole("button", { name: /add/i }));
+
+		expect(
+			await screen.findByText("Concurrency limit must be 0 or greater"),
+		).toBeVisible();
 	});
 });

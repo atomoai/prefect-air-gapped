@@ -3,10 +3,9 @@ import type { components } from "@/api/prefect";
 import { getQueryService } from "@/api/service";
 
 export type WorkQueue = components["schemas"]["WorkQueueResponse"];
-export type WorkQueuesFilter =
-	components["schemas"]["Body_read_work_queues_work_queues_filter_post"];
+export type WorkQueuesFilter = components["schemas"]["Body_read_work_queues"];
 export type WorkPookWorkQueuesFilter =
-	components["schemas"]["Body_read_workers_work_pools__work_pool_name__workers_filter_post"];
+	components["schemas"]["Body_read_workers"];
 /**
  * Query key factory for work queues-related queries
  *
@@ -23,6 +22,7 @@ export type WorkPookWorkQueuesFilter =
  * workPoolFilters	=>  ['work-queues', 'list', 'filters', workPoolName, { ...filters }]
  * details			=> 	['work-queues', 'details']
  * detail			=> 	['work-queues', 'detail', workPoolName, workQueueName]
+ * detailById		=> 	['work-queues', 'details', 'by-id', id]
  * ```
  */
 export const queryKeyFactory = {
@@ -36,6 +36,8 @@ export const queryKeyFactory = {
 	details: () => [...queryKeyFactory.all(), "details"] as const,
 	detail: (workPoolName: string, workQueueName: string) =>
 		[...queryKeyFactory.details(), workPoolName, workQueueName] as const,
+	detailById: (id: string) =>
+		[...queryKeyFactory.details(), "by-id", id] as const,
 };
 
 // ----------------------------
@@ -66,7 +68,7 @@ export const buildFilterWorkQueuesQuery = (
 	queryOptions({
 		queryKey: queryKeyFactory.filter(filter),
 		queryFn: async () => {
-			const res = await getQueryService().POST("/work_queues/filter", {
+			const res = await (await getQueryService()).POST("/work_queues/filter", {
 				body: filter,
 			});
 			if (!res.data) {
@@ -107,7 +109,7 @@ export const buildFilterWorkPoolWorkQueuesQuery = ({
 	queryOptions({
 		queryKey: queryKeyFactory.workPoolFilters(work_pool_name ?? "", filter),
 		queryFn: async () => {
-			const res = await getQueryService().POST(
+			const res = await (await getQueryService()).POST(
 				"/work_pools/{work_pool_name}/queues/filter",
 				{
 					params: { path: { work_pool_name: work_pool_name ?? "" } },
@@ -139,10 +141,35 @@ export const buildWorkQueueDetailsQuery = (
 	queryOptions({
 		queryKey: queryKeyFactory.detail(work_pool_name, name),
 		queryFn: async () => {
-			const res = await getQueryService().GET(
+			const res = await (await getQueryService()).GET(
 				"/work_pools/{work_pool_name}/queues/{name}",
 				{ params: { path: { work_pool_name, name } } },
 			);
+			if (!res.data) {
+				throw new Error("'data' expected");
+			}
+			return res.data;
+		},
+	});
+
+/**
+ * Builds a query configuration for fetching a work queue by ID
+ *
+ * @param id - The work queue ID
+ * @returns Query configuration object for use with TanStack Query
+ *
+ * @example
+ * ```ts
+ * const query = useQuery(buildGetWorkQueueQuery('work-queue-id'));
+ * ```
+ */
+export const buildGetWorkQueueQuery = (id: string) =>
+	queryOptions({
+		queryKey: queryKeyFactory.detailById(id),
+		queryFn: async () => {
+			const res = await (await getQueryService()).GET("/work_queues/{id}", {
+				params: { path: { id } },
+			});
 			if (!res.data) {
 				throw new Error("'data' expected");
 			}

@@ -10,32 +10,66 @@ import logging
 from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING, Any, Optional, TypeVar, cast
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 import sqlalchemy as sa
+from docket import Depends, Retry
 from sqlalchemy import delete, or_, select
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql import Select
 
+from prefect._internal.schemas.validators import normalize_rrule_string
 from prefect._internal.uuid7 import uuid7
 from prefect.logging import get_logger
 from prefect.server import models, schemas
-from prefect.server.database import PrefectDBInterface, db_injector, orm_models
+from prefect.server.database import (
+    PrefectDBInterface,
+    db_injector,
+    orm_models,
+    provide_database_interface,
+)
 from prefect.server.events.clients import PrefectServerEventsClient
 from prefect.server.exceptions import ObjectNotFoundError
-from prefect.server.models.events import deployment_status_event
+from prefect.server.models.events import (
+    deployment_created_event,
+    deployment_deleted_event,
+    deployment_status_event,
+    deployment_updated_event,
+)
 from prefect.server.schemas.statuses import DeploymentStatus
+from prefect.server.utilities.database import get_max_query_parameters
 from prefect.settings import (
     PREFECT_API_SERVICES_SCHEDULER_MAX_RUNS,
     PREFECT_API_SERVICES_SCHEDULER_MAX_SCHEDULED_TIME,
     PREFECT_API_SERVICES_SCHEDULER_MIN_RUNS,
     PREFECT_API_SERVICES_SCHEDULER_MIN_SCHEDULED_TIME,
 )
-from prefect.types._datetime import DateTime, now
+from prefect.settings.context import get_current_settings
+from prefect.types._datetime import DateTime, get_timezones, now
+from prefect.utilities.collections import batched_iterable
 
 T = TypeVar("T", bound=tuple[Any, ...])
 
 logger: logging.Logger = get_logger("prefect.server.models.deployments")
+
+DEPLOYMENT_EVENT_FIELDS = {
+    "description",
+    "tags",
+    "parameters",
+    "parameter_openapi_schema",
+    "enforce_parameter_schema",
+    "entrypoint",
+    "path",
+    "pull_steps",
+    "work_queue_id",
+    "infra_overrides",
+    "paused",
+    "labels",
+    "version",
+    "concurrency_limit_id",
+    "concurrency_options",
+}
 
 
 @db_injector
@@ -77,6 +111,92 @@ async def _delete_scheduled_runs(
     await session.execute(delete_query)
 
 
+def _without_generated_dtstart(rrule: str, timezone: str | None) -> str:
+    """Strip a `DTSTART` that `normalize_rrule_string` could have added to `rrule`.
+
+    It adds the latest anchor on its grid that isn't in the future, on the client or
+    the server, so a `DTSTART` more than a few minutes ahead was set by the user.
+    """
+    dtstart, _, rule = rrule.partition("\n")
+    try:
+        anchor = datetime.datetime.strptime(dtstart, "DTSTART:%Y%m%dT%H%M%S")
+    except ValueError:
+        return rrule
+    if timezone and timezone not in get_timezones():
+        # Rows stored before timezones were validated on write can have ones
+        # `ZoneInfo` can't load, e.g. "UTC+2"
+        return rrule
+    tz = ZoneInfo(timezone) if timezone else datetime.timezone.utc
+    now = datetime.datetime.now(tz).replace(tzinfo=None)
+    if anchor > now + datetime.timedelta(minutes=5):
+        return rrule
+    return rule if normalize_rrule_string(rule, now=anchor) == rrule else rrule
+
+
+def _is_same_schedule(
+    existing: schemas.core.DeploymentSchedule,
+    schedule: schemas.core.DeploymentSchedule
+    | schemas.actions.DeploymentScheduleCreate
+    | schemas.actions.DeploymentScheduleUpdate,
+    exact: bool,
+) -> bool:
+    """Whether `schedule` is `existing` sent again: with the same slug or, without
+    slugs, with the same parameters and definition, unless `exact` apart from
+    generated values."""
+    if existing.slug != schedule.slug:
+        return False
+    if schedule.slug is not None:
+        return True
+    if schedule.schedule is None or existing.parameters != schedule.parameters:
+        return False
+    definitions = [s.model_dump() for s in (existing.schedule, schedule.schedule)]
+    if not exact:
+        for definition in definitions:
+            # An interval sent without an `anchor_date` is anchored when it's saved
+            if "anchor_date" not in schedule.schedule.model_fields_set:
+                definition.pop("anchor_date", None)
+            if "rrule" in definition:
+                definition["rrule"] = _without_generated_dtstart(
+                    definition["rrule"], definition["timezone"]
+                )
+    return definitions[0] == definitions[1]
+
+
+def _active_states(
+    schedules: Sequence[
+        schemas.core.DeploymentSchedule
+        | schemas.actions.DeploymentScheduleCreate
+        | schemas.actions.DeploymentScheduleUpdate
+    ],
+    existing_schedules: list[schemas.core.DeploymentSchedule],
+) -> list[bool]:
+    """The `active` states of schedules that replace a deployment's schedules.
+
+    A schedule sent without `active` keeps the state of the existing schedule it
+    matches. Each existing schedule matches at most one, unchanged schedules first
+    and then ones that differ only in generated values. Schedules that don't match
+    one are active.
+    """
+    unmatched = list(existing_schedules)
+    matches: list[schemas.core.DeploymentSchedule | None] = [None] * len(schedules)
+    for exact in (True, False):
+        for i, schedule in enumerate(schedules):
+            if matches[i] is None:
+                match = next(
+                    (e for e in unmatched if _is_same_schedule(e, schedule, exact)),
+                    None,
+                )
+                if match is not None:
+                    unmatched.remove(match)
+                    matches[i] = match
+    return [
+        schedule.active
+        if schedule.active is not None and "active" in schedule.model_fields_set
+        else (match.active if match is not None else True)
+        for schedule, match in zip(schedules, matches)
+    ]
+
+
 @db_injector
 async def create_deployment(
     db: PrefectDBInterface,
@@ -93,6 +213,30 @@ async def create_deployment(
         orm_models.Deployment: the newly-created or updated deployment
 
     """
+
+    # Capture a timestamp before the upsert so we can compare against
+    # result_deployment.created to reliably determine create-vs-update,
+    # even under concurrent upserts for the same (flow_id, name).
+    upsert_start = now("UTC")
+
+    # Snapshot existing deployment field values before upsert for change detection
+    existing_result = await session.execute(
+        sa.select(db.Deployment).where(
+            sa.and_(
+                db.Deployment.flow_id == deployment.flow_id,
+                db.Deployment.name == deployment.name,
+            )
+        )
+    )
+    existing_deployment = existing_result.scalar()
+    existing_snapshot: Optional[dict[str, Any]] = None
+    if existing_deployment is not None:
+        existing_snapshot = {
+            field: getattr(existing_deployment, field, None)
+            for field in DEPLOYMENT_EVENT_FIELDS
+        }
+        # Expire to avoid stale ORM state after the Core-level upsert below
+        session.expire(existing_deployment)
 
     # set `updated` manually
     # known limitation of `on_conflict_do_update`, will not use `Column.onupdate`
@@ -111,7 +255,7 @@ async def create_deployment(
     # The job_variables field in client and server schemas is named
     # infra_overrides in the database.
     job_variables = insert_values.pop("job_variables", None)
-    if job_variables:
+    if job_variables is not None:
         insert_values["infra_overrides"] = job_variables
 
     conflict_update_fields = deployment.model_dump_for_orm(
@@ -126,7 +270,7 @@ async def create_deployment(
             "version_info",
         },
     )
-    if job_variables:
+    if job_variables is not None:
         conflict_update_fields["infra_overrides"] = job_variables
 
     insert_stmt = (
@@ -164,6 +308,11 @@ async def create_deployment(
         future_only=True,
     )
 
+    existing_schedules = (
+        await read_deployment_schedules(session=session, deployment_id=deployment_id)
+        if schedules
+        else []
+    )
     await delete_schedules_for_deployment(session=session, deployment_id=deployment_id)
 
     if schedules:
@@ -173,11 +322,13 @@ async def create_deployment(
             schedules=[
                 schemas.actions.DeploymentScheduleCreate(
                     schedule=schedule.schedule,
-                    active=schedule.active,
+                    active=active,
                     parameters=schedule.parameters,
                     slug=schedule.slug,
                 )
-                for schedule in schedules
+                for schedule, active in zip(
+                    schedules, _active_states(schedules, existing_schedules)
+                )
             ],
         )
 
@@ -197,7 +348,26 @@ async def create_deployment(
         .execution_options(populate_existing=True)
     )
     refreshed_result = await session.execute(query)
-    return refreshed_result.scalar()
+    result_deployment = refreshed_result.scalar()
+
+    if result_deployment is not None:
+        if result_deployment.created >= upsert_start:
+            # The row was genuinely inserted (not an ON CONFLICT update).
+            await emit_deployment_created_event(
+                session=session, deployment=result_deployment
+            )
+        elif existing_snapshot is not None:
+            changed_fields = _detect_deployment_changed_fields(
+                existing_snapshot, result_deployment
+            )
+            if changed_fields:
+                await emit_deployment_updated_event(
+                    session=session,
+                    deployment=result_deployment,
+                    changed_fields=changed_fields,
+                )
+
+    return result_deployment
 
 
 @db_injector
@@ -221,6 +391,19 @@ async def update_deployment(
 
     from prefect.server.api.workers import WorkerLookups
 
+    # Snapshot current field values before update for change detection
+    current_deployment = await read_deployment(
+        session=session, deployment_id=deployment_id
+    )
+    current_snapshot: Optional[dict[str, Any]] = None
+    if current_deployment is not None:
+        current_snapshot = {
+            field: getattr(current_deployment, field, None)
+            for field in DEPLOYMENT_EVENT_FIELDS
+        }
+        # Expire to avoid stale ORM state after the Core-level update below
+        session.expire(current_deployment)
+
     schedules = deployment.schedules
 
     # exclude_unset=True allows us to only update values provided by
@@ -241,7 +424,7 @@ async def update_deployment(
     # The job_variables field in client and server schemas is named
     # infra_overrides in the database.
     job_variables = update_data.pop("job_variables", None)
-    if job_variables:
+    if job_variables is not None:
         update_data["infra_overrides"] = job_variables
 
     should_update_schedules = update_data.pop("schedules", None) is not None
@@ -266,6 +449,13 @@ async def update_deployment(
             session=session,
             work_pool_name=deployment.work_pool_name,
         )
+    elif (
+        deployment.work_pool_name is None
+        and "work_pool_name" in deployment.model_fields_set
+    ):
+        # work_pool_name was explicitly set to None — clear the work queue so
+        # runs are no longer routed to a work pool (e.g. switching to serve).
+        update_data["work_queue_id"] = None
     elif deployment.work_queue_name:
         # If just a queue name was provided, ensure the queue exists and
         # get its ID.
@@ -292,6 +482,9 @@ async def update_deployment(
     if should_update_schedules:
         # If schedules were provided, remove the existing schedules and
         # replace them with the new ones.
+        existing_schedules = await read_deployment_schedules(
+            session=session, deployment_id=deployment_id
+        )
         await delete_schedules_for_deployment(
             session=session, deployment_id=deployment_id
         )
@@ -301,11 +494,13 @@ async def update_deployment(
             schedules=[
                 schemas.actions.DeploymentScheduleCreate(
                     schedule=schedule.schedule,
-                    active=schedule.active if schedule.active is not None else True,
+                    active=active,
                     parameters=schedule.parameters,
                     slug=schedule.slug,
                 )
-                for schedule in schedules
+                for schedule, active in zip(
+                    schedules, _active_states(schedules, existing_schedules)
+                )
                 if schedule.schedule is not None
             ],
         )
@@ -315,7 +510,24 @@ async def update_deployment(
             db, session, deployment_id, deployment.concurrency_limit
         )
 
-    return result.rowcount > 0
+    updated = result.rowcount > 0
+
+    if updated and current_snapshot is not None:
+        updated_deployment = await read_deployment(
+            session=session, deployment_id=deployment_id
+        )
+        if updated_deployment is not None:
+            changed_fields = _detect_deployment_changed_fields(
+                current_snapshot, updated_deployment
+            )
+            if changed_fields:
+                await emit_deployment_updated_event(
+                    session=session,
+                    deployment=updated_deployment,
+                    changed_fields=changed_fields,
+                )
+
+    return updated
 
 
 async def _create_or_update_deployment_concurrency_limit(
@@ -572,6 +784,14 @@ async def delete_deployment(
         bool: whether or not the deployment was deleted
     """
 
+    # Build the delete event before deletion while the deployment is still in session
+    deployment = await read_deployment(session=session, deployment_id=deployment_id)
+    delete_event = None
+    if deployment is not None:
+        delete_event = await deployment_deleted_event(
+            session=session, deployment=deployment, occurred=now("UTC")
+        )
+
     # delete scheduled runs, both auto- and user- created.
     await _delete_scheduled_runs(
         session=session, deployment_id=deployment_id, auto_scheduled_only=False
@@ -584,7 +804,13 @@ async def delete_deployment(
     result = await session.execute(
         delete(db.Deployment).where(db.Deployment.id == deployment_id)
     )
-    return result.rowcount > 0
+    deleted = result.rowcount > 0
+
+    if deleted and delete_event is not None:
+        async with PrefectServerEventsClient() as events_client:
+            await events_client.emit(delete_event)
+
+    return deleted
 
 
 async def _delete_related_concurrency_limit(
@@ -598,6 +824,74 @@ async def _delete_related_concurrency_limit(
             .scalar_subquery()
         )
     )
+
+
+@db_injector
+async def delete_deployments(
+    db: PrefectDBInterface,
+    session: AsyncSession,
+    deployment_ids: list[UUID],
+) -> list[UUID]:
+    """
+    Delete multiple deployments by their IDs.
+
+    Args:
+        session: A database session
+        deployment_ids: a list of deployment ids to delete
+
+    Returns:
+        List[UUID]: the IDs of the deployments that were deleted
+    """
+    if not deployment_ids:
+        return []
+
+    # Build delete events before deletion while deployments are still in session
+    result = await session.execute(
+        select(db.Deployment).where(db.Deployment.id.in_(deployment_ids))
+    )
+    existing_deployments = list(result.scalars().unique().all())
+
+    if not existing_deployments:
+        return []
+
+    existing_ids = [d.id for d in existing_deployments]
+
+    delete_events = []
+    for d in existing_deployments:
+        delete_events.append(
+            await deployment_deleted_event(
+                session=session, deployment=d, occurred=now("UTC")
+            )
+        )
+
+    # Delete scheduled runs for all deployments
+    for deployment_id in existing_ids:
+        await _delete_scheduled_runs(
+            session=session, deployment_id=deployment_id, auto_scheduled_only=False
+        )
+
+    # Delete related concurrency limits
+    await session.execute(
+        delete(db.ConcurrencyLimitV2).where(
+            db.ConcurrencyLimitV2.id.in_(
+                select(db.Deployment.concurrency_limit_id).where(
+                    db.Deployment.id.in_(existing_ids)
+                )
+            )
+        )
+    )
+
+    # Delete all deployments
+    await session.execute(
+        delete(db.Deployment).where(db.Deployment.id.in_(existing_ids))
+    )
+
+    # Emit delete events
+    async with PrefectServerEventsClient() as events_client:
+        for event in delete_events:
+            await events_client.emit(event)
+
+    return existing_ids
 
 
 @db_injector
@@ -814,12 +1108,14 @@ async def _insert_scheduled_flow_runs(
 
     # gracefully insert the flow runs against the idempotency key
     # this syntax (insert statement, values to insert) is most efficient
-    # because it uses a single bind parameter
+    # because it uses a single bind parameter. The `state` is a hybrid
+    # property backed by a separate table, so it is inserted below rather
+    # than as part of the flow run rows.
     await session.execute(
         db.queries.insert(db.FlowRun).on_conflict_do_nothing(
             index_elements=db.orm.flow_run_unique_upsert_columns
         ),
-        runs,
+        [{k: v for k, v in run.items() if k != "state"} for run in runs],
     )
 
     # query for the rows that were newly inserted (by checking for any flow runs with
@@ -935,7 +1231,8 @@ async def create_deployment_schedules(
 
     schedules_with_deployment_id: list[dict[str, Any]] = []
     for schedule in schedules:
-        data = schedule.model_dump()
+        # Exclude 'replaces' as it's a deploy-time directive, not a persisted field
+        data = schedule.model_dump(exclude={"replaces"})
         data["deployment_id"] = deployment_id
         schedules_with_deployment_id.append(data)
 
@@ -1005,6 +1302,12 @@ async def update_deployment_schedule(
         deployment_schedule_id: a deployment schedule id
         schedule: a deployment schedule update action
     """
+    # Exclude 'replaces' as it's a deploy-time directive, not a persisted field
+    update_values = schedule.model_dump(exclude_none=True, exclude={"replaces"})
+    # `parameters` defaults to `{}`, so only write it when the caller sent it;
+    # otherwise a partial update like `{"active": false}` clears the overrides
+    if "parameters" not in schedule.model_fields_set:
+        update_values.pop("parameters", None)
     if deployment_schedule_id:
         result = await session.execute(
             sa.update(db.DeploymentSchedule)
@@ -1014,7 +1317,7 @@ async def update_deployment_schedule(
                     db.DeploymentSchedule.deployment_id == deployment_id,
                 )
             )
-            .values(**schedule.model_dump(exclude_none=True))
+            .values(**update_values)
         )
     elif deployment_schedule_slug:
         result = await session.execute(
@@ -1025,7 +1328,7 @@ async def update_deployment_schedule(
                     db.DeploymentSchedule.deployment_id == deployment_id,
                 )
             )
-            .values(**schedule.model_dump(exclude_none=True))
+            .values(**update_values)
         )
     else:
         raise ValueError(
@@ -1088,59 +1391,135 @@ async def delete_deployment_schedule(
 
 
 async def mark_deployments_ready(
-    db: PrefectDBInterface,
+    *,
+    db: PrefectDBInterface = Depends(provide_database_interface),
     deployment_ids: Optional[Iterable[UUID]] = None,
     work_queue_ids: Optional[Iterable[UUID]] = None,
+    skip_recently_polled: bool = False,
+    retry: Retry = Retry(attempts=5, delay=datetime.timedelta(seconds=0.5)),
 ) -> None:
-    try:
-        deployment_ids = deployment_ids or []
-        work_queue_ids = work_queue_ids or []
+    """Mark deployments ready.
 
-        if not deployment_ids and not work_queue_ids:
+    `skip_recently_polled` requires queue heartbeats committed by the polling
+    request. Explicit deployment IDs always refresh.
+    """
+    deployment_ids = set(deployment_ids or ())
+    work_queue_ids = work_queue_ids or []
+
+    if not deployment_ids and not work_queue_ids:
+        return
+
+    # `with_for_update=True` makes SQLite start with `BEGIN IMMEDIATE` so the
+    # write lock is held before the read below; a deferred transaction that
+    # reads first cannot be upgraded to a write if another connection commits
+    # in between and fails immediately with "database is locked".
+    async with db.session_context(
+        begin_transaction=True,
+        with_for_update=True,
+    ) as session:
+        # ORDER BY id locks rows in deterministic order so concurrent
+        # calls cannot deadlock. SKIP LOCKED is intentionally avoided —
+        # a fresh poll must wait for a concurrent stale transition,
+        # not no-op and let the stale transition overwrite it.
+        locked = (
+            select(db.Deployment.id, db.Deployment.status, db.Deployment.last_polled)
+            .where(
+                sa.or_(
+                    db.Deployment.id.in_(deployment_ids),
+                    db.Deployment.work_queue_id.in_(work_queue_ids),
+                ),
+            )
+            .order_by(db.Deployment.id)
+            .with_for_update()
+        )
+
+        result = await session.execute(locked)
+        rows = result.all()
+
+        if not rows:
             return
 
-        async with db.session_context(
-            begin_transaction=True,
-        ) as session:
-            result = await session.execute(
-                select(db.Deployment.id).where(
-                    sa.or_(
-                        db.Deployment.id.in_(deployment_ids),
-                        db.Deployment.work_queue_id.in_(work_queue_ids),
-                    ),
-                    db.Deployment.status == DeploymentStatus.NOT_READY,
-                )
-            )
-            unready_deployments = list(result.scalars().unique().all())
+        unready_deployments = [
+            row.id for row in rows if row.status == DeploymentStatus.NOT_READY
+        ]
 
-            last_polled = now("UTC")
+        last_polled = now("UTC")
 
+        # Queue API polls commit their heartbeat before enabling write coalescing.
+        # Other callers, including old queued tasks, retain unconditional refreshes.
+        foreman = get_current_settings().server.services.foreman
+        cutoff = last_polled - datetime.timedelta(
+            seconds=foreman.deployment_last_polled_timeout_seconds / 2
+        )
+        needs_write = [
+            row.id
+            for row in rows
+            if not skip_recently_polled
+            or row.id in deployment_ids
+            or row.status != DeploymentStatus.READY
+            or row.last_polled is None
+            or row.last_polled < cutoff
+        ]
+
+        for id_batch in batched_iterable(
+            needs_write,
+            get_max_query_parameters() - 2,  # `status` and `last_polled` bind too
+        ):
+            # keeps `updated` untouched to not trigger recent schedules calculation
             await session.execute(
                 sa.update(db.Deployment)
-                .where(
-                    sa.or_(
-                        db.Deployment.id.in_(deployment_ids),
-                        db.Deployment.work_queue_id.in_(work_queue_ids),
-                    )
+                .where(db.Deployment.id.in_(id_batch))
+                .values(
+                    status=DeploymentStatus.READY,
+                    last_polled=last_polled,
+                    updated=db.Deployment.updated,
                 )
-                .values(status=DeploymentStatus.READY, last_polled=last_polled)
             )
 
-            if not unready_deployments:
-                return
+        if not unready_deployments:
+            return
 
-            async with PrefectServerEventsClient() as events:
-                for deployment_id in unready_deployments:
-                    await events.emit(
-                        await deployment_status_event(
-                            session=session,
-                            deployment_id=deployment_id,
-                            status=DeploymentStatus.READY,
-                            occurred=last_polled,
-                        )
+        async with PrefectServerEventsClient() as events:
+            for deployment_id in unready_deployments:
+                await events.emit(
+                    await deployment_status_event(
+                        session=session,
+                        deployment_id=deployment_id,
+                        status=DeploymentStatus.READY,
+                        occurred=last_polled,
                     )
-    except Exception as exc:
-        logger.error(f"Error marking deployments as ready: {exc}", exc_info=True)
+                )
+
+
+@db_injector
+async def has_not_ready_deployments(
+    db: PrefectDBInterface,
+    session: AsyncSession,
+    deployment_ids: Optional[Iterable[UUID]] = None,
+    work_queue_ids: Optional[Iterable[UUID]] = None,
+) -> bool:
+    """
+    Whether any of the given deployments, or any deployment in the given work
+    queues, is NOT_READY.
+    """
+    deployment_ids = list(deployment_ids or [])
+    work_queue_ids = list(work_queue_ids or [])
+
+    if not deployment_ids and not work_queue_ids:
+        return False
+
+    not_ready_deployment_id = await session.scalar(
+        select(db.Deployment.id)
+        .where(
+            or_(
+                db.Deployment.id.in_(deployment_ids),
+                db.Deployment.work_queue_id.in_(work_queue_ids),
+            ),
+            db.Deployment.status == DeploymentStatus.NOT_READY,
+        )
+        .limit(1)
+    )
+    return not_ready_deployment_id is not None
 
 
 @db_injector
@@ -1158,27 +1537,39 @@ async def mark_deployments_not_ready(
 
         async with db.session_context(
             begin_transaction=True,
+            with_for_update=True,
         ) as session:
-            result = await session.execute(
-                select(db.Deployment.id).where(
-                    sa.or_(
-                        db.Deployment.id.in_(deployment_ids),
-                        db.Deployment.work_queue_id.in_(work_queue_ids),
-                    ),
-                    db.Deployment.status == DeploymentStatus.READY,
-                )
-            )
-            ready_deployments = list(result.scalars().unique().all())
-
-            await session.execute(
-                sa.update(db.Deployment)
+            # See comments in mark_deployments_ready.
+            locked = (
+                select(db.Deployment.id, db.Deployment.status)
                 .where(
                     sa.or_(
                         db.Deployment.id.in_(deployment_ids),
                         db.Deployment.work_queue_id.in_(work_queue_ids),
-                    )
+                    ),
                 )
-                .values(status=DeploymentStatus.NOT_READY)
+                .order_by(db.Deployment.id)
+                .with_for_update()
+                .cte("locked")
+            )
+
+            result = await session.execute(select(locked.c.id, locked.c.status))
+            rows = result.all()
+
+            if not rows:
+                return
+
+            ready_deployments = [
+                row.id for row in rows if row.status == DeploymentStatus.READY
+            ]
+
+            # keeps `updated` untouched to not trigger recent schedules calculation
+            await session.execute(
+                sa.update(db.Deployment)
+                .where(db.Deployment.id.in_(select(locked.c.id)))
+                .values(
+                    status=DeploymentStatus.NOT_READY, updated=db.Deployment.updated
+                )
             )
 
             if not ready_deployments:
@@ -1247,3 +1638,69 @@ async def with_system_labels_for_deployment_flow_run(
     user_labels = user_supplied_labels or {}
 
     return parent_labels | system_labels | user_labels
+
+
+def _detect_deployment_changed_fields(
+    old_snapshot: dict[str, Any],
+    new: orm_models.Deployment,
+) -> dict[str, dict[str, Any]]:
+    """Compare a snapshot of old field values with the new deployment ORM object."""
+    changed_fields: dict[str, dict[str, Any]] = {}
+    for field in DEPLOYMENT_EVENT_FIELDS:
+        old_value = old_snapshot.get(field)
+        new_value = getattr(new, field, None)
+        if old_value != new_value:
+            changed_fields[field] = {
+                "from": old_value,
+                "to": new_value,
+            }
+    return changed_fields
+
+
+async def emit_deployment_created_event(
+    session: AsyncSession,
+    deployment: orm_models.Deployment,
+) -> None:
+    """Emit an event when a deployment is created."""
+    async with PrefectServerEventsClient() as events_client:
+        await events_client.emit(
+            await deployment_created_event(
+                session=session,
+                deployment=deployment,
+                occurred=now("UTC"),
+            )
+        )
+
+
+async def emit_deployment_updated_event(
+    session: AsyncSession,
+    deployment: orm_models.Deployment,
+    changed_fields: dict[str, dict[str, Any]],
+) -> None:
+    """Emit an event when a deployment is updated."""
+    if not changed_fields:
+        return
+    async with PrefectServerEventsClient() as events_client:
+        await events_client.emit(
+            await deployment_updated_event(
+                session=session,
+                deployment=deployment,
+                changed_fields=changed_fields,
+                occurred=now("UTC"),
+            )
+        )
+
+
+async def emit_deployment_deleted_event(
+    session: AsyncSession,
+    deployment: orm_models.Deployment,
+) -> None:
+    """Emit an event when a deployment is deleted."""
+    async with PrefectServerEventsClient() as events_client:
+        await events_client.emit(
+            await deployment_deleted_event(
+                session=session,
+                deployment=deployment,
+                occurred=now("UTC"),
+            )
+        )

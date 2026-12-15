@@ -1,5 +1,7 @@
 ---
 title: prefect-github
+description: Use prefect-github to pull deployment flow code from private GitHub repositories and manage GitHub credentials.
+keywords: ["GitHub", "repository", "code storage", "credentials", "git"]
 ---
 
 Prefect-github makes it easy to interact with GitHub repositories and use GitHub credentials.
@@ -43,7 +45,7 @@ To create a deployment and run a deployment where the flow code is stored in a p
 A deployment can use flow code stored in a GitHub repository without using this library in either of the following cases:
 
 - The repository is public
-- The deployment uses a [Secret block](https://docs.prefect.io/latest/develop/blocks/) to store the token
+- The deployment uses a [Secret block](https://www.prefect.io/docs/v3/concepts/blocks) to store the token
 
 Code to create a GitHub Credentials block:
 
@@ -123,4 +125,4 @@ if __name__ == "__main__":
 
 For assistance using GitHub, consult the [GitHub documentation](https://docs.github.com).
 
-Refer to the `prefect-github` [SDK documentation](https://reference.prefect.io/prefect_github/) to explore all the capabilities of the `prefect-github` library.
+Refer to the `prefect-github` [SDK documentation](/integrations/prefect-github/api-ref/prefect_github-credentials) to explore all the capabilities of the `prefect-github` library.

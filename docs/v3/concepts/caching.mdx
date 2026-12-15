@@ -1,5 +1,7 @@
 ---
 title: Caching
+description: "How Prefect caching works: cache keys, cache policies, expiration, storage, isolation, and sharing cached results across tasks."
+keywords: ["cache", "caching", "cache key", "result caching", "memoization", "cache policy"]
 ---
 
 Caching refers to the ability of a task run to enter a `Completed` state and return a predetermined 
@@ -101,6 +103,7 @@ For example:
 ```python
 from prefect import task
 from prefect.cache_policies import TASK_SOURCE, INPUTS
+
 @task(cache_policy=TASK_SOURCE + INPUTS)
 def my_cached_task(x: int):
     return x + 42

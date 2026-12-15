@@ -4,12 +4,13 @@ from fastapi import Body, Depends, HTTPException
 
 from prefect._internal.compatibility.starlette import status
 from prefect.logging import get_logger
-from prefect.server.database import PrefectDBInterface, provide_database_interface
+from prefect.server.database import PrefectDBInterface, aprovide_database_interface
 from prefect.server.schemas.responses import SchemaValuesValidationResponse
 from prefect.server.utilities.server import APIRouter
 from prefect.utilities.schema_tools.hydration import HydrationContext, hydrate
 from prefect.utilities.schema_tools.validation import (
     CircularSchemaRefError,
+    ValidationError,
     build_error_obj,
     is_valid_schema,
     preprocess_schema,
@@ -36,7 +37,7 @@ async def validate_obj(
     values: dict[str, Any] = Body(
         ..., embed=True, json_schema_extra={"additionalProperties": True}
     ),
-    db: PrefectDBInterface = Depends(provide_database_interface),
+    db: PrefectDBInterface = Depends(aprovide_database_interface),
 ) -> SchemaValuesValidationResponse:
     schema = preprocess_schema(json_schema)
 
@@ -59,6 +60,11 @@ async def validate_obj(
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="Invalid schema: Unable to validate schema with circular references.",
+        )
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Invalid schema: {exc}",
         )
     error_obj = build_error_obj(errors)
 

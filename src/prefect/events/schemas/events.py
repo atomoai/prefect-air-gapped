@@ -31,6 +31,7 @@ from prefect.logging import get_logger
 from prefect.settings import (
     PREFECT_EVENTS_MAXIMUM_LABELS_PER_RESOURCE,
 )
+from prefect.utilities.urls import url_for
 
 from .labelling import Labelled
 
@@ -150,6 +151,10 @@ class Event(PrefectBaseModel):
     )
 
     @property
+    def size_bytes(self) -> int:
+        return len(self.model_dump_json().encode())
+
+    @property
     def involved_resources(self) -> Sequence[Resource]:
         return [self.resource] + list(self.related)
 
@@ -189,6 +194,12 @@ class ReceivedEvent(Event):
         ...,
         description="When the event was received by Prefect Cloud",
     )
+
+    @property
+    def url(self) -> Optional[str]:
+        """Returns the UI URL for this event, allowing users to link to events
+        in automation templates without parsing date strings."""
+        return url_for(self, url_type="ui")
 
 
 def matches(expected: str, value: Optional[str]) -> bool:

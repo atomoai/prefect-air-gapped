@@ -23,6 +23,8 @@ from uuid import UUID, uuid4
 from pydantic import (
     Field,
     PrivateAttr,
+    TypeAdapter,
+    ValidationError,
     field_validator,
     model_validator,
 )
@@ -40,13 +42,18 @@ from prefect.server.events.schemas.events import (
 )
 from prefect.server.schemas.actions import ActionBaseModel
 from prefect.server.utilities.schemas import ORMBaseModel, PrefectBaseModel
-from prefect.types import DateTime
+from prefect.types import DateTime, DurationOrSecondsTimeDelta
 from prefect.utilities.collections import AutoEnum
+
+# Dict form accepted by ResourceSpecification via Pydantic coercion
+ResourceSpecificationDict: TypeAlias = Dict[str, Union[str, List[str]]]
 
 if TYPE_CHECKING:
     import logging
 
 logger: "logging.Logger" = get_logger(__name__)
+
+_timedelta_adapter: TypeAdapter[timedelta] = TypeAdapter(timedelta)
 
 
 class Posture(AutoEnum):
@@ -120,7 +127,7 @@ class CompositeTrigger(Trigger, abc.ABC):
 
     type: Literal["compound", "sequence"]
     triggers: List["ServerTriggerTypes"]
-    within: Optional[timedelta]
+    within: Optional[DurationOrSecondsTimeDelta]
 
     def create_automation_state_change_event(
         self, firing: Firing, trigger_state: TriggerState
@@ -233,14 +240,39 @@ class ResourceTrigger(Trigger, abc.ABC):
 
     type: str
 
-    match: ResourceSpecification = Field(
+    match: Union[ResourceSpecification, ResourceSpecificationDict] = Field(
         default_factory=lambda: ResourceSpecification.model_validate({}),
         description="Labels for resources which this trigger will match.",
     )
-    match_related: Union[ResourceSpecification, list[ResourceSpecification]] = Field(
+    match_related: Union[
+        ResourceSpecification,
+        ResourceSpecificationDict,
+        list[Union[ResourceSpecification, ResourceSpecificationDict]],
+    ] = Field(
         default_factory=lambda: ResourceSpecification.model_validate({}),
         description="Labels for related resources which this trigger will match.",
     )
+
+    @field_validator("match", mode="before")
+    @classmethod
+    def coerce_match(cls, v: Any) -> Any:
+        if isinstance(v, dict):
+            return ResourceSpecification.model_validate(v)
+        return v
+
+    @field_validator("match_related", mode="before")
+    @classmethod
+    def coerce_match_related(cls, v: Any) -> Any:
+        if isinstance(v, dict):
+            return ResourceSpecification.model_validate(v)
+        if isinstance(v, list):
+            return [
+                ResourceSpecification.model_validate(item)
+                if isinstance(item, dict)
+                else item
+                for item in v
+            ]
+        return v
 
     def covers_resources(
         self, resource: Resource, related: Sequence[RelatedResource]
@@ -311,9 +343,10 @@ class EventTrigger(ResourceTrigger):
             "triggers)"
         ),
     )
-    within: timedelta = Field(
+    within: DurationOrSecondsTimeDelta = Field(
         timedelta(seconds=0),
         ge=timedelta(seconds=0),
+        json_schema_extra={"minimum": 0},
         description=(
             "The time period over which the events must occur.  For Reactive triggers, "
             "this may be as low as 0 seconds, but must be at least 10 seconds for "
@@ -335,8 +368,16 @@ class EventTrigger(ResourceTrigger):
         posture: Optional[Posture] = data.get("posture")
         within: Optional[timedelta] = data.get("within")
 
-        if isinstance(within, (int, float)):
-            data["within"] = within = timedelta(seconds=within)
+        if within is not None and not isinstance(within, timedelta):
+            # Parse the raw value the same way the field would, so that every
+            # form pydantic accepts for a timedelta reaches the comparisons
+            # below as a timedelta.
+            try:
+                within = _timedelta_adapter.validate_python(within)
+            except ValidationError:
+                # The field validation reports the unparsable value.
+                return data
+            data["within"] = within
 
         if posture == Posture.Proactive:
             if not within or within == timedelta(0):
@@ -350,10 +391,10 @@ class EventTrigger(ResourceTrigger):
         return data
 
     def covers(self, event: ReceivedEvent) -> bool:
-        if not self.covers_resources(event.resource, event.related):
+        if not self.event_pattern.match(event.event):
             return False
 
-        if not self.event_pattern.match(event.event):
+        if not self.covers_resources(event.resource, event.related):
             return False
 
         return True
@@ -759,6 +800,14 @@ class TriggeredAction(PrefectBaseModel):
     action_index: int = Field(
         default=0,
         description="The index of the action within the automation",
+    )
+    automation_triggered_event_id: UUID | None = Field(
+        default=None,
+        description=(
+            "The ID of the automation.triggered or automation.resolved event that "
+            "prompted this action, used to link automation.action.* events back to "
+            "the state change event"
+        ),
     )
 
     def idempotency_key(self) -> str:

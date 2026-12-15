@@ -1,10 +1,18 @@
 import asyncio
 import logging
+import os
+import runpy
 import signal
+import threading
 import time
 import uuid
+import warnings
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
+from contextlib import asynccontextmanager, contextmanager, nullcontext
+from dataclasses import dataclass, field
 from textwrap import dedent
-from typing import Literal, Optional
+from types import SimpleNamespace
+from typing import Any, Literal, Optional
 from unittest import mock
 from unittest.mock import ANY, AsyncMock, MagicMock
 from uuid import UUID
@@ -13,10 +21,24 @@ import anyio
 import pydantic
 import pytest
 
+import prefect.flow_engine as flow_engine_module
+import prefect.utilities.engine as engine_utils
 from prefect import Flow, __development_base_path__, flow, states, task
+from prefect._flow_run_suspension import (
+    FlowRunSuspensionRequest,
+    ObserverReadyEvent,
+    PrestartedFlowRunSuspensionObserver,
+    _active_flow_run_suspension_requests,
+    _start_flow_run_suspension_observer,
+    adopt_prestarted_flow_run_suspension_observer,
+    mark_flow_run_suspension_requested,
+    prestart_flow_run_suspension_observer,
+)
+from prefect._internal.attempt_control import EngineOutcomeReceipt
+from prefect.cache_policies import INPUTS
 from prefect.client.orchestration import PrefectClient, SyncPrefectClient, get_client
 from prefect.client.schemas.filters import FlowFilter, FlowFilterName, FlowRunFilter
-from prefect.client.schemas.objects import StateType
+from prefect.client.schemas.objects import FlowRun, State, StateType
 from prefect.client.schemas.sorting import FlowRunSort
 from prefect.concurrency.asyncio import concurrency as aconcurrency
 from prefect.concurrency.sync import concurrency
@@ -26,16 +48,29 @@ from prefect.context import (
     TaskRunContext,
     get_run_context,
 )
+from prefect.engine import _drive_run_flow_result, handle_engine_signals
+from prefect.events.schemas.events import Event
+from prefect.events.worker import EventsWorker
 from prefect.exceptions import (
     Abort,
     CrashedRun,
     FlowPauseTimeout,
     ParameterTypeError,
     Pause,
+    TerminationSignal,
 )
 from prefect.flow_engine import (
+    MINIMUM_HEARTBEAT_INTERVAL,
     AsyncFlowRunEngine,
+    BaseFlowRunEngine,
     FlowRunEngine,
+    NotSet,
+    _load_flow_from_runtime_entrypoint,
+    _main,
+    _run_flow_from_runtime_entrypoint,
+    _run_serialized_call_with_control_bootstrap,
+    _runtime_subprocess_env,
+    _send_heartbeats,
     load_flow_and_flow_run,
     run_flow,
     run_flow_async,
@@ -46,16 +81,244 @@ from prefect.flow_runs import pause_flow_run, resume_flow_run, suspend_flow_run
 from prefect.input.actions import read_flow_run_input
 from prefect.input.run_input import RunInput
 from prefect.logging import get_run_logger
+from prefect.results import ResultStore, get_result_store
+from prefect.runtime import flow_run as runtime_flow_run
 from prefect.server.schemas.core import ConcurrencyLimitV2
 from prefect.server.schemas.core import FlowRun as ServerFlowRun
+from prefect.settings import PREFECT_LOGGING_LOG_PRINTS, temporary_settings
+from prefect.states import Running
 from prefect.utilities.callables import get_call_parameters
-from prefect.utilities.engine import propose_state
+from prefect.utilities.engine import capture_sigterm, propose_state, propose_state_sync
 from prefect.utilities.filesystem import tmpchdir
 
 
 @flow
 async def foo():
     return 42
+
+
+class TestFlowRunNameSetBeforeRunningEvent:
+    @staticmethod
+    def _track_sync_running_names(
+        sync_prefect_client: SyncPrefectClient,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> list[str]:
+        names_at_running_transition: list[str] = []
+        original_propose = propose_state_sync
+
+        def tracking_propose(client, state, **kwargs):
+            if state.is_running():
+                flow_run = sync_prefect_client.read_flow_run(kwargs["flow_run_id"])
+                names_at_running_transition.append(flow_run.name)
+            return original_propose(client, state, **kwargs)
+
+        monkeypatch.setattr("prefect.flow_engine.propose_state_sync", tracking_propose)
+        return names_at_running_transition
+
+    @staticmethod
+    def _track_async_running_names(
+        sync_prefect_client: SyncPrefectClient,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> list[str]:
+        names_at_running_transition: list[str] = []
+        original_propose = propose_state
+
+        async def tracking_propose(client, state, **kwargs):
+            if state.is_running():
+                flow_run = sync_prefect_client.read_flow_run(kwargs["flow_run_id"])
+                names_at_running_transition.append(flow_run.name)
+            return await original_propose(client, state, **kwargs)
+
+        monkeypatch.setattr("prefect.flow_engine.propose_state", tracking_propose)
+        return names_at_running_transition
+
+    async def test_sync_flow_string_template_name_set_before_running(
+        self, sync_prefect_client: SyncPrefectClient, monkeypatch: pytest.MonkeyPatch
+    ):
+        names_at_running_transition = self._track_sync_running_names(
+            sync_prefect_client, monkeypatch
+        )
+
+        @flow(flow_run_name="custom-{x}")
+        def my_flow(x):
+            return FlowRunContext.get().flow_run.id
+
+        result = run_flow_sync(my_flow, parameters={"x": "hello"})
+        run = sync_prefect_client.read_flow_run(result)
+
+        assert run.name == "custom-hello"
+        assert names_at_running_transition
+        assert names_at_running_transition[0] == "custom-hello"
+
+    async def test_async_flow_string_template_name_set_before_running(
+        self, sync_prefect_client: SyncPrefectClient, monkeypatch: pytest.MonkeyPatch
+    ):
+        names_at_running_transition = self._track_async_running_names(
+            sync_prefect_client, monkeypatch
+        )
+
+        @flow(flow_run_name="custom-{x}")
+        async def my_flow(x):
+            return FlowRunContext.get().flow_run.id
+
+        result = await run_flow(my_flow, parameters={"x": "world"})
+        run = sync_prefect_client.read_flow_run(result)
+
+        assert run.name == "custom-world"
+        assert names_at_running_transition
+        assert names_at_running_transition[0] == "custom-world"
+
+    async def test_sync_flow_callable_name_set_before_running(
+        self, sync_prefect_client: SyncPrefectClient, monkeypatch: pytest.MonkeyPatch
+    ):
+        names_at_running_transition = self._track_sync_running_names(
+            sync_prefect_client, monkeypatch
+        )
+
+        def generate_name():
+            return "callable-name"
+
+        @flow(flow_run_name=generate_name)
+        def my_flow():
+            return FlowRunContext.get().flow_run.id
+
+        result = run_flow_sync(my_flow)
+        run = sync_prefect_client.read_flow_run(result)
+
+        assert run.name == "callable-name"
+        assert names_at_running_transition
+        assert names_at_running_transition[0] == "callable-name"
+
+    async def test_async_flow_callable_name_set_before_running(
+        self, sync_prefect_client: SyncPrefectClient, monkeypatch: pytest.MonkeyPatch
+    ):
+        names_at_running_transition = self._track_async_running_names(
+            sync_prefect_client, monkeypatch
+        )
+
+        def generate_name():
+            return "callable-name"
+
+        @flow(flow_run_name=generate_name)
+        async def my_flow():
+            return FlowRunContext.get().flow_run.id
+
+        result = await run_flow(my_flow)
+        run = sync_prefect_client.read_flow_run(result)
+
+        assert run.name == "callable-name"
+        assert names_at_running_transition
+        assert names_at_running_transition[0] == "callable-name"
+
+    async def test_sync_flow_callable_with_runtime_params_set_before_running(
+        self, sync_prefect_client: SyncPrefectClient, monkeypatch: pytest.MonkeyPatch
+    ):
+        names_at_running_transition = self._track_sync_running_names(
+            sync_prefect_client, monkeypatch
+        )
+
+        def generate_name():
+            return f"runtime-{runtime_flow_run.parameters['x']}"
+
+        @flow(flow_run_name=generate_name)
+        def my_flow(x):
+            return FlowRunContext.get().flow_run.id
+
+        result = run_flow_sync(my_flow, parameters={"x": "hello"})
+        run = sync_prefect_client.read_flow_run(result)
+
+        assert run.name == "runtime-hello"
+        assert names_at_running_transition
+        assert names_at_running_transition[0] == "runtime-hello"
+
+    async def test_async_flow_callable_with_runtime_params_set_before_running(
+        self, sync_prefect_client: SyncPrefectClient, monkeypatch: pytest.MonkeyPatch
+    ):
+        names_at_running_transition = self._track_async_running_names(
+            sync_prefect_client, monkeypatch
+        )
+
+        def generate_name():
+            return f"runtime-{runtime_flow_run.parameters['x']}"
+
+        @flow(flow_run_name=generate_name)
+        async def my_flow(x):
+            return FlowRunContext.get().flow_run.id
+
+        result = await run_flow(my_flow, parameters={"x": "world"})
+        run = sync_prefect_client.read_flow_run(result)
+
+        assert run.name == "runtime-world"
+        assert names_at_running_transition
+        assert names_at_running_transition[0] == "runtime-world"
+
+    async def test_sync_flow_multi_param_template_name_set_before_running(
+        self, sync_prefect_client: SyncPrefectClient, monkeypatch: pytest.MonkeyPatch
+    ):
+        names_at_running_transition = self._track_sync_running_names(
+            sync_prefect_client, monkeypatch
+        )
+
+        @flow(flow_run_name="custom-{x}-{y}")
+        def my_flow(x, y):
+            return FlowRunContext.get().flow_run.id
+
+        result = run_flow_sync(my_flow, parameters={"x": "hello", "y": "world"})
+        run = sync_prefect_client.read_flow_run(result)
+
+        assert run.name == "custom-hello-world"
+        assert names_at_running_transition
+        assert names_at_running_transition[0] == "custom-hello-world"
+
+    async def test_async_flow_multi_param_template_name_set_before_running(
+        self, sync_prefect_client: SyncPrefectClient, monkeypatch: pytest.MonkeyPatch
+    ):
+        names_at_running_transition = self._track_async_running_names(
+            sync_prefect_client, monkeypatch
+        )
+
+        @flow(flow_run_name="custom-{x}-{y}")
+        async def my_flow(x, y):
+            return FlowRunContext.get().flow_run.id
+
+        result = await run_flow(my_flow, parameters={"x": "hello", "y": "world"})
+        run = sync_prefect_client.read_flow_run(result)
+
+        assert run.name == "custom-hello-world"
+        assert names_at_running_transition
+        assert names_at_running_transition[0] == "custom-hello-world"
+
+    async def test_sync_temporary_context_does_not_break_subflow_log_prints(
+        self, caplog: pytest.LogCaptureFixture
+    ):
+        @flow(flow_run_name="child-name")
+        def child_flow():
+            print("hello from child")
+
+        @flow(log_prints=True)
+        def parent_flow():
+            child_flow()
+
+        with temporary_settings({PREFECT_LOGGING_LOG_PRINTS: False}):
+            parent_flow()
+
+        assert "hello from child" in caplog.text
+
+    async def test_async_temporary_context_does_not_break_subflow_log_prints(
+        self, caplog: pytest.LogCaptureFixture
+    ):
+        @flow(flow_run_name="child-name")
+        async def child_flow():
+            print("hello from child")
+
+        @flow(log_prints=True)
+        async def parent_flow():
+            await child_flow()
+
+        with temporary_settings({PREFECT_LOGGING_LOG_PRINTS: False}):
+            await parent_flow()
+
+        assert "hello from child" in caplog.text
 
 
 class TestFlowRunEngine:
@@ -114,6 +377,195 @@ class TestAsyncFlowRunEngine:
             engine.client
 
 
+class TestCancellationAndCrashedHookGating:
+    def test_runner_managed_subflows_suppress_only_cancellation_hooks(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        hook_calls: list[str] = []
+        monkeypatch.setenv("PREFECT__ENABLE_CANCELLATION_AND_CRASHED_HOOKS", "false")
+
+        def on_cancellation(flow, flow_run, state):
+            hook_calls.append("cancel")
+
+        def on_crashed(flow, flow_run, state):
+            hook_calls.append("crash")
+
+        @flow(on_cancellation=[on_cancellation], on_crashed=[on_crashed])
+        def child_flow():
+            return None
+
+        flow_run = MagicMock()
+        flow_run.parent_task_run_id = uuid.uuid4()
+        flow_run.deployment_id = uuid.uuid4()
+
+        engine = FlowRunEngine(flow=child_flow, flow_run=flow_run)
+        engine._started_with_in_process_parent_flow_run_context = False
+
+        engine.call_hooks(states.Cancelling())
+        engine.call_hooks(states.Crashed(message="boom"))
+
+        assert hook_calls == ["crash"]
+
+    async def test_async_runner_managed_subflows_suppress_only_cancellation_hooks(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        hook_calls: list[str] = []
+        monkeypatch.setenv("PREFECT__ENABLE_CANCELLATION_AND_CRASHED_HOOKS", "false")
+
+        async def on_cancellation(flow, flow_run, state):
+            hook_calls.append("cancel")
+
+        async def on_crashed(flow, flow_run, state):
+            hook_calls.append("crash")
+
+        @flow(on_cancellation=[on_cancellation], on_crashed=[on_crashed])
+        async def child_flow():
+            return None
+
+        flow_run = MagicMock()
+        flow_run.parent_task_run_id = uuid.uuid4()
+        flow_run.deployment_id = uuid.uuid4()
+
+        engine = AsyncFlowRunEngine(flow=child_flow, flow_run=flow_run)
+        engine._started_with_in_process_parent_flow_run_context = False
+
+        await engine.call_hooks(states.Cancelling())
+        await engine.call_hooks(states.Crashed(message="boom"))
+
+        assert hook_calls == ["crash"]
+
+    def test_same_process_subflows_ignore_env_suppression(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        hook_calls: list[str] = []
+        monkeypatch.setenv("PREFECT__ENABLE_CANCELLATION_AND_CRASHED_HOOKS", "false")
+
+        def on_cancellation(flow, flow_run, state):
+            hook_calls.append("cancel")
+
+        @flow(on_cancellation=[on_cancellation])
+        def child_flow():
+            return None
+
+        flow_run = MagicMock()
+        flow_run.parent_task_run_id = uuid.uuid4()
+        flow_run.deployment_id = None
+
+        engine = FlowRunEngine(flow=child_flow, flow_run=flow_run)
+        engine._started_with_in_process_parent_flow_run_context = True
+
+        engine.call_hooks(states.Cancelling())
+
+        assert hook_calls == ["cancel"]
+
+    def test_detached_parent_context_subflows_respect_env_suppression(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        hook_calls: list[str] = []
+        monkeypatch.setenv("PREFECT__ENABLE_CANCELLATION_AND_CRASHED_HOOKS", "false")
+
+        def on_cancellation(flow, flow_run, state):
+            hook_calls.append("cancel")
+
+        @flow(on_cancellation=[on_cancellation])
+        def child_flow():
+            return None
+
+        engine = FlowRunEngine(flow=child_flow, flow_run=MagicMock())
+        engine._started_with_in_process_parent_flow_run_context = False
+
+        engine.call_hooks(states.Cancelling())
+
+        assert hook_calls == []
+
+
+class TestCancellationStateOwnership:
+    def test_runner_managed_subprocesses_skip_child_owned_cancellation_state_writes(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setenv("PREFECT__ENABLE_CANCELLATION_AND_CRASHED_HOOKS", "false")
+        engine = FlowRunEngine(flow=foo, flow_run=MagicMock())
+        engine._started_with_in_process_parent_flow_run_context = False
+        engine.set_state = MagicMock()
+        engine._telemetry = MagicMock()
+        exc = TerminationSignal(signal.SIGTERM)
+
+        engine.handle_cancellation(exc)
+
+        engine.set_state.assert_not_called()
+        assert engine._raised is exc
+        engine._telemetry.record_exception.assert_called_once_with(exc)
+        engine._telemetry.end_span_on_failure.assert_called_once_with(
+            "Flow run was cancelled."
+        )
+
+    def test_top_level_non_runner_flows_force_cancellation_state_writes(self):
+        engine = FlowRunEngine(flow=foo, flow_run=MagicMock())
+        engine._started_with_in_process_parent_flow_run_context = False
+        engine.set_state = MagicMock()
+        engine._telemetry = MagicMock()
+        exc = TerminationSignal(signal.SIGTERM)
+
+        engine.handle_cancellation(exc)
+
+        assert engine.set_state.call_count == 2
+        first_state = engine.set_state.call_args_list[0].args[0]
+        second_state = engine.set_state.call_args_list[1].args[0]
+        assert first_state.is_cancelling()
+        assert second_state.is_cancelled()
+
+    def test_same_process_subflows_force_cancellation_state_writes(self):
+        engine = FlowRunEngine(flow=foo, flow_run=MagicMock())
+        engine._started_with_in_process_parent_flow_run_context = True
+        engine.set_state = MagicMock()
+        engine._telemetry = MagicMock()
+        exc = TerminationSignal(signal.SIGTERM)
+
+        engine.handle_cancellation(exc)
+
+        assert engine.set_state.call_count == 2
+        first_state = engine.set_state.call_args_list[0].args[0]
+        second_state = engine.set_state.call_args_list[1].args[0]
+        assert first_state.is_cancelling()
+        assert second_state.is_cancelled()
+
+    async def test_async_runner_managed_subprocesses_skip_child_owned_state_writes(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setenv("PREFECT__ENABLE_CANCELLATION_AND_CRASHED_HOOKS", "false")
+        engine = AsyncFlowRunEngine(flow=foo, flow_run=MagicMock())
+        engine._started_with_in_process_parent_flow_run_context = False
+        engine.set_state = AsyncMock()
+        engine._telemetry = MagicMock()
+        exc = TerminationSignal(signal.SIGTERM)
+
+        await engine.handle_cancellation(exc)
+
+        engine.set_state.assert_not_called()
+        assert engine._raised is exc
+        engine._telemetry.record_exception.assert_called_once_with(exc)
+        engine._telemetry.end_span_on_failure.assert_called_once_with(
+            "Flow run was cancelled."
+        )
+
+    async def test_async_top_level_non_runner_flows_force_cancellation_state_writes(
+        self,
+    ):
+        engine = AsyncFlowRunEngine(flow=foo, flow_run=MagicMock())
+        engine._started_with_in_process_parent_flow_run_context = False
+        engine.set_state = AsyncMock()
+        engine._telemetry = MagicMock()
+        exc = TerminationSignal(signal.SIGTERM)
+
+        await engine.handle_cancellation(exc)
+
+        assert engine.set_state.await_count == 2
+        first_state = engine.set_state.await_args_list[0].args[0]
+        second_state = engine.set_state.await_args_list[1].args[0]
+        assert first_state.is_cancelling()
+        assert second_state.is_cancelled()
+
+
 class TestStartFlowRunEngine:
     async def test_start_updates_empirical_policy_on_provided_flow_run(
         self, prefect_client: PrefectClient
@@ -150,6 +602,742 @@ class TestStartAsyncFlowRunEngine:
 
             # avoid error on teardown
             await engine.begin_run()
+
+
+FlowExecutionShape = Literal["sync", "async", "generator", "async-generator"]
+
+
+def _reject_terminal_transition(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    async_engine: bool,
+    exception: BaseException,
+) -> None:
+    if not async_engine:
+        original_propose_state = flow_engine_module.propose_state_sync
+
+        def reject_terminal_state(
+            client: Any, state: states.State[Any], **kwargs: Any
+        ) -> Any:
+            if state.is_final():
+                raise exception
+            return original_propose_state(client, state, **kwargs)
+
+        monkeypatch.setattr(
+            flow_engine_module,
+            "propose_state_sync",
+            reject_terminal_state,
+        )
+        return
+
+    original_propose_state = flow_engine_module.propose_state
+
+    async def reject_terminal_state_async(
+        client: Any, state: states.State[Any], **kwargs: Any
+    ) -> Any:
+        if state.is_final():
+            raise exception
+        return await original_propose_state(client, state, **kwargs)
+
+    monkeypatch.setattr(
+        flow_engine_module,
+        "propose_state",
+        reject_terminal_state_async,
+    )
+
+
+@pytest.mark.parametrize(
+    "execution_shape", ["sync", "async", "generator", "async-generator"]
+)
+class TestEngineOutcomeReceiptExecutionShapes:
+    @pytest.fixture
+    def build_flow_shape(
+        self,
+        execution_shape: FlowExecutionShape,
+    ) -> Callable[[Callable[[], str], int], Flow[Any, Any]]:
+        def build(flow_body: Callable[[], str], retries: int = 0) -> Flow[Any, Any]:
+            if execution_shape == "sync":
+
+                @flow(retries=retries)
+                def test_flow() -> str:
+                    return flow_body()
+
+            elif execution_shape == "async":
+
+                @flow(retries=retries)
+                async def test_flow() -> str:
+                    return flow_body()
+
+            elif execution_shape == "generator":
+
+                @flow(retries=retries)
+                def test_flow() -> Generator[str, None, str]:
+                    yield "yielded"
+                    return flow_body()
+
+            else:
+
+                @flow(retries=retries)
+                async def test_flow() -> AsyncGenerator[str, None]:
+                    yield "yielded"
+                    flow_body()
+
+            return test_flow
+
+        return build
+
+    @pytest.fixture
+    def run_flow_shape(
+        self,
+        execution_shape: FlowExecutionShape,
+    ) -> Callable[[Flow[Any, Any], list[Any]], Awaitable[Any]]:
+        async def run(test_flow: Flow[Any, Any], yielded: list[Any]) -> Any:
+            flow_result: Any = test_flow()
+            if execution_shape == "sync":
+                return flow_result
+            if execution_shape == "async":
+                return await flow_result
+            if execution_shape == "generator":
+                yielded.extend(flow_result)
+                return yielded
+            async for value in flow_result:
+                yielded.append(value)
+            return yielded
+
+        return run
+
+    @pytest.mark.parametrize(
+        ("eventual_state_type", "retries"),
+        [
+            (StateType.COMPLETED, 0),
+            (StateType.FAILED, 0),
+            (StateType.COMPLETED, 1),
+            (StateType.FAILED, 1),
+        ],
+    )
+    async def test_reports_one_authoritative_conclusion(
+        self,
+        execution_shape: FlowExecutionShape,
+        eventual_state_type: StateType,
+        retries: int,
+        build_flow_shape: Callable[[Callable[[], str], int], Flow[Any, Any]],
+        run_flow_shape: Callable[[Flow[Any, Any], list[Any]], Awaitable[Any]],
+        sync_prefect_client: SyncPrefectClient,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        attempts = 0
+        flow_run_id: UUID | None = None
+        observed_events: list[str] = []
+
+        def record_receipt(_receipt: EngineOutcomeReceipt) -> bool:
+            observed_events.append("receipt")
+            return True
+
+        report_engine_outcome = MagicMock(side_effect=record_receipt)
+        monkeypatch.setattr(
+            flow_engine_module,
+            "report_engine_outcome",
+            report_engine_outcome,
+        )
+
+        def begin_attempt() -> None:
+            nonlocal attempts, flow_run_id
+            attempts += 1
+            flow_run_id = FlowRunContext.get().flow_run.id
+            if attempts > 1:
+                report_engine_outcome.assert_not_called()
+
+        def finish_attempt() -> str:
+            if attempts <= retries or eventual_state_type == StateType.FAILED:
+                raise ValueError(f"attempt {attempts} failed")
+            return "completed"
+
+        def flow_body() -> str:
+            begin_attempt()
+            return finish_attempt()
+
+        yielded: list[Any] = []
+        test_flow = build_flow_shape(flow_body, retries)
+        if eventual_state_type == StateType.FAILED:
+            with pytest.raises(ValueError, match=f"attempt {retries + 1} failed"):
+                await run_flow_shape(test_flow, yielded)
+            observed_events.append("exception")
+            assert observed_events == ["receipt", "exception"]
+        else:
+            result = await run_flow_shape(test_flow, yielded)
+            if execution_shape in ("generator", "async-generator"):
+                assert result == ["yielded"] * (retries + 1)
+            else:
+                assert result == "completed"
+            assert observed_events == ["receipt"]
+
+        assert attempts == retries + 1
+        assert flow_run_id is not None
+        flow_run = sync_prefect_client.read_flow_run(flow_run_id)
+        assert flow_run.state is not None
+        assert flow_run.state.type == eventual_state_type
+        report_engine_outcome.assert_called_once_with(
+            EngineOutcomeReceipt.state_reported(
+                state_id=flow_run.state.id,
+                state_type=flow_run.state.type.value,
+                state_name=flow_run.state.name,
+            )
+        )
+
+    async def test_reports_rejected_paused_transition(
+        self,
+        execution_shape: FlowExecutionShape,
+        build_flow_shape: Callable[[Callable[[], str], int], Flow[Any, Any]],
+        run_flow_shape: Callable[[Flow[Any, Any], list[Any]], Awaitable[Any]],
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        paused_state = states.Paused(
+            id=uuid.uuid4(),
+            name="PausedByOrchestration",
+            message="private message",
+            data="private result",
+        )
+        report_engine_outcome = MagicMock(return_value=True)
+        monkeypatch.setattr(
+            flow_engine_module,
+            "report_engine_outcome",
+            report_engine_outcome,
+        )
+
+        _reject_terminal_transition(
+            monkeypatch,
+            async_engine=execution_shape in ("async", "async-generator"),
+            exception=Pause("paused by orchestration", state=paused_state),
+        )
+
+        yielded: list[Any] = []
+        test_flow = build_flow_shape(lambda: "completed", 0)
+        with pytest.raises(Pause, match="paused by orchestration"):
+            await run_flow_shape(test_flow, yielded)
+
+        if execution_shape in ("generator", "async-generator"):
+            assert yielded == ["yielded"]
+        report_engine_outcome.assert_called_once_with(
+            EngineOutcomeReceipt.state_reported(
+                state_id=paused_state.id,
+                state_type=paused_state.type.value,
+                state_name=paused_state.name,
+            )
+        )
+
+
+@pytest.mark.parametrize("engine_type", ["sync", "async"])
+class TestEngineOutcomeReceipts:
+    @pytest.fixture
+    def run_rejected_terminal_transition(
+        self,
+        engine_type: Literal["sync", "async"],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> Callable[[BaseException], Awaitable[None]]:
+        if engine_type == "sync":
+
+            async def run_sync_engine(exception: BaseException) -> None:
+                _reject_terminal_transition(
+                    monkeypatch, async_engine=False, exception=exception
+                )
+
+                @flow
+                def test_flow() -> str:
+                    return "done"
+
+                run_flow_sync(test_flow)
+
+            return run_sync_engine
+
+        async def run_async_engine(exception: BaseException) -> None:
+            _reject_terminal_transition(
+                monkeypatch, async_engine=True, exception=exception
+            )
+
+            @flow
+            async def test_flow() -> str:
+                return "done"
+
+            await run_flow_async(test_flow)
+
+        return run_async_engine
+
+    @pytest.mark.parametrize(
+        ("state_type", "raised_exception"),
+        [
+            (StateType.CANCELLED, None),
+            (StateType.CRASHED, KeyboardInterrupt),
+        ],
+    )
+    async def test_reports_nonstandard_authoritative_terminal_state(
+        self,
+        engine_type: Literal["sync", "async"],
+        state_type: StateType,
+        raised_exception: type[BaseException] | None,
+        sync_prefect_client: SyncPrefectClient,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        flow_run_id: UUID | None = None
+        report_engine_outcome = MagicMock(return_value=False)
+        monkeypatch.setattr(
+            flow_engine_module,
+            "report_engine_outcome",
+            report_engine_outcome,
+        )
+
+        def sync_flow_body() -> Any:
+            nonlocal flow_run_id
+            flow_run_id = FlowRunContext.get().flow_run.id
+            if raised_exception is ValueError:
+                raise ValueError("application failure")
+            if raised_exception is KeyboardInterrupt:
+                raise KeyboardInterrupt()
+            if state_type == StateType.CANCELLED:
+                return states.Cancelled(data="private result")
+            return "completed"
+
+        if engine_type == "sync":
+            test_flow = flow(sync_flow_body)
+        else:
+
+            @flow
+            async def test_flow() -> str:
+                return sync_flow_body()
+
+        if state_type == StateType.CANCELLED:
+            if engine_type == "sync":
+                run_flow_sync(test_flow, return_type="state")
+            else:
+                await run_flow_async(test_flow, return_type="state")
+        elif raised_exception is None:
+            if engine_type == "sync":
+                assert run_flow_sync(test_flow) == "completed"
+            else:
+                assert await run_flow_async(test_flow) == "completed"
+        else:
+            with pytest.raises(raised_exception):
+                if engine_type == "sync":
+                    run_flow_sync(test_flow)
+                else:
+                    await run_flow_async(test_flow)
+
+        assert flow_run_id is not None
+        flow_run = sync_prefect_client.read_flow_run(flow_run_id)
+        assert flow_run.state is not None
+        assert flow_run.state.type == state_type
+        report_engine_outcome.assert_called_once_with(
+            EngineOutcomeReceipt.state_reported(
+                state_id=flow_run.state.id,
+                state_type=flow_run.state.type.value,
+                state_name=flow_run.state.name,
+            )
+        )
+
+    @pytest.mark.parametrize("state_name", ["", "x" * 257])
+    async def test_reports_authoritative_state_name_without_altering_it(
+        self,
+        engine_type: Literal["sync", "async"],
+        state_name: str,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        report_engine_outcome = MagicMock(return_value=True)
+        monkeypatch.setattr(
+            flow_engine_module,
+            "report_engine_outcome",
+            report_engine_outcome,
+        )
+
+        if engine_type == "sync":
+
+            @flow
+            def test_flow() -> states.State[str]:
+                return states.Completed(name=state_name, data="private result")
+
+            state = run_flow_sync(test_flow, return_type="state")
+        else:
+
+            @flow
+            async def test_flow() -> states.State[str]:
+                return states.Completed(name=state_name, data="private result")
+
+            state = await run_flow_async(test_flow, return_type="state")
+
+        assert isinstance(state, states.State)
+        report_engine_outcome.assert_called_once_with(
+            EngineOutcomeReceipt.state_reported(
+                state_id=state.id,
+                state_type=state.type.value,
+                state_name=state_name,
+            )
+        )
+
+    async def test_reports_orchestration_abort_without_state(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        run_rejected_terminal_transition: Callable[[BaseException], Awaitable[None]],
+    ):
+        report_engine_outcome = MagicMock(return_value=True)
+        monkeypatch.setattr(
+            flow_engine_module,
+            "report_engine_outcome",
+            report_engine_outcome,
+        )
+
+        with pytest.raises(Abort, match="aborted by orchestration"):
+            await run_rejected_terminal_transition(Abort("aborted by orchestration"))
+
+        report_engine_outcome.assert_called_once_with(
+            EngineOutcomeReceipt.orchestration_aborted()
+        )
+
+
+@pytest.mark.parametrize("async_flow", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize("flow_raises", [False, True], ids=["state-save", "flow-error"])
+async def test_completion_save_failure_does_not_trigger_failure_hook(
+    async_flow: bool,
+    flow_raises: bool,
+    prefect_client: PrefectClient,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    hook_states: list[states.State[Any]] = []
+    completion_attempts: list[states.State[Any]] = []
+
+    def on_failure(
+        flow: Flow[Any, Any], flow_run: Any, state: states.State[Any]
+    ) -> None:
+        hook_states.append(state)
+
+    def body() -> None:
+        if flow_raises:
+            raise ValueError("flow failed")
+
+    async def async_body() -> None:
+        body()
+
+    test_flow = flow(async_body if async_flow else body, on_failure=[on_failure])
+    flow_run = await prefect_client.create_flow_run(test_flow)
+    original_propose = (
+        flow_engine_module.propose_state
+        if async_flow
+        else flow_engine_module.propose_state_sync
+    )
+
+    def reject_completed(state: states.State[Any]) -> None:
+        if state.is_completed():
+            completion_attempts.append(state)
+            raise ConnectionError("completion save failed")
+
+    if async_flow:
+
+        async def propose_async(
+            client: Any, state: states.State[Any], **kwargs: Any
+        ) -> states.State[Any]:
+            reject_completed(state)
+            return await original_propose(client, state, **kwargs)
+
+        monkeypatch.setattr(flow_engine_module, "propose_state", propose_async)
+    else:
+
+        def propose_sync(
+            client: Any, state: states.State[Any], **kwargs: Any
+        ) -> states.State[Any]:
+            reject_completed(state)
+            return original_propose(client, state, **kwargs)
+
+        monkeypatch.setattr(flow_engine_module, "propose_state_sync", propose_sync)
+
+    error = ValueError if flow_raises else ConnectionError
+    message = "flow failed" if flow_raises else "completion save failed"
+    with pytest.raises(error, match=message):
+        if async_flow:
+            await run_flow_async(test_flow, flow_run=flow_run)
+        else:
+            run_flow_sync(test_flow, flow_run=flow_run)
+
+    saved_run = await prefect_client.read_flow_run(flow_run.id)
+    assert saved_run.state is not None
+    if flow_raises:
+        assert saved_run.state.is_failed()
+        assert len(hook_states) == 1
+        assert hook_states[0].id == saved_run.state.id
+        assert not completion_attempts
+    else:
+        # The Completed proposal failed, so the run is crashed rather than
+        # left Running or marked Failed.
+        assert saved_run.state.is_crashed()
+        assert "completion save failed" in saved_run.state.message
+        assert len(completion_attempts) == 1
+        assert not hook_states
+
+
+@pytest.mark.parametrize("async_flow", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    "lost_state_type, expected_state_name",
+    [
+        # The server has a final state, so the engine keeps it
+        (StateType.COMPLETED, "Completed"),
+        # The server has an in-process `AwaitingRetry` that this engine can no
+        # longer run and workers do not pick up, so the engine crashes the run
+        (StateType.FAILED, "Crashed"),
+    ],
+    ids=["completed", "failed-awaiting-retry"],
+)
+async def test_lost_proposal_response(
+    async_flow: bool,
+    lost_state_type: StateType,
+    expected_state_name: str,
+    prefect_client: PrefectClient,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    hook_states: list[states.State[Any]] = []
+
+    def record_hook(
+        flow: Flow[Any, Any], flow_run: Any, state: states.State[Any]
+    ) -> None:
+        hook_states.append(state)
+
+    def body() -> str:
+        if lost_state_type == StateType.FAILED:
+            raise ValueError("flow body failed")
+        return "done"
+
+    async def async_body() -> str:
+        return body()
+
+    test_flow = flow(
+        async_body if async_flow else body,
+        retries=1,
+        on_failure=[record_hook],
+        on_crashed=[record_hook],
+    )
+    flow_run = await prefect_client.create_flow_run(test_flow)
+
+    def raise_after_proposal(state: states.State[Any]) -> None:
+        if state.type == lost_state_type:
+            raise ConnectionError("proposal response lost")
+
+    if async_flow:
+        original_propose = flow_engine_module.propose_state
+
+        async def propose_async(
+            client: Any, state: states.State[Any], **kwargs: Any
+        ) -> states.State[Any]:
+            result = await original_propose(client, state, **kwargs)
+            raise_after_proposal(state)
+            return result
+
+        monkeypatch.setattr(flow_engine_module, "propose_state", propose_async)
+    else:
+        original_propose_sync = flow_engine_module.propose_state_sync
+
+        def propose_sync(
+            client: Any, state: states.State[Any], **kwargs: Any
+        ) -> states.State[Any]:
+            result = original_propose_sync(client, state, **kwargs)
+            raise_after_proposal(state)
+            return result
+
+        monkeypatch.setattr(flow_engine_module, "propose_state_sync", propose_sync)
+
+    with pytest.raises(ConnectionError, match="proposal response lost"):
+        if async_flow:
+            await run_flow_async(test_flow, flow_run=flow_run)
+        else:
+            run_flow_sync(test_flow, flow_run=flow_run)
+
+    saved_run = await prefect_client.read_flow_run(flow_run.id)
+    assert saved_run.state is not None
+    assert saved_run.state.name == expected_state_name
+    assert [state.name for state in hook_states] == (
+        ["Crashed"] if expected_state_name == "Crashed" else []
+    )
+
+
+@pytest.mark.parametrize("async_flow", [False, True], ids=["sync", "async"])
+async def test_crash_does_not_overwrite_final_state_set_after_server_read(
+    async_flow: bool,
+    prefect_client: PrefectClient,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    hook_states: list[states.State[Any]] = []
+
+    def record_hook(
+        flow: Flow[Any, Any], flow_run: Any, state: states.State[Any]
+    ) -> None:
+        hook_states.append(state)
+
+    def body() -> None:
+        pass
+
+    async def async_body() -> None:
+        pass
+
+    test_flow = flow(
+        async_body if async_flow else body,
+        result_storage="local-file-system/does-not-exist",
+        on_crashed=[record_hook],
+    )
+    flow_run = await prefect_client.create_flow_run(test_flow)
+
+    original_exception_to_crashed_state = flow_engine_module.exception_to_crashed_state
+
+    async def complete_then_build_crashed_state(
+        exc: BaseException, **kwargs: Any
+    ) -> states.State[Any]:
+        # Another actor finishes the run between the engine's read and its write
+        with get_client(sync_client=True) as client:
+            client.set_flow_run_state(flow_run.id, states.Completed())
+        return await original_exception_to_crashed_state(exc, **kwargs)
+
+    monkeypatch.setattr(
+        flow_engine_module,
+        "exception_to_crashed_state",
+        complete_then_build_crashed_state,
+    )
+
+    with pytest.raises(ValueError, match="Unable to find block document"):
+        if async_flow:
+            await run_flow_async(test_flow, flow_run=flow_run)
+        else:
+            run_flow_sync(test_flow, flow_run=flow_run)
+
+    saved_run = await prefect_client.read_flow_run(flow_run.id)
+    assert saved_run.state is not None
+    assert saved_run.state.is_completed()
+    assert not hook_states
+
+
+@pytest.mark.parametrize("async_flow", [False, True], ids=["sync", "async"])
+async def test_setup_failure_does_not_crash_run_paused_on_server(
+    async_flow: bool,
+    prefect_client: PrefectClient,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    def body() -> None:
+        pass
+
+    async def async_body() -> None:
+        pass
+
+    test_flow = flow(async_body if async_flow else body)
+    flow_run = await prefect_client.create_flow_run(test_flow)
+
+    def pause_then_fail() -> None:
+        # Another actor pauses the run before setup fails
+        with get_client(sync_client=True) as client:
+            client.set_flow_run_state(
+                flow_run.id, states.Paused(timeout_seconds=300), force=True
+            )
+        raise ValueError("setup failed")
+
+    monkeypatch.setattr(flow_engine_module, "get_result_store", pause_then_fail)
+
+    with pytest.raises(ValueError, match="setup failed"):
+        if async_flow:
+            await run_flow_async(test_flow, flow_run=flow_run)
+        else:
+            run_flow_sync(test_flow, flow_run=flow_run)
+
+    saved_run = await prefect_client.read_flow_run(flow_run.id)
+    assert saved_run.state is not None
+    assert saved_run.state.is_paused()
+
+
+@pytest.mark.parametrize("async_flow", [False, True], ids=["sync", "async"])
+async def test_setup_failure_crashes_run_when_server_read_fails(
+    async_flow: bool,
+    prefect_client: PrefectClient,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    def body() -> None:
+        pass
+
+    async def async_body() -> None:
+        pass
+
+    test_flow = flow(async_body if async_flow else body)
+    flow_run = await prefect_client.create_flow_run(test_flow)
+
+    reads_fail = False
+
+    def fail_setup() -> None:
+        nonlocal reads_fail
+        reads_fail = True
+        raise ValueError("setup failed")
+
+    original_read = SyncPrefectClient.read_flow_run
+    original_read_async = PrefectClient.read_flow_run
+
+    def read_flow_run(self: SyncPrefectClient, flow_run_id: UUID) -> FlowRun:
+        if reads_fail:
+            raise ConnectionError("read failed")
+        return original_read(self, flow_run_id)
+
+    async def read_flow_run_async(self: PrefectClient, flow_run_id: UUID) -> FlowRun:
+        if reads_fail:
+            raise ConnectionError("read failed")
+        return await original_read_async(self, flow_run_id)
+
+    monkeypatch.setattr(flow_engine_module, "get_result_store", fail_setup)
+    monkeypatch.setattr(SyncPrefectClient, "read_flow_run", read_flow_run)
+    monkeypatch.setattr(PrefectClient, "read_flow_run", read_flow_run_async)
+
+    with pytest.raises(ValueError, match="setup failed"):
+        if async_flow:
+            await run_flow_async(test_flow, flow_run=flow_run)
+        else:
+            run_flow_sync(test_flow, flow_run=flow_run)
+
+    reads_fail = False
+    saved_run = await prefect_client.read_flow_run(flow_run.id)
+    assert saved_run.state is not None
+    assert saved_run.state.is_crashed()
+    assert "setup failed" in saved_run.state.message
+
+
+@pytest.mark.parametrize("async_flow", [False, True], ids=["sync", "async"])
+async def test_result_storage_failure_does_not_trigger_failure_hook(
+    async_flow: bool,
+    prefect_client: PrefectClient,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    hook_states: list[states.State[Any]] = []
+
+    def on_failure(
+        flow: Flow[Any, Any], flow_run: Any, state: states.State[Any]
+    ) -> None:
+        hook_states.append(state)
+
+    def body() -> int:
+        return 42
+
+    async def async_body() -> int:
+        return body()
+
+    test_flow = flow(
+        async_body if async_flow else body,
+        persist_result=True,
+        on_failure=[on_failure],
+    )
+    flow_run = await prefect_client.create_flow_run(test_flow)
+    persist_result = AsyncMock(side_effect=OSError("result storage unavailable"))
+    monkeypatch.setattr(ResultStore, "apersist_result_record", persist_result)
+
+    if async_flow:
+        result = await run_flow_async(test_flow, flow_run=flow_run)
+    else:
+        result = run_flow_sync(test_flow, flow_run=flow_run)
+
+    assert result == 42
+    persist_result.assert_awaited_once()
+    assert persist_result.call_args.args[0].result == 42
+    saved_run = await prefect_client.read_flow_run(flow_run.id)
+    assert saved_run.state is not None
+    assert saved_run.state.is_completed()
+    assert not hook_states
+    assert "Encountered an error while persisting result" in caplog.text
+    assert "result storage unavailable" in caplog.text
 
 
 class TestFlowRunsAsync:
@@ -212,6 +1400,22 @@ class TestFlowRunsAsync:
             ParameterTypeError, match="Flow run received invalid parameters"
         ):
             await state.result()
+
+    async def test_param_validation_failure_sets_start_and_end_time(
+        self, sync_prefect_client
+    ):
+        @flow
+        async def bar(x: int):
+            return x
+
+        parameters = get_call_parameters(bar.fn, tuple(), dict(x="FAIL!"))
+        state = await run_flow(bar, parameters=parameters, return_type="state")
+
+        assert state.is_failed()
+        flow_run = sync_prefect_client.read_flow_run(state.state_details.flow_run_id)
+        assert flow_run.start_time is not None
+        assert flow_run.end_time is not None
+        assert flow_run.start_time == flow_run.end_time
 
     async def test_flow_run_name(self, sync_prefect_client):
         @flow(flow_run_name="name is {x}")
@@ -397,6 +1601,22 @@ class TestFlowRunsSync:
         ):
             await state.result()
 
+    async def test_param_validation_failure_sets_start_and_end_time(
+        self, sync_prefect_client
+    ):
+        @flow
+        def bar(x: int):
+            return x
+
+        parameters = get_call_parameters(bar.fn, tuple(), dict(x="FAIL!"))
+        state = run_flow_sync(bar, parameters=parameters, return_type="state")
+
+        assert state.is_failed()
+        flow_run = sync_prefect_client.read_flow_run(state.state_details.flow_run_id)
+        assert flow_run.start_time is not None
+        assert flow_run.end_time is not None
+        assert flow_run.start_time == flow_run.end_time
+
     async def test_flow_run_name(self, sync_prefect_client):
         @flow(flow_run_name="name is {x}")
         def foo(x):
@@ -477,6 +1697,51 @@ class TestFlowRunsSync:
         run = sync_prefect_client.read_flow_run(ID)
 
         assert run.state_type == StateType.FAILED
+
+    async def test_failed_subflow_does_not_report_child_attempt_outcome(
+        self,
+        sync_prefect_client: SyncPrefectClient,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        child_flow_run_id: UUID | None = None
+        parent_flow_run_id: UUID | None = None
+        report_engine_outcome = MagicMock(return_value=True)
+        monkeypatch.setattr(
+            flow_engine_module,
+            "report_engine_outcome",
+            report_engine_outcome,
+        )
+
+        @flow
+        def child():
+            nonlocal child_flow_run_id
+            child_flow_run_id = FlowRunContext.get().flow_run.id
+            raise ValueError("child failure")
+
+        @flow
+        def parent():
+            nonlocal parent_flow_run_id
+            parent_flow_run_id = FlowRunContext.get().flow_run.id
+            with pytest.raises(ValueError, match="child failure"):
+                child()
+
+        run_flow_sync(parent)
+
+        assert child_flow_run_id is not None
+        assert parent_flow_run_id is not None
+        child_flow_run = sync_prefect_client.read_flow_run(child_flow_run_id)
+        parent_flow_run = sync_prefect_client.read_flow_run(parent_flow_run_id)
+        assert child_flow_run.state is not None
+        assert child_flow_run.state.is_failed()
+        assert parent_flow_run.state is not None
+        assert parent_flow_run.state.is_completed()
+        report_engine_outcome.assert_called_once_with(
+            EngineOutcomeReceipt.state_reported(
+                state_id=parent_flow_run.state.id,
+                state_type=parent_flow_run.state.type.value,
+                state_name=parent_flow_run.state.name,
+            )
+        )
 
     async def test_with_provided_context(self, prefect_client: PrefectClient):
         tags_context = TagsContext(current_tags={"foo", "bar"})
@@ -706,13 +1971,122 @@ class TestFlowRetries:
         assert flow_run_count == 2
         assert child_run_count == 1, "Child flow should not run again"
 
+    @pytest.mark.parametrize(
+        "persist_result, child_failures", [(False, 1), (False, 2), (True, 1)]
+    )
+    async def test_sync_completed_subflow_gets_fresh_retries_on_parent_retry(
+        self,
+        prefect_client: PrefectClient,
+        persist_result: bool,
+        child_failures: int,
+    ):
+        parent_attempts = 0
+        child_attempts: list[tuple[UUID, int]] = []
+
+        @flow(retries=1, persist_result=persist_result)
+        def child() -> str:
+            child_run = get_run_context().flow_run
+            child_attempts.append((child_run.id, child_run.run_count))
+            if 2 <= len(child_attempts) <= child_failures + 1:
+                raise ValueError("Child failed on parent retry")
+            return "hello"
+
+        @flow(retries=1, persist_result=False)
+        def parent() -> str:
+            nonlocal parent_attempts
+            parent_attempts += 1
+            result = child()
+            if parent_attempts == 1:
+                raise ValueError("Parent failed after child completed")
+            return result
+
+        parent_state = parent(return_state=True)
+        assert parent_attempts == 2
+        if persist_result or child_failures == 1:
+            assert parent_state.is_completed()
+            assert await parent_state.result() == "hello"
+        else:
+            assert parent_state.is_failed()
+
+        original_id = child_attempts[0][0]
+        original_run = await prefect_client.read_flow_run(original_id)
+        assert original_run.state.is_completed()
+        assert original_run.run_count == 1
+
+        if persist_result:
+            assert child_attempts == [(original_id, 1)]
+        else:
+            assert len(child_attempts) == 3
+            new_id = child_attempts[1][0]
+            assert new_id != original_id
+            assert child_attempts == [(original_id, 1), (new_id, 1), (new_id, 2)]
+            new_run = await prefect_client.read_flow_run(new_id)
+            assert new_run.parent_task_run_id == original_run.parent_task_run_id
+            assert new_run.state.is_completed() == (child_failures == 1)
+            assert new_run.state.is_failed() == (child_failures == 2)
+
+    @pytest.mark.parametrize(
+        "persist_result, child_failures", [(False, 1), (False, 2), (True, 1)]
+    )
+    async def test_async_completed_subflow_gets_fresh_retries_on_parent_retry(
+        self,
+        prefect_client: PrefectClient,
+        persist_result: bool,
+        child_failures: int,
+    ):
+        parent_attempts = 0
+        child_attempts: list[tuple[UUID, int]] = []
+
+        @flow(retries=1, persist_result=persist_result)
+        async def child() -> str:
+            child_run = get_run_context().flow_run
+            child_attempts.append((child_run.id, child_run.run_count))
+            if 2 <= len(child_attempts) <= child_failures + 1:
+                raise ValueError("Child failed on parent retry")
+            return "hello"
+
+        @flow(retries=1, persist_result=False)
+        async def parent() -> str:
+            nonlocal parent_attempts
+            parent_attempts += 1
+            result = await child()
+            if parent_attempts == 1:
+                raise ValueError("Parent failed after child completed")
+            return result
+
+        parent_state = await parent(return_state=True)
+        assert parent_attempts == 2
+        if persist_result or child_failures == 1:
+            assert parent_state.is_completed()
+            assert await parent_state.result() == "hello"
+        else:
+            assert parent_state.is_failed()
+
+        original_id = child_attempts[0][0]
+        original_run = await prefect_client.read_flow_run(original_id)
+        assert original_run.state.is_completed()
+        assert original_run.run_count == 1
+
+        if persist_result:
+            assert child_attempts == [(original_id, 1)]
+        else:
+            assert len(child_attempts) == 3
+            new_id = child_attempts[1][0]
+            assert new_id != original_id
+            assert child_attempts == [(original_id, 1), (new_id, 1), (new_id, 2)]
+            new_run = await prefect_client.read_flow_run(new_id)
+            assert new_run.parent_task_run_id == original_run.parent_task_run_id
+            assert new_run.state.is_completed() == (child_failures == 1)
+            assert new_run.state.is_failed() == (child_failures == 2)
+
     async def test_flow_retry_with_error_in_flow_and_one_failed_child_flow(
         self, sync_prefect_client: SyncPrefectClient
     ):
         child_flow_run_count = 0
         flow_run_count = 0
+        child_flow_name = f"child-flow-{uuid.uuid4()}"
 
-        @flow
+        @flow(name=child_flow_name)
         def child_flow():
             nonlocal child_flow_run_count
             child_flow_run_count += 1
@@ -746,7 +2120,7 @@ class TestFlowRetries:
             child_state.state_details.flow_run_id
         )
         child_flow_runs = sync_prefect_client.read_flow_runs(
-            flow_filter=FlowFilter(id={"any_": [child_flow_run.flow_id]}),
+            flow_filter=FlowFilter(name=FlowFilterName(any_=[child_flow_name])),
             sort=FlowRunSort.EXPECTED_START_TIME_ASC,
         )
 
@@ -934,19 +2308,461 @@ class TestFlowRetries:
         )
 
 
+class TestLoadSubflowRun:
+    """Tests for load_subflow_run reattach behavior to prevent duplicate
+    subflow runs when a process is re-executed (e.g. K8s pod restart)."""
+
+    async def test_sync_reattaches_to_existing_subflow_when_parent_task_run_is_running(
+        self, sync_prefect_client: SyncPrefectClient
+    ):
+        """When the parent_task_run is still Running (non-final), load_subflow_run
+        should find and return the existing subflow run instead of returning None,
+        which would cause a duplicate to be created."""
+        child_flow_run_ids: list[UUID] = []
+
+        @flow
+        def child():
+            child_flow_run_ids.append(FlowRunContext.get().flow_run.id)
+
+        @flow
+        def parent():
+            child()
+
+        # Run the parent flow normally; this creates the child subflow run
+        parent()
+
+        assert len(child_flow_run_ids) == 1
+        first_child_id = child_flow_run_ids[0]
+
+        # Look up the child flow run and its parent_task_run
+        child_run = sync_prefect_client.read_flow_run(first_child_id)
+        assert child_run.parent_task_run_id is not None
+        parent_task_run = sync_prefect_client.read_task_run(
+            child_run.parent_task_run_id
+        )
+
+        # Simulate the pod-restart scenario: set the parent_task_run to Running
+        # (as if the orphaned subflow's Running state was synced back via
+        # UpdateSubflowParentTaskRun before the process died)
+        sync_prefect_client.set_task_run_state(
+            parent_task_run.id, Running(), force=True
+        )
+        parent_task_run = sync_prefect_client.read_task_run(parent_task_run.id)
+        assert parent_task_run.state.is_running()
+
+        # Now simulate what the engine does on re-execution: call
+        # load_subflow_run with the Running parent_task_run
+        parent_run = sync_prefect_client.read_flow_run(parent_task_run.flow_run_id)
+        engine = FlowRunEngine(flow=child, flow_run=None)
+        context = FlowRunContext(
+            flow=parent,
+            flow_run=parent_run,
+            client=sync_prefect_client,
+            task_runner=parent.task_runner,
+            result_store=get_result_store(),
+        )
+        result = engine.load_subflow_run(
+            parent_task_run=parent_task_run,
+            client=sync_prefect_client,
+            context=context,
+        )
+
+        assert result is not None, (
+            "load_subflow_run should reattach to the existing subflow run"
+        )
+        assert result.id == first_child_id
+
+    async def test_async_reattaches_to_existing_subflow_when_parent_task_run_is_running(
+        self, prefect_client: PrefectClient
+    ):
+        """Async variant: same reattach behavior for AsyncFlowRunEngine."""
+        child_flow_run_ids: list[UUID] = []
+
+        @flow
+        async def child():
+            child_flow_run_ids.append(FlowRunContext.get().flow_run.id)
+
+        @flow
+        async def parent():
+            await child()
+
+        await parent()
+
+        assert len(child_flow_run_ids) == 1
+        first_child_id = child_flow_run_ids[0]
+
+        child_run = await prefect_client.read_flow_run(first_child_id)
+        assert child_run.parent_task_run_id is not None
+        parent_task_run = await prefect_client.read_task_run(
+            child_run.parent_task_run_id
+        )
+
+        await prefect_client.set_task_run_state(
+            parent_task_run.id, Running(), force=True
+        )
+        parent_task_run = await prefect_client.read_task_run(parent_task_run.id)
+        assert parent_task_run.state.is_running()
+
+        parent_run = await prefect_client.read_flow_run(parent_task_run.flow_run_id)
+        engine = AsyncFlowRunEngine(flow=child, flow_run=None)
+        context = FlowRunContext(
+            flow=parent,
+            flow_run=parent_run,
+            client=prefect_client,
+            task_runner=parent.task_runner,
+            result_store=get_result_store(),
+        )
+        result = await engine.load_subflow_run(
+            parent_task_run=parent_task_run,
+            client=prefect_client,
+            context=context,
+        )
+
+        assert result is not None, (
+            "load_subflow_run should reattach to the existing subflow run"
+        )
+        assert result.id == first_child_id
+
+    async def test_does_not_set_return_value_when_reattaching_to_nonfinal_subflow(
+        self, sync_prefect_client: SyncPrefectClient
+    ):
+        """When reattaching to a non-final subflow run, _return_value should
+        NOT be set so the engine re-executes the flow code."""
+        child_flow_run_id: UUID | None = None
+
+        @flow
+        def child():
+            nonlocal child_flow_run_id
+            child_flow_run_id = FlowRunContext.get().flow_run.id
+
+        @flow
+        def parent():
+            child()
+
+        parent()
+
+        assert child_flow_run_id is not None
+        child_run = sync_prefect_client.read_flow_run(child_flow_run_id)
+        assert child_run.parent_task_run_id is not None
+
+        parent_task_run = sync_prefect_client.read_task_run(
+            child_run.parent_task_run_id
+        )
+
+        # Force parent_task_run to Running
+        sync_prefect_client.set_task_run_state(
+            parent_task_run.id, Running(), force=True
+        )
+        parent_task_run = sync_prefect_client.read_task_run(parent_task_run.id)
+
+        parent_run = sync_prefect_client.read_flow_run(parent_task_run.flow_run_id)
+        engine = FlowRunEngine(flow=child, flow_run=None)
+        context = FlowRunContext(
+            flow=parent,
+            flow_run=parent_run,
+            client=sync_prefect_client,
+            task_runner=parent.task_runner,
+            result_store=get_result_store(),
+        )
+        result = engine.load_subflow_run(
+            parent_task_run=parent_task_run,
+            client=sync_prefect_client,
+            context=context,
+        )
+
+        assert result is not None
+        assert engine._return_value is NotSet, (
+            "_return_value should not be set for non-final parent task runs"
+        )
+
+    async def test_returns_none_when_no_existing_subflow_run(
+        self, sync_prefect_client: SyncPrefectClient
+    ):
+        """When there is no existing subflow run, load_subflow_run should
+        return None regardless of parent_task_run state."""
+        parent_flow_run_id: UUID | None = None
+
+        @flow
+        def child():
+            pass
+
+        @flow
+        def parent():
+            nonlocal parent_flow_run_id
+            parent_flow_run_id = FlowRunContext.get().flow_run.id
+
+        parent()
+
+        assert parent_flow_run_id is not None
+        parent_run = sync_prefect_client.read_flow_run(parent_flow_run_id)
+
+        # Use a mock task run with a UUID that has no matching subflow runs
+        mock_task_run = MagicMock()
+        mock_task_run.id = uuid.uuid4()
+        mock_task_run.state = Running()
+
+        engine = FlowRunEngine(flow=child, flow_run=None)
+        context = FlowRunContext(
+            flow=parent,
+            flow_run=parent_run,
+            client=sync_prefect_client,
+            task_runner=parent.task_runner,
+            result_store=get_result_store(),
+        )
+        result = engine.load_subflow_run(
+            parent_task_run=mock_task_run,
+            client=sync_prefect_client,
+            context=context,
+        )
+
+        assert result is None
+
+    async def test_sets_return_value_when_parent_task_run_is_final(
+        self, sync_prefect_client: SyncPrefectClient
+    ):
+        """When parent_task_run is final, _return_value should be set
+        to cache the result (existing behavior preserved)."""
+        child_flow_run_id: UUID | None = None
+
+        @flow
+        def child():
+            nonlocal child_flow_run_id
+            child_flow_run_id = FlowRunContext.get().flow_run.id
+            return 42
+
+        @flow
+        def parent():
+            return child()
+
+        parent()
+
+        assert child_flow_run_id is not None
+        child_run = sync_prefect_client.read_flow_run(child_flow_run_id)
+        assert child_run.parent_task_run_id is not None
+
+        parent_task_run = sync_prefect_client.read_task_run(
+            child_run.parent_task_run_id
+        )
+        # After normal completion, parent_task_run should be final
+        assert parent_task_run.state.is_final()
+
+        parent_run = sync_prefect_client.read_flow_run(parent_task_run.flow_run_id)
+        engine = FlowRunEngine(flow=child, flow_run=None)
+        context = FlowRunContext(
+            flow=parent,
+            flow_run=parent_run,
+            client=sync_prefect_client,
+            task_runner=parent.task_runner,
+            result_store=get_result_store(),
+        )
+        result = engine.load_subflow_run(
+            parent_task_run=parent_task_run,
+            client=sync_prefect_client,
+            context=context,
+        )
+
+        assert result is not None
+        assert result.id == child_run.id
+        assert engine._return_value is not NotSet, (
+            "_return_value should be set for final parent task runs"
+        )
+
+
+class TestSubflowDynamicKeyRace:
+    """Regression tests for concurrent subflow calls adopting the wrong
+    persisted result on parent flow retry (OSS-8038 / #22259).
+
+    When subflows are called from within submitted tasks, the tracking
+    task run now uses UUID dynamic keys so that on retry, a re-executed
+    subflow call cannot match a different subflow's completed task run.
+    """
+
+    async def test_concurrent_subflow_retry_returns_correct_result(
+        self, sync_prefect_client: SyncPrefectClient
+    ):
+        """Regression test for #22259: on attempt 2 of a parent flow,
+        an uncached wrapper task re-executes and calls its child subflow.
+        Without the fix, the child's tracking task run adopts a sibling's
+        completed tracking task run (due to positional dynamic_key
+        collision) and silently returns the wrong persisted result.
+
+        Shape:
+        - Attempt 1: chunk-1, chunk-2, chunk-3 complete; chunk-0 fails
+          *before* calling child, so siblings occupy counter keys first.
+        - Attempt 2: chunk-1..3 are served from INPUTS cache; chunk-0
+          re-executes and must create/run its own child flow run.
+        - Assert the final result for chunk-0 is correct and that the
+          child flow actually executed for chunk-0 on the second attempt.
+        """
+        # per-test nonce avoids cache pollution across test runs
+        nonce = uuid.uuid4().hex[:8]
+        child_executions: list[str] = []
+        attempt = 0
+
+        @flow(persist_result=True)
+        def child(chunk: str, nonce: str) -> str:
+            child_executions.append(chunk)
+            return f"result-for-{chunk}"
+
+        @task(persist_result=True, cache_policy=INPUTS)
+        def run_chunk(chunk: str, nonce: str) -> str:
+            # On attempt 1, chunk-0 fails before calling child so it
+            # never caches.  Siblings complete and their subflows occupy
+            # counter-based tracking task keys.
+            if chunk == "chunk-0" and attempt == 1:
+                raise ValueError(f"{chunk} fails on first attempt")
+            return child(chunk, nonce)
+
+        @flow(retries=1, persist_result=True)
+        def parent():
+            nonlocal attempt
+            attempt += 1
+
+            # Submit chunk-1..3 first so their subflows complete and
+            # occupy counter-based tracking task keys on attempt 1,
+            # then submit chunk-0 which will fail.
+            order = ["chunk-1", "chunk-2", "chunk-3", "chunk-0"]
+            futures = {name: run_chunk.submit(name, nonce) for name in order}
+            return {name: f.result() for name, f in futures.items()}
+
+        final = parent()
+
+        assert attempt == 2
+        # chunk-0 must have its own correct result, not an adopted sibling's
+        for name in ["chunk-0", "chunk-1", "chunk-2", "chunk-3"]:
+            assert final[name] == f"result-for-{name}", (
+                f"{name} got wrong result: {final[name]}"
+            )
+        # The child flow must have actually executed for chunk-0
+        assert "chunk-0" in child_executions, (
+            "child flow never executed for chunk-0 on retry"
+        )
+
+    async def test_async_subflow_from_task_uses_uuid_dynamic_key(
+        self, prefect_client: PrefectClient
+    ):
+        """Async path: subflow tracking task runs called from within a
+        task context get UUID dynamic keys (mirrors sync behaviour)."""
+        child_flow_run_ids: list[UUID] = []
+
+        @flow
+        async def child(x: int) -> int:
+            child_flow_run_ids.append(FlowRunContext.get().flow_run.id)
+            return x
+
+        @task
+        async def run_child(x: int) -> int:
+            return await child(x)
+
+        @flow
+        async def parent():
+            return await run_child(1)
+
+        await parent()
+
+        assert len(child_flow_run_ids) == 1
+        child_run = await prefect_client.read_flow_run(child_flow_run_ids[0])
+        assert child_run.parent_task_run_id is not None
+        task_run = await prefect_client.read_task_run(child_run.parent_task_run_id)
+        assert len(task_run.dynamic_key) > 8, (
+            f"Expected UUID dynamic key, got: {task_run.dynamic_key}"
+        )
+
+    async def test_direct_subflow_keeps_stable_key_for_retry_optimisation(
+        self, sync_prefect_client: SyncPrefectClient
+    ):
+        """Direct subflow calls (no task context) keep stable sequential
+        keys so the retry optimisation (reuse completed subflow result)
+        still works."""
+        child_flow_run_ids: list[UUID] = []
+
+        @flow
+        def child() -> str:
+            child_flow_run_ids.append(FlowRunContext.get().flow_run.id)
+            return "hello"
+
+        @flow
+        def parent():
+            child()
+
+        parent()
+
+        child_run = sync_prefect_client.read_flow_run(child_flow_run_ids[0])
+        assert child_run.parent_task_run_id is not None
+        task_run = sync_prefect_client.read_task_run(child_run.parent_task_run_id)
+        assert task_run.dynamic_key == "0", (
+            f"Expected stable key '0', got: {task_run.dynamic_key}"
+        )
+
+    @pytest.mark.parametrize("persist_result", [False, True])
+    async def test_nested_direct_subflow_from_task_keeps_stable_key(
+        self, sync_prefect_client: SyncPrefectClient, persist_result: bool
+    ):
+        """A direct nested subflow should keep stable tracking identity even
+        when its parent flow was called from a task context."""
+        grandchild_flow_run_ids: list[UUID] = []
+        child_attempt = 0
+
+        @flow(persist_result=True)
+        def grandchild() -> str:
+            grandchild_flow_run_ids.append(FlowRunContext.get().flow_run.id)
+            return "hello"
+
+        @flow(retries=1, persist_result=True)
+        def child() -> str:
+            nonlocal child_attempt
+            child_attempt += 1
+            result = grandchild()
+            if child_attempt == 1:
+                raise ValueError("child fails after grandchild")
+            return result
+
+        @task(persist_result=persist_result)
+        def run_child() -> str:
+            return child()
+
+        @flow
+        def parent() -> str:
+            return run_child()
+
+        assert parent() == "hello"
+
+        assert child_attempt == 2
+        # The enclosing task context controls actual result persistence here.
+        # A fresh child run must still attach to the same tracking task.
+        assert len(grandchild_flow_run_ids) == (1 if persist_result else 2)
+        assert len(set(grandchild_flow_run_ids)) == (1 if persist_result else 2)
+        grandchild_runs = [
+            sync_prefect_client.read_flow_run(run_id)
+            for run_id in grandchild_flow_run_ids
+        ]
+        tracking_ids = {run.parent_task_run_id for run in grandchild_runs}
+        assert len(tracking_ids) == 1
+        tracking_id = tracking_ids.pop()
+        assert tracking_id is not None
+        task_run = sync_prefect_client.read_task_run(tracking_id)
+        assert task_run.dynamic_key == "0", (
+            f"Expected stable key '0', got: {task_run.dynamic_key}"
+        )
+
+
 class TestFlowCrashDetection:
     @pytest.mark.parametrize("interrupt_type", [KeyboardInterrupt, SystemExit])
     async def test_interrupt_in_flow_function_crashes_flow(
         self, prefect_client, interrupt_type
     ):
-        @flow
+        flow_name = f"my-flow-{uuid.uuid4()}"
+
+        @flow(name=flow_name)
         async def my_flow():
             raise interrupt_type()
 
         with pytest.raises(interrupt_type):
             await my_flow()
 
-        flow_runs = await prefect_client.read_flow_runs()
+        flow_runs = await prefect_client.read_flow_runs(
+            flow_filter=FlowFilter(name=FlowFilterName(any_=[flow_name]))
+        )
         assert len(flow_runs) == 1
         flow_run = flow_runs[0]
         assert flow_run.state.is_crashed()
@@ -959,14 +2775,18 @@ class TestFlowCrashDetection:
     async def test_interrupt_in_flow_function_crashes_flow_sync(
         self, prefect_client, interrupt_type
     ):
-        @flow
+        flow_name = f"my-flow-{uuid.uuid4()}"
+
+        @flow(name=flow_name)
         def my_flow():
             raise interrupt_type()
 
         with pytest.raises(interrupt_type):
             my_flow()
 
-        flow_runs = await prefect_client.read_flow_runs()
+        flow_runs = await prefect_client.read_flow_runs(
+            flow_filter=FlowFilter(name=FlowFilterName(any_=[flow_name]))
+        )
         assert len(flow_runs) == 1
         flow_run = flow_runs[0]
         assert flow_run.state.is_crashed()
@@ -983,14 +2803,18 @@ class TestFlowCrashDetection:
             FlowRunEngine, "begin_run", MagicMock(side_effect=interrupt_type)
         )
 
-        @flow
+        flow_name = f"my-flow-{uuid.uuid4()}"
+
+        @flow(name=flow_name)
         def my_flow():
             pass
 
         with pytest.raises(interrupt_type):
             my_flow()
 
-        flow_runs = await prefect_client.read_flow_runs()
+        flow_runs = await prefect_client.read_flow_runs(
+            flow_filter=FlowFilter(name=FlowFilterName(any_=[flow_name]))
+        )
         assert len(flow_runs) == 1
         flow_run = flow_runs[0]
         assert flow_run.state.is_crashed()
@@ -1006,8 +2830,9 @@ class TestFlowCrashDetection:
         Test that a BaseException raised after user code finishes executing
         does not crash the flow run (sync flow).
         """
+        flow_name = f"my-flow-{uuid.uuid4()}"
 
-        @flow
+        @flow(name=flow_name)
         def my_flow():
             return 42
 
@@ -1027,7 +2852,9 @@ class TestFlowCrashDetection:
         result = my_flow()
         assert result == 42
 
-        flow_runs = await prefect_client.read_flow_runs()
+        flow_runs = await prefect_client.read_flow_runs(
+            flow_filter=FlowFilter(name=FlowFilterName(any_=[flow_name]))
+        )
         assert len(flow_runs) == 1
         flow_run = flow_runs[0]
         # The flow run should be completed, not crashed
@@ -1045,8 +2872,9 @@ class TestFlowCrashDetection:
         Test that a BaseException raised after user code finishes executing
         does not crash the flow run (async flow).
         """
+        flow_name = f"my-flow-{uuid.uuid4()}"
 
-        @flow
+        @flow(name=flow_name)
         async def my_flow():
             return 42
 
@@ -1066,7 +2894,9 @@ class TestFlowCrashDetection:
         result = await my_flow()
         assert result == 42
 
-        flow_runs = await prefect_client.read_flow_runs()
+        flow_runs = await prefect_client.read_flow_runs(
+            flow_filter=FlowFilter(name=FlowFilterName(any_=[flow_name]))
+        )
         assert len(flow_runs) == 1
         flow_run = flow_runs[0]
         # The flow run should be completed, not crashed
@@ -1077,6 +2907,128 @@ class TestFlowCrashDetection:
             "BaseException was raised after user code finished executing" in caplog.text
         )
 
+    async def test_exception_in_setup_run_context_crashes_flow_sync(
+        self, prefect_client
+    ):
+        flow_name = f"my-flow-{uuid.uuid4()}"
+
+        @flow(name=flow_name, result_storage="local-file-system/does-not-exist")
+        def my_flow():
+            pass
+
+        with pytest.raises(ValueError, match="Unable to find block document"):
+            my_flow()
+
+        flow_runs = await prefect_client.read_flow_runs(
+            flow_filter=FlowFilter(name=FlowFilterName(any_=[flow_name]))
+        )
+        assert len(flow_runs) == 1
+        flow_run = flow_runs[0]
+        assert flow_run.state.is_crashed()
+        assert "Unable to find block document" in flow_run.state.message
+
+    async def test_exception_in_setup_run_context_crashes_flow_async(
+        self, prefect_client
+    ):
+        flow_name = f"my-flow-{uuid.uuid4()}"
+
+        @flow(name=flow_name, result_storage="local-file-system/does-not-exist")
+        async def my_flow():
+            pass
+
+        with pytest.raises(ValueError, match="Unable to find block document"):
+            await my_flow()
+
+        flow_runs = await prefect_client.read_flow_runs(
+            flow_filter=FlowFilter(name=FlowFilterName(any_=[flow_name]))
+        )
+        assert len(flow_runs) == 1
+        flow_run = flow_runs[0]
+        assert flow_run.state.is_crashed()
+        assert "Unable to find block document" in flow_run.state.message
+
+    async def test_termination_signal_after_user_code_finishes_does_not_crash_sync(
+        self, prefect_client, monkeypatch, caplog
+    ):
+        """
+        A SIGTERM that lands during post-completion teardown must not overwrite
+        the already-reported Completed state with Crashed (sync flow). The signal
+        still propagates so the process can terminate.
+        """
+        flow_name = f"my-flow-{uuid.uuid4()}"
+
+        @flow(name=flow_name)
+        def my_flow():
+            return 42
+
+        original_handle_success = FlowRunEngine.handle_success
+
+        def handle_success_with_sigterm(self, result):
+            original_handle_success(self, result)
+            raise TerminationSignal(signal=signal.SIGTERM)
+
+        monkeypatch.setattr(
+            FlowRunEngine, "handle_success", handle_success_with_sigterm
+        )
+        monkeypatch.setattr("prefect.utilities.engine.os.kill", MagicMock())
+
+        with pytest.raises(TerminationSignal):
+            my_flow()
+
+        flow_runs = await prefect_client.read_flow_runs(
+            flow_filter=FlowFilter(name=FlowFilterName(any_=[flow_name]))
+        )
+        assert len(flow_runs) == 1
+        flow_run = flow_runs[0]
+        assert flow_run.state.is_completed()
+        assert not flow_run.state.is_crashed()
+        assert "Crash detected!" not in caplog.text
+        assert (
+            "Termination signal was received after the flow run reached a final state"
+            in caplog.text
+        )
+
+    async def test_termination_signal_after_user_code_finishes_does_not_crash_async(
+        self, prefect_client, monkeypatch, caplog
+    ):
+        """
+        A SIGTERM that lands during post-completion teardown must not overwrite
+        the already-reported Completed state with Crashed (async flow). The signal
+        still propagates so the process can terminate.
+        """
+        flow_name = f"my-flow-{uuid.uuid4()}"
+
+        @flow(name=flow_name)
+        async def my_flow():
+            return 42
+
+        original_handle_success = AsyncFlowRunEngine.handle_success
+
+        async def handle_success_with_sigterm(self, result):
+            await original_handle_success(self, result)
+            raise TerminationSignal(signal=signal.SIGTERM)
+
+        monkeypatch.setattr(
+            AsyncFlowRunEngine, "handle_success", handle_success_with_sigterm
+        )
+        monkeypatch.setattr("prefect.utilities.engine.os.kill", MagicMock())
+
+        with pytest.raises(TerminationSignal):
+            await my_flow()
+
+        flow_runs = await prefect_client.read_flow_runs(
+            flow_filter=FlowFilter(name=FlowFilterName(any_=[flow_name]))
+        )
+        assert len(flow_runs) == 1
+        flow_run = flow_runs[0]
+        assert flow_run.state.is_completed()
+        assert not flow_run.state.is_crashed()
+        assert "Crash detected!" not in caplog.text
+        assert (
+            "Termination signal was received after the flow run reached a final state"
+            in caplog.text
+        )
+
     async def test_base_exception_before_user_code_finishes_crashes_sync(
         self, prefect_client, monkeypatch
     ):
@@ -1084,8 +3036,9 @@ class TestFlowCrashDetection:
         Test that a BaseException raised before user code finishes executing
         still crashes the flow run (sync flow).
         """
+        flow_name = f"my-flow-{uuid.uuid4()}"
 
-        @flow
+        @flow(name=flow_name)
         def my_flow():
             return 42
 
@@ -1099,7 +3052,9 @@ class TestFlowCrashDetection:
         with pytest.raises(BaseException, match="Pre-execution error"):
             my_flow()
 
-        flow_runs = await prefect_client.read_flow_runs()
+        flow_runs = await prefect_client.read_flow_runs(
+            flow_filter=FlowFilter(name=FlowFilterName(any_=[flow_name]))
+        )
         assert len(flow_runs) == 1
         flow_run = flow_runs[0]
         # The flow run should be crashed
@@ -1112,8 +3067,9 @@ class TestFlowCrashDetection:
         Test that a BaseException raised before user code finishes executing
         still crashes the flow run (async flow).
         """
+        flow_name = f"my-flow-{uuid.uuid4()}"
 
-        @flow
+        @flow(name=flow_name)
         async def my_flow():
             return 42
 
@@ -1126,26 +3082,913 @@ class TestFlowCrashDetection:
         with pytest.raises(BaseException, match="Pre-execution error"):
             await my_flow()
 
-        flow_runs = await prefect_client.read_flow_runs()
+        flow_runs = await prefect_client.read_flow_runs(
+            flow_filter=FlowFilter(name=FlowFilterName(any_=[flow_name]))
+        )
         assert len(flow_runs) == 1
         flow_run = flow_runs[0]
         # The flow run should be crashed
         assert flow_run.state.is_crashed()
 
+    async def test_async_runtime_cancellation_with_control_intent_routes_to_handle_cancellation(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        @flow
+        async def my_flow():
+            return 42
+
+        engine = AsyncFlowRunEngine(flow=my_flow)
+        engine.handle_cancellation = AsyncMock()
+        engine.handle_crash = AsyncMock()
+
+        monkeypatch.setattr(
+            "prefect._internal.control_listener.get_intent", lambda: "cancel"
+        )
+        monkeypatch.setattr("prefect.flow_engine.get_intent", lambda: "cancel")
+
+        with pytest.raises(TerminationSignal) as exc_info:
+            async with engine.initialize_run():
+                await engine.begin_run()
+                raise asyncio.CancelledError()
+
+        assert isinstance(exc_info.value.__cause__, asyncio.CancelledError)
+        engine.handle_cancellation.assert_awaited_once()
+        engine.handle_crash.assert_not_awaited()
+
+
+class TestRunFlowBaseExceptionErrorLogger:
+    """Regression tests for explicit BaseException logging in run_flow().
+
+    These verify that when a BaseException (e.g. KeyboardInterrupt, SystemExit)
+    is raised before setup_run_context() installs the flow-run-scoped logger,
+    the error_logger passed to run_flow() still records the interrupt.
+    """
+
+    def test_sync_base_exception_logs_via_error_logger(self, prefect_client):
+        @flow
+        def my_flow():
+            pass
+
+        error_logger = MagicMock()
+
+        with mock.patch.object(
+            FlowRunEngine, "begin_run", side_effect=KeyboardInterrupt
+        ):
+            with pytest.raises(KeyboardInterrupt):
+                run_flow(my_flow, error_logger=error_logger)
+
+        error_logger.error.assert_called_once_with(
+            "Engine execution interrupted by base exception", exc_info=True
+        )
+
+    async def test_async_base_exception_logs_via_error_logger(self, prefect_client):
+        @flow
+        async def my_flow():
+            pass
+
+        error_logger = MagicMock()
+
+        # Patch _flow_parameters so the SystemExit fires in the synchronous
+        # body of run_flow() — before the async coroutine is returned.
+        with mock.patch("prefect.flow_engine._flow_parameters", side_effect=SystemExit):
+            with pytest.raises(SystemExit):
+                run_flow(my_flow, error_logger=error_logger)
+
+        error_logger.error.assert_called_once_with(
+            "Engine execution interrupted by base exception", exc_info=True
+        )
+
+    def test_control_termination_does_not_log_generic_base_exception(
+        self, prefect_client, monkeypatch: pytest.MonkeyPatch
+    ):
+        @flow
+        def my_flow():
+            pass
+
+        error_logger = MagicMock()
+
+        monkeypatch.setattr(
+            "prefect._internal.control_listener.get_intent", lambda: "cancel"
+        )
+        monkeypatch.setattr("prefect.flow_engine.get_intent", lambda: "cancel")
+
+        with mock.patch.object(
+            FlowRunEngine,
+            "begin_run",
+            side_effect=TerminationSignal(signal=signal.SIGTERM),
+        ):
+            with pytest.raises(TerminationSignal):
+                run_flow(my_flow, error_logger=error_logger)
+
+        error_logger.error.assert_not_called()
+
+
+class TestHandleEngineSignals:
+    @pytest.mark.parametrize("intent", ["cancel", "reschedule", "relinquish"])
+    def test_intent_exits_zero_on_termination_signal(
+        self, intent: str, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Any intent means someone else owns the run's state, so the engine exits
+        cleanly instead of letting a non-zero code imply a crash."""
+        clear_intent = MagicMock()
+        monkeypatch.setattr("prefect.engine.get_intent", lambda: intent)
+        monkeypatch.setattr("prefect.engine.clear_intent", clear_intent)
+
+        with pytest.raises(SystemExit) as exc:
+            with handle_engine_signals(uuid.uuid4()):
+                raise TerminationSignal(signal=signal.SIGTERM)
+
+        assert exc.value.code == 0
+        clear_intent.assert_called_once_with()
+
+    def test_raw_termination_signal_still_bubbles_without_intent(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr("prefect.engine.get_intent", lambda: None)
+        monkeypatch.setattr("prefect.engine.engine_outcome_is_handled", lambda: False)
+
+        with pytest.raises(TerminationSignal):
+            with handle_engine_signals(uuid.uuid4()):
+                raise TerminationSignal(signal=signal.SIGTERM)
+
+    def test_handled_engine_outcome_exits_zero_on_exception(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr("prefect.engine.engine_outcome_is_handled", lambda: True)
+
+        with pytest.raises(SystemExit) as exc:
+            with handle_engine_signals(uuid.uuid4()):
+                raise ValueError("application failure")
+
+        assert exc.value.code == 0
+
+
+class TestDriveRunFlowResult:
+    def test_consumes_coroutines(self):
+        seen: list[str] = []
+
+        async def _coro() -> None:
+            seen.append("ran")
+
+        _drive_run_flow_result(
+            SimpleNamespace(isasync=True, isgenerator=False), _coro()
+        )
+
+        assert seen == ["ran"]
+
+    def test_consumes_async_generators(self):
+        seen: list[int | str] = []
+
+        async def _agen():
+            seen.append(1)
+            yield 1
+            seen.append(2)
+            yield 2
+            seen.append("done")
+
+        _drive_run_flow_result(SimpleNamespace(isasync=True, isgenerator=True), _agen())
+
+        assert seen == [1, 2, "done"]
+
+    def test_consumes_generators(self):
+        seen: list[int | str] = []
+
+        def _gen():
+            seen.append(1)
+            yield 1
+            seen.append(2)
+            yield 2
+            seen.append("done")
+
+        _drive_run_flow_result(SimpleNamespace(isasync=False, isgenerator=True), _gen())
+
+        assert seen == [1, 2, "done"]
+
+    def test_does_not_consume_generator_returned_by_sync_non_generator_flow(self):
+        seen: list[int] = []
+
+        def _gen():
+            seen.append(1)
+            yield 1
+
+        gen = _gen()
+
+        _drive_run_flow_result(SimpleNamespace(isasync=False, isgenerator=False), gen)
+
+        assert seen == []
+        assert next(gen) == 1
+        assert seen == [1]
+
+    def test_does_not_run_coroutine_returned_by_sync_non_generator_flow(self):
+        seen: list[str] = []
+
+        async def _coro() -> None:
+            seen.append("ran")
+
+        coro = _coro()
+        try:
+            _drive_run_flow_result(
+                SimpleNamespace(isasync=False, isgenerator=False), coro
+            )
+            assert seen == []
+        finally:
+            coro.close()
+
+
+class TestCaptureSigterm:
+    @pytest.mark.parametrize("intent", ["reschedule", "relinquish"])
+    def test_supervisor_owned_intent_bubbles_in_sync_initialize_run(
+        self, intent: str, monkeypatch: pytest.MonkeyPatch
+    ):
+        @contextmanager
+        def _fake_sync_client_context():
+            yield MagicMock(client=MagicMock())
+
+        @contextmanager
+        def _fake_hydrated_context(_context: object | None = None):
+            yield
+
+        engine = FlowRunEngine(flow=foo, flow_run=MagicMock(state=states.Pending()))
+        engine.cancel_all_tasks = MagicMock()
+        engine.handle_crash = MagicMock()
+        monkeypatch.setattr(
+            "prefect._internal.control_listener.get_intent", lambda: intent
+        )
+        monkeypatch.setattr("prefect.flow_engine.get_intent", lambda: intent)
+        monkeypatch.setattr(
+            "prefect.flow_engine.SyncClientContext.get_or_create",
+            _fake_sync_client_context,
+        )
+        monkeypatch.setattr(
+            "prefect.flow_engine.hydrated_context", _fake_hydrated_context
+        )
+        monkeypatch.setattr(
+            engine._telemetry,
+            "start_span",
+            MagicMock(),
+        )
+
+        with pytest.raises(TerminationSignal):
+            with engine.initialize_run():
+                raise TerminationSignal(signal.SIGTERM)
+
+        engine.handle_crash.assert_not_called()
+
+    async def test_supervisor_owned_intent_bubbles_in_async_initialize_run(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        @asynccontextmanager
+        async def _fake_async_client_context():
+            yield MagicMock(client=AsyncMock())
+
+        @contextmanager
+        def _fake_hydrated_context(_context: object | None = None):
+            yield
+
+        engine = AsyncFlowRunEngine(
+            flow=foo,
+            flow_run=MagicMock(state=states.Pending()),
+        )
+        engine.cancel_all_tasks = MagicMock()
+        engine.handle_crash = AsyncMock()
+        monkeypatch.setattr(
+            "prefect._internal.control_listener.get_intent", lambda: "relinquish"
+        )
+        monkeypatch.setattr("prefect.flow_engine.get_intent", lambda: "relinquish")
+        monkeypatch.setattr(
+            "prefect.flow_engine.AsyncClientContext.get_or_create",
+            _fake_async_client_context,
+        )
+        monkeypatch.setattr(
+            "prefect.flow_engine.hydrated_context", _fake_hydrated_context
+        )
+        monkeypatch.setattr(
+            engine._telemetry,
+            "async_start_span",
+            AsyncMock(),
+        )
+
+        with pytest.raises(TerminationSignal):
+            async with engine.initialize_run():
+                raise TerminationSignal(signal.SIGTERM)
+
+        engine.handle_crash.assert_not_called()
+
+    def test_raw_sigterm_after_final_state_is_redelivered_in_sync_initialize_run(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A raw SIGTERM after a final state must skip `handle_crash` but still
+        escape to `capture_sigterm`, which redelivers it to the prior handler."""
+
+        @contextmanager
+        def _fake_sync_client_context():
+            yield MagicMock(client=MagicMock())
+
+        @contextmanager
+        def _fake_hydrated_context(_context: object | None = None):
+            yield
+
+        engine = FlowRunEngine(flow=foo, flow_run=MagicMock(state=states.Completed()))
+        engine.cancel_all_tasks = MagicMock()
+        engine.handle_crash = MagicMock()
+        mock_kill = MagicMock()
+        monkeypatch.setattr(
+            "prefect._internal.control_listener.get_intent", lambda: None
+        )
+        monkeypatch.setattr("prefect.flow_engine.get_intent", lambda: None)
+        monkeypatch.setattr("prefect.utilities.engine.os.kill", mock_kill)
+        monkeypatch.setattr(
+            "prefect.flow_engine.SyncClientContext.get_or_create",
+            _fake_sync_client_context,
+        )
+        monkeypatch.setattr(
+            "prefect.flow_engine.hydrated_context", _fake_hydrated_context
+        )
+        monkeypatch.setattr(engine._telemetry, "start_span", MagicMock())
+
+        with pytest.raises(TerminationSignal):
+            with engine.initialize_run():
+                raise TerminationSignal(signal.SIGTERM)
+
+        engine.handle_crash.assert_not_called()
+        mock_kill.assert_called_once_with(os.getpid(), signal.SIGTERM)
+
+    async def test_raw_sigterm_after_final_state_is_redelivered_in_async_initialize_run(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        @asynccontextmanager
+        async def _fake_async_client_context():
+            yield MagicMock(client=AsyncMock())
+
+        @contextmanager
+        def _fake_hydrated_context(_context: object | None = None):
+            yield
+
+        engine = AsyncFlowRunEngine(
+            flow=foo, flow_run=MagicMock(state=states.Completed())
+        )
+        engine.cancel_all_tasks = MagicMock()
+        engine.handle_crash = AsyncMock()
+        mock_kill = MagicMock()
+        monkeypatch.setattr(
+            "prefect._internal.control_listener.get_intent", lambda: None
+        )
+        monkeypatch.setattr("prefect.flow_engine.get_intent", lambda: None)
+        monkeypatch.setattr("prefect.utilities.engine.os.kill", mock_kill)
+        monkeypatch.setattr(
+            "prefect.flow_engine.AsyncClientContext.get_or_create",
+            _fake_async_client_context,
+        )
+        monkeypatch.setattr(
+            "prefect.flow_engine.hydrated_context", _fake_hydrated_context
+        )
+        monkeypatch.setattr(engine._telemetry, "async_start_span", AsyncMock())
+
+        with pytest.raises(TerminationSignal):
+            async with engine.initialize_run():
+                raise TerminationSignal(signal.SIGTERM)
+
+        engine.handle_crash.assert_not_awaited()
+        mock_kill.assert_called_once_with(os.getpid(), signal.SIGTERM)
+
+    @pytest.fixture
+    def async_cancellation_engine(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> AsyncFlowRunEngine:
+        """Async engine set up to reach the `except BaseException` dispatch by
+        raising inside `initialize_run`."""
+
+        @asynccontextmanager
+        async def _fake_async_client_context():
+            yield MagicMock(client=AsyncMock())
+
+        @contextmanager
+        def _fake_hydrated_context(_context: object | None = None):
+            yield
+
+        engine = AsyncFlowRunEngine(
+            flow=foo, flow_run=MagicMock(state=states.Pending())
+        )
+        engine.cancel_all_tasks = MagicMock()
+        engine.handle_crash = AsyncMock()
+        engine.handle_cancellation = AsyncMock()
+        monkeypatch.setattr(
+            "prefect.flow_engine.AsyncClientContext.get_or_create",
+            _fake_async_client_context,
+        )
+        monkeypatch.setattr(
+            "prefect.flow_engine.hydrated_context", _fake_hydrated_context
+        )
+        monkeypatch.setattr(engine._telemetry, "async_start_span", AsyncMock())
+        return engine
+
+    async def test_async_cancellation_bubbles_for_supervisor_owned_intent(
+        self,
+        async_cancellation_engine: AsyncFlowRunEngine,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """A supervisor-driven SIGTERM can surface as a cancellation instead of a
+        TerminationSignal; it must bubble rather than crash the run."""
+        engine = async_cancellation_engine
+        monkeypatch.setattr(
+            "prefect._internal.control_listener.get_intent", lambda: "relinquish"
+        )
+        monkeypatch.setattr("prefect.flow_engine.get_intent", lambda: "relinquish")
+
+        with pytest.raises(TerminationSignal):
+            async with engine.initialize_run():
+                raise anyio.get_cancelled_exc_class()()
+
+        engine.handle_crash.assert_not_called()
+
+    async def test_async_cancellation_crashes_without_intent(
+        self,
+        async_cancellation_engine: AsyncFlowRunEngine,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """An ordinary cancellation (e.g. a flow timeout) carries no intent, so it
+        must still crash rather than be mistaken for a supervisor termination."""
+        engine = async_cancellation_engine
+        monkeypatch.setattr(
+            "prefect._internal.control_listener.get_intent", lambda: None
+        )
+        monkeypatch.setattr("prefect.flow_engine.get_intent", lambda: None)
+
+        with pytest.raises(anyio.get_cancelled_exc_class()):
+            async with engine.initialize_run():
+                raise anyio.get_cancelled_exc_class()()
+
+        engine.handle_crash.assert_awaited_once()
+
+    def test_can_ack_control_intent_requires_prefect_handler(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        current_handlers: dict[int, object] = {signal.SIGTERM: signal.SIG_DFL}
+
+        monkeypatch.setattr(
+            signal, "getsignal", lambda sig: current_handlers.get(sig, signal.SIG_DFL)
+        )
+
+        assert engine_utils.can_ack_control_intent() is False
+
+        current_handlers[signal.SIGTERM] = engine_utils._prefect_sigterm_handler
+        assert engine_utils.can_ack_control_intent() is True
+
+    def test_commit_control_intent_and_ack_holds_bridge_lock_through_ack(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        current_handlers: dict[int, object] = {
+            signal.SIGTERM: engine_utils._prefect_sigterm_handler
+        }
+        ack_started = threading.Event()
+        allow_ack_finish = threading.Event()
+        handler_restored = threading.Event()
+        committed_intents: list[str] = []
+        result: list[bool] = []
+        errors: list[BaseException] = []
+
+        monkeypatch.setattr(
+            signal, "getsignal", lambda sig: current_handlers.get(sig, signal.SIG_DFL)
+        )
+
+        def _attempt_restore_handler() -> None:
+            ack_started.wait(timeout=1.0)
+            with engine_utils._prefect_sigterm_bridge_lock:
+                current_handlers[signal.SIGTERM] = signal.SIG_DFL
+                handler_restored.set()
+
+        restore_thread = threading.Thread(target=_attempt_restore_handler, daemon=True)
+        restore_thread.start()
+
+        def _send_ack() -> None:
+            ack_started.set()
+            allow_ack_finish.wait(timeout=1.0)
+
+        def _commit_and_ack() -> None:
+            try:
+                result.append(
+                    engine_utils.commit_control_intent_and_ack(
+                        commit_intent=lambda: committed_intents.append("cancel"),
+                        clear_intent=lambda: committed_intents.clear(),
+                        send_ack=_send_ack,
+                    )
+                )
+            except BaseException as exc:  # pragma: no cover - test propagation guard
+                errors.append(exc)
+
+        try:
+            commit_thread = threading.Thread(target=_commit_and_ack, daemon=True)
+            commit_thread.start()
+            assert ack_started.wait(timeout=1.0) is True
+            assert handler_restored.wait(timeout=0.05) is False
+            allow_ack_finish.set()
+            commit_thread.join(timeout=1.0)
+            assert commit_thread.is_alive() is False
+        finally:
+            allow_ack_finish.set()
+            restore_thread.join(timeout=1.0)
+
+        assert errors == []
+        assert result == [True]
+        assert committed_intents == ["cancel"]
+        assert handler_restored.is_set() is True
+
+    def test_commit_control_intent_and_ack_holds_bridge_lock_through_trigger(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        current_handlers: dict[int, object] = {
+            signal.SIGTERM: engine_utils._prefect_sigterm_handler
+        }
+        trigger_started = threading.Event()
+        allow_trigger_finish = threading.Event()
+        handler_restored = threading.Event()
+        result: list[bool] = []
+
+        monkeypatch.setattr(
+            signal, "getsignal", lambda sig: current_handlers.get(sig, signal.SIG_DFL)
+        )
+
+        def _attempt_restore_handler() -> None:
+            trigger_started.wait(timeout=1.0)
+            with engine_utils._prefect_sigterm_bridge_lock:
+                current_handlers[signal.SIGTERM] = signal.SIG_DFL
+                handler_restored.set()
+
+        restore_thread = threading.Thread(target=_attempt_restore_handler, daemon=True)
+        restore_thread.start()
+
+        def _trigger_cancel() -> None:
+            trigger_started.set()
+            allow_trigger_finish.wait(timeout=1.0)
+
+        commit_thread = threading.Thread(
+            target=lambda: result.append(
+                engine_utils.commit_control_intent_and_ack(
+                    commit_intent=lambda: None,
+                    clear_intent=lambda: None,
+                    send_ack=lambda: None,
+                    trigger_cancel=_trigger_cancel,
+                )
+            ),
+            daemon=True,
+        )
+
+        try:
+            commit_thread.start()
+            assert trigger_started.wait(timeout=1.0) is True
+            assert handler_restored.wait(timeout=0.05) is False
+            allow_trigger_finish.set()
+            commit_thread.join(timeout=1.0)
+            assert commit_thread.is_alive() is False
+        finally:
+            allow_trigger_finish.set()
+            restore_thread.join(timeout=1.0)
+
+        assert result == [True]
+        assert handler_restored.is_set() is True
+
+    def test_installs_handler_even_with_existing_flow_run_context(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        signal_calls: list[tuple[int, object]] = []
+        current_handlers: dict[int, object] = {signal.SIGTERM: signal.SIG_DFL}
+        start = MagicMock()
+        stop = MagicMock()
+
+        def fake_signal(sig: int, handler: object) -> object:
+            previous = current_handlers.get(sig, signal.SIG_DFL)
+            current_handlers[sig] = handler
+            signal_calls.append((sig, handler))
+            return previous
+
+        monkeypatch.setattr(engine_utils, "_prefect_sigterm_handler_depth", 0)
+        monkeypatch.setattr(signal, "signal", fake_signal)
+        monkeypatch.setattr(
+            signal, "getsignal", lambda sig: current_handlers.get(sig, signal.SIG_DFL)
+        )
+        monkeypatch.setattr("prefect.context.FlowRunContext.get", lambda: MagicMock())
+        monkeypatch.setattr("prefect._internal.control_listener.start", start)
+        monkeypatch.setattr("prefect._internal.control_listener.stop", stop)
+
+        with capture_sigterm():
+            assert engine_utils._prefect_sigterm_handler_depth == 1
+
+        assert engine_utils._prefect_sigterm_handler_depth == 0
+        assert len(signal_calls) == 2
+        start.assert_called_once_with()
+        stop.assert_called_once_with()
+
+    def test_posix_cancel_intent_keeps_prefect_handler_installed_on_exit(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        signal_calls: list[tuple[int, object]] = []
+        current_handlers: dict[int, object] = {signal.SIGTERM: signal.SIG_DFL}
+        start = MagicMock()
+        stop = MagicMock()
+
+        def fake_signal(sig: int, handler: object) -> object:
+            previous = current_handlers.get(sig, signal.SIG_DFL)
+            current_handlers[sig] = handler
+            signal_calls.append((sig, handler))
+            return previous
+
+        monkeypatch.setattr(engine_utils, "_prefect_sigterm_handler_depth", 0)
+        monkeypatch.setattr(signal, "signal", fake_signal)
+        monkeypatch.setattr(
+            signal, "getsignal", lambda sig: current_handlers.get(sig, signal.SIG_DFL)
+        )
+        monkeypatch.setattr(
+            "prefect._internal.control_listener.get_intent", lambda: "cancel"
+        )
+        monkeypatch.setattr("prefect._internal.control_listener.start", start)
+        monkeypatch.setattr("prefect._internal.control_listener.stop", stop)
+
+        with capture_sigterm():
+            assert (
+                current_handlers[signal.SIGTERM]
+                is engine_utils._prefect_sigterm_handler
+            )
+
+        assert engine_utils._prefect_sigterm_handler_depth == 0
+        assert len(signal_calls) == 1
+        assert current_handlers[signal.SIGTERM] is engine_utils._prefect_sigterm_handler
+        start.assert_called_once_with()
+        stop.assert_called_once_with()
+
+    def test_nested_capture_sigterm_reuses_outer_prefect_handler(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        signal_calls: list[tuple[int, object]] = []
+        current_handlers: dict[int, object] = {signal.SIGTERM: signal.SIG_DFL}
+        start = MagicMock()
+        stop = MagicMock()
+
+        def fake_signal(sig: int, handler: object) -> object:
+            previous = current_handlers.get(sig, signal.SIG_DFL)
+            current_handlers[sig] = handler
+            signal_calls.append((sig, handler))
+            return previous
+
+        monkeypatch.setattr(engine_utils, "_prefect_sigterm_handler_depth", 0)
+        monkeypatch.setattr(signal, "signal", fake_signal)
+        monkeypatch.setattr(
+            signal, "getsignal", lambda sig: current_handlers.get(sig, signal.SIG_DFL)
+        )
+        monkeypatch.setattr("prefect._internal.control_listener.start", start)
+        monkeypatch.setattr("prefect._internal.control_listener.stop", stop)
+
+        with capture_sigterm():
+            assert engine_utils._prefect_sigterm_handler_depth == 1
+            with capture_sigterm():
+                assert engine_utils._prefect_sigterm_handler_depth == 2
+            assert engine_utils._prefect_sigterm_handler_depth == 1
+
+        assert engine_utils._prefect_sigterm_handler_depth == 0
+        start.assert_called_once_with()
+        stop.assert_called_once_with()
+
+    def test_run_serialized_call_with_control_bootstrap_configures_before_deserializing(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        calls: list[object] = []
+        fake_environ: dict[str, str] = {}
+
+        monkeypatch.setattr(
+            "prefect.flow_engine.configure_from_env",
+            lambda: calls.append("configure"),
+        )
+        monkeypatch.setattr(
+            "prefect.flow_engine._run_serialized_call",
+            lambda payload: calls.append(("deserialize", payload)) or b"done",
+        )
+        monkeypatch.setattr("prefect.flow_engine.os.environ", fake_environ)
+
+        result = _run_serialized_call_with_control_bootstrap(
+            b"payload",
+            {
+                "PREFECT__CONTROL_PORT": "4200",
+                "PREFECT__CONTROL_TOKEN": "deadbeef",
+            },
+        )
+
+        assert result == b"done"
+        assert calls == ["configure", ("deserialize", b"payload")]
+        assert fake_environ == {
+            "PREFECT__CONTROL_PORT": "4200",
+            "PREFECT__CONTROL_TOKEN": "deadbeef",
+        }
+
+    def test_runtime_subprocess_env_drops_control_keys_and_none_values(self):
+        assert _runtime_subprocess_env(
+            {
+                "PREFECT__CONTROL_PORT": "4200",
+                "PREFECT__CONTROL_TOKEN": "deadbeef",
+                "KEEP_ME": "value",
+                "DROP_ME": None,
+            }
+        ) == {
+            "KEEP_ME": "value",
+        }
+
+    def test_nested_capture_sigterm_reinstalls_prefect_handler_after_custom_swap(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        signal_calls: list[tuple[int, object]] = []
+        current_handlers: dict[int, object] = {signal.SIGTERM: signal.SIG_DFL}
+        start = MagicMock()
+        stop = MagicMock()
+
+        def fake_signal(sig: int, handler: object) -> object:
+            previous = current_handlers.get(sig, signal.SIG_DFL)
+            current_handlers[sig] = handler
+            signal_calls.append((sig, handler))
+            return previous
+
+        monkeypatch.setattr(engine_utils, "_prefect_sigterm_handler_depth", 0)
+        monkeypatch.setattr(signal, "signal", fake_signal)
+        monkeypatch.setattr(
+            signal, "getsignal", lambda sig: current_handlers.get(sig, signal.SIG_DFL)
+        )
+        monkeypatch.setattr("prefect._internal.control_listener.start", start)
+        monkeypatch.setattr("prefect._internal.control_listener.stop", stop)
+
+        def custom_handler(signum: int, frame: object | None) -> None:
+            return None
+
+        with capture_sigterm():
+            assert engine_utils._prefect_sigterm_handler_depth == 1
+            fake_signal(signal.SIGTERM, custom_handler)
+            with capture_sigterm():
+                assert engine_utils._prefect_sigterm_handler_depth == 2
+            assert engine_utils._prefect_sigterm_handler_depth == 1
+            assert current_handlers[signal.SIGTERM] is custom_handler
+
+        assert engine_utils._prefect_sigterm_handler_depth == 0
+        assert len(signal_calls) == 5
+        start.assert_called_once_with()
+        stop.assert_called_once_with()
+
+    def test_initialize_run_sets_nested_ownership_before_begin_run_sync(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        @contextmanager
+        def _fake_sync_client_context():
+            yield MagicMock(client=MagicMock())
+
+        @contextmanager
+        def _fake_hydrated_context(_context: object | None = None):
+            yield
+
+        engine = FlowRunEngine(flow=foo, flow_run=MagicMock(state=states.Pending()))
+        parent_context = MagicMock(detached=False)
+        monkeypatch.setattr(
+            "prefect.flow_engine.hydrated_context", _fake_hydrated_context
+        )
+        monkeypatch.setattr(
+            "prefect.flow_engine.FlowRunContext.get", lambda: parent_context
+        )
+        monkeypatch.setattr(
+            "prefect.flow_engine.SyncClientContext.get_or_create",
+            _fake_sync_client_context,
+        )
+        monkeypatch.setattr(engine._telemetry, "start_span", MagicMock())
+
+        with engine.initialize_run():
+            assert engine._started_with_in_process_parent_flow_run_context is True
+
+    async def test_initialize_run_sets_nested_ownership_before_begin_run_async(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        @asynccontextmanager
+        async def _fake_async_client_context():
+            yield MagicMock(client=AsyncMock())
+
+        @contextmanager
+        def _fake_hydrated_context(_context: object | None = None):
+            yield
+
+        engine = AsyncFlowRunEngine(
+            flow=foo,
+            flow_run=MagicMock(state=states.Pending()),
+        )
+        parent_context = MagicMock(detached=False)
+        monkeypatch.setattr(
+            "prefect.flow_engine.hydrated_context", _fake_hydrated_context
+        )
+        monkeypatch.setattr(
+            "prefect.flow_engine.FlowRunContext.get", lambda: parent_context
+        )
+        monkeypatch.setattr(
+            "prefect.flow_engine.AsyncClientContext.get_or_create",
+            _fake_async_client_context,
+        )
+        monkeypatch.setattr(engine._telemetry, "async_start_span", AsyncMock())
+
+        async with engine.initialize_run():
+            assert engine._started_with_in_process_parent_flow_run_context is True
+
+    def test_begin_run_treats_detached_parent_context_as_not_in_process(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        engine = FlowRunEngine(flow=foo, flow_run=MagicMock(state=states.Pending()))
+        detached_parent_context = MagicMock(detached=True)
+
+        monkeypatch.setattr(
+            "prefect.flow_engine.FlowRunContext.get", lambda: detached_parent_context
+        )
+        monkeypatch.setattr(engine, "_resolve_parameters", MagicMock())
+        monkeypatch.setattr(engine, "_wait_for_dependencies", MagicMock())
+        monkeypatch.setattr(
+            engine, "set_state", MagicMock(return_value=states.Running())
+        )
+
+        engine.begin_run()
+
+        assert engine._started_with_in_process_parent_flow_run_context is False
+
 
 class TestPauseFlowRun:
-    async def test_tasks_cannot_be_paused(self):
+    async def test_pause_flow_run_from_task_pauses_parent_flow(
+        self, prefect_client, events_pipeline
+    ):
+        """Test that calling pause_flow_run from within a task pauses the parent flow."""
+        flow_run_id = None
+
         @task
-        async def the_little_task_that_pauses():
-            await pause_flow_run()
+        async def task_that_pauses():
+            await pause_flow_run(timeout=0.1)
             return True
 
         @flow
-        async def the_mountain():
-            return await the_little_task_that_pauses()
+        async def flow_with_pausing_task():
+            nonlocal flow_run_id
+            context = FlowRunContext.get()
+            flow_run_id = context.flow_run.id
+            return await task_that_pauses()
 
-        with pytest.raises(RuntimeError, match="Cannot pause task runs.*"):
-            await the_mountain()
+        # The flow should timeout because it gets paused and never resumed
+        with pytest.raises(FlowPauseTimeout):
+            await flow_with_pausing_task()
+
+        # Verify the flow run was actually paused
+        flow_run = await prefect_client.read_flow_run(flow_run_id)
+        assert flow_run.state.is_paused() or flow_run.state.is_failed()
+
+    async def test_pause_flow_run_from_task_with_input(self, prefect_client):
+        """Test that pause_flow_run from within a task can receive input and resume."""
+        flow_run_id = None
+
+        class ApprovalInput(RunInput):
+            approved: bool
+
+        @task
+        async def get_approval():
+            approval = await pause_flow_run(
+                timeout=10, poll_interval=2, wait_for_input=ApprovalInput
+            )
+            return approval.approved
+
+        @flow(persist_result=False)
+        async def flow_with_approval_task():
+            nonlocal flow_run_id
+            context = FlowRunContext.get()
+            flow_run_id = context.flow_run.id
+
+            approved = await get_approval()
+            return approved
+
+        async def flow_resumer():
+            # Wait on flow run to start
+            while not flow_run_id:
+                await anyio.sleep(0.1)
+
+            # Wait on flow run to pause
+            flow_run = await prefect_client.read_flow_run(flow_run_id)
+            while not flow_run.state.is_paused():
+                await asyncio.sleep(0.1)
+                flow_run = await prefect_client.read_flow_run(flow_run_id)
+
+            keyset = flow_run.state.state_details.run_input_keyset
+            assert keyset
+
+            # Wait for the flow run input schema to be saved
+            while not (await read_flow_run_input(keyset["schema"], flow_run_id)):
+                await asyncio.sleep(0.1)
+
+            await resume_flow_run(flow_run_id, run_input={"approved": True})
+
+        flow_run_state, _ = await asyncio.gather(
+            flow_with_approval_task(return_state=True),
+            flow_resumer(),
+        )
+        approved = await flow_run_state.result()
+        assert approved is True
+
+        # Ensure that the flow run did create the corresponding schema input
+        schema = await read_flow_run_input(
+            key="paused-1-schema", flow_run_id=flow_run_id
+        )
+        assert schema is not None
 
     async def test_paused_flows_fail_if_not_resumed(self):
         @task
@@ -1196,12 +4039,17 @@ class TestPauseFlowRun:
         assert len(task_runs) == 2, "only two tasks should have completed"
 
     async def test_paused_flows_can_be_resumed(self, prefect_client, events_pipeline):
+        flow_run_id = None
+
         @task
         async def foo():
             return 42
 
         @flow
         async def pausing_flow():
+            nonlocal flow_run_id
+            context = FlowRunContext.get()
+            flow_run_id = context.flow_run.id
             await foo()
             await foo()
             await pause_flow_run(timeout=10, poll_interval=2, key="do-not-repeat")
@@ -1211,16 +4059,22 @@ class TestPauseFlowRun:
             await foo()
 
         async def flow_resumer():
-            await anyio.sleep(3)
-            flow_runs = await prefect_client.read_flow_runs(limit=1)
-            active_flow_run = flow_runs[0]
-            await resume_flow_run(active_flow_run.id)
+            # Wait for the flow run to start
+            while not flow_run_id:
+                await anyio.sleep(0.1)
+
+            # Wait for the flow run to pause
+            flow_run = await prefect_client.read_flow_run(flow_run_id)
+            while not flow_run.state.is_paused():
+                await anyio.sleep(0.1)
+                flow_run = await prefect_client.read_flow_run(flow_run_id)
+
+            await resume_flow_run(flow_run_id)
 
         flow_run_state, the_answer = await asyncio.gather(
             pausing_flow(return_state=True),
             flow_resumer(),
         )
-        flow_run_id = flow_run_state.state_details.flow_run_id
         await events_pipeline.process_events()
         task_runs = await prefect_client.read_task_runs(
             flow_run_filter=FlowRunFilter(id={"any_": [flow_run_id]})
@@ -1277,6 +4131,55 @@ class TestPauseFlowRun:
             key="paused-1-schema", flow_run_id=flow_run_id
         )
         assert schema is not None
+
+    async def test_repeated_pause_with_same_key_returns_input(
+        self, prefect_client: PrefectClient
+    ):
+        flow_run_id = None
+
+        class FlowInput(RunInput):
+            x: int
+
+        @flow(persist_result=False)
+        async def pausing_flow():
+            nonlocal flow_run_id
+            context = FlowRunContext.get()
+            flow_run_id = context.flow_run.id
+
+            first = await pause_flow_run(
+                timeout=10, poll_interval=2, wait_for_input=FlowInput, key="approval"
+            )
+            second = await pause_flow_run(
+                timeout=10, poll_interval=2, wait_for_input=FlowInput, key="approval"
+            )
+            return first, second
+
+        async def flow_resumer():
+            while not flow_run_id:
+                await anyio.sleep(0.1)
+
+            flow_run = await prefect_client.read_flow_run(flow_run_id)
+            while not flow_run.state.is_paused():
+                await asyncio.sleep(0.1)
+                flow_run = await prefect_client.read_flow_run(flow_run_id)
+
+            keyset = flow_run.state.state_details.run_input_keyset
+            assert keyset
+
+            while not (await read_flow_run_input(keyset["schema"], flow_run_id)):
+                await asyncio.sleep(0.1)
+
+            await resume_flow_run(flow_run_id, run_input={"x": 42})
+
+        flow_run_state, _ = await asyncio.gather(
+            pausing_flow(return_state=True),
+            flow_resumer(),
+        )
+        first, second = await flow_run_state.result()
+        assert isinstance(first, FlowInput)
+        assert first.x == 42
+        assert isinstance(second, FlowInput)
+        assert second.x == 42
 
     async def test_paused_flows_can_receive_automatic_input(
         self, prefect_client: PrefectClient
@@ -1366,7 +4269,72 @@ class TestPauseFlowRun:
         assert len(sleep_intervals) == 6
 
 
+class TestFlowRunSuspensionRequest:
+    def test_raise_if_requested_uses_marked_suspended_state(self):
+        suspension_request = FlowRunSuspensionRequest()
+        suspended_state = states.Suspended(message="Suspend me")
+
+        assert not suspension_request.is_requested()
+        assert suspension_request.get_state() is None
+        suspension_request.raise_if_requested()
+
+        suspension_request.mark_requested(suspended_state)
+
+        assert suspension_request.is_requested()
+        assert suspension_request.get_state() is suspended_state
+
+        with pytest.raises(Pause) as exc_info:
+            suspension_request.raise_if_requested()
+
+        assert exc_info.value.state is suspended_state
+
+
 class TestSuspendFlowRun:
+    async def _attach_deployment_to_current_flow_run(self, deployment, session) -> UUID:
+        context = get_run_context()
+        assert context.flow_run
+
+        from prefect.server.models.flow_runs import update_flow_run
+
+        await update_flow_run(
+            session,
+            context.flow_run.id,
+            ServerFlowRun.model_construct(deployment_id=deployment.id),
+        )
+        await session.commit()
+
+        return context.flow_run.id
+
+    async def _create_deployment_backed_flow_run(
+        self,
+        prefect_client: PrefectClient,
+        suspension_flow: Flow[Any, Any],
+    ):
+        flow_id = await prefect_client.create_flow(suspension_flow)
+        deployment_id = await prefect_client.create_deployment(
+            flow_id=flow_id,
+            name=f"flow-run-suspension-{uuid.uuid4()}",
+        )
+        return await prefect_client.create_flow_run_from_deployment(deployment_id)
+
+    async def _run_suspension_boundary_flow(
+        self,
+        prefect_client: PrefectClient,
+        suspension_flow: Flow[Any, Any],
+        engine_type: Literal["sync", "async"],
+    ) -> UUID:
+        flow_run = await self._create_deployment_backed_flow_run(
+            prefect_client, suspension_flow
+        )
+
+        with pytest.raises(Pause):
+            if engine_type == "sync":
+                run_flow_sync(suspension_flow, flow_run=flow_run)
+            else:
+                await run_flow_async(suspension_flow, flow_run=flow_run)
+
+        return flow_run.id
+
     async def test_suspended_flow_runs_do_not_block_execution(
         self, prefect_client, deployment, session
     ):
@@ -1450,7 +4418,6 @@ class TestSuspendFlowRun:
         with pytest.raises(RuntimeError, match="Cannot suspend subflows."):
             await main_flow()
 
-    @pytest.mark.xfail(reason="Brittle caused by 5xx from API")
     async def test_suspend_flow_run_by_id(self, prefect_client, deployment, session):
         flow_run_id = None
         task_completions = 0
@@ -1506,6 +4473,728 @@ class TestSuspendFlowRun:
         state = flow_run.state
         assert state.is_paused(), state
         assert state.name == "Suspended"
+
+    @pytest.mark.parametrize("engine_type", ["sync", "async"])
+    async def test_pre_start_suspension_stops_before_running(
+        self,
+        prefect_client: PrefectClient,
+        engine_type: Literal["sync", "async"],
+    ):
+        flow_ran = False
+
+        if engine_type == "sync":
+
+            @flow(name=f"test_pre_start_suspension_{uuid.uuid4()}")
+            def suspendable_flow():
+                nonlocal flow_ran
+                flow_ran = True
+        else:
+
+            @flow(name=f"test_pre_start_suspension_{uuid.uuid4()}")
+            async def suspendable_flow():
+                nonlocal flow_ran
+                flow_ran = True
+
+        flow_run = await self._create_deployment_backed_flow_run(
+            prefect_client, suspendable_flow
+        )
+        await prefect_client.set_flow_run_state(
+            flow_run.id, states.Suspended(), force=True
+        )
+
+        with pytest.raises(Pause):
+            if engine_type == "sync":
+                run_flow_sync(suspendable_flow, flow_run=flow_run)
+            else:
+                await run_flow_async(suspendable_flow, flow_run=flow_run)
+
+        assert not flow_ran
+
+        flow_run = await prefect_client.read_flow_run(flow_run.id)
+        assert flow_run.state.is_paused(), flow_run.state
+        assert flow_run.state.name == "Suspended"
+
+    @pytest.mark.parametrize("engine_type", ["sync", "async"])
+    async def test_begin_run_rechecks_suspension_before_running(
+        self,
+        prefect_client: PrefectClient,
+        sync_prefect_client: SyncPrefectClient,
+        monkeypatch: pytest.MonkeyPatch,
+        engine_type: Literal["sync", "async"],
+    ):
+        flow_ran = False
+        suspended_state = states.Suspended()
+
+        def suspend_during_flow_run_name_resolution(
+            flow: Flow[Any, Any], parameters: dict[str, Any]
+        ) -> str:
+            _ = flow, parameters
+            flow_run_context = FlowRunContext.get()
+            assert flow_run_context
+            flow_run_id = flow_run_context.flow_run.id
+            sync_prefect_client.set_flow_run_state(
+                flow_run_id,
+                suspended_state,
+                force=True,
+            )
+            assert mark_flow_run_suspension_requested(flow_run_id, suspended_state)
+            return "suspended-before-running"
+
+        monkeypatch.setattr(
+            "prefect.flow_engine.resolve_custom_flow_run_name",
+            suspend_during_flow_run_name_resolution,
+        )
+
+        if engine_type == "sync":
+
+            @flow(
+                name=f"test_begin_run_rechecks_suspension_before_running_{uuid.uuid4()}",
+                flow_run_name="custom-name",
+            )
+            def suspendable_flow():
+                nonlocal flow_ran
+                flow_ran = True
+        else:
+
+            @flow(
+                name=f"test_begin_run_rechecks_suspension_before_running_{uuid.uuid4()}",
+                flow_run_name="custom-name",
+            )
+            async def suspendable_flow():
+                nonlocal flow_ran
+                flow_ran = True
+
+        flow_run = await self._create_deployment_backed_flow_run(
+            prefect_client, suspendable_flow
+        )
+
+        with pytest.raises(Pause):
+            if engine_type == "sync":
+                run_flow_sync(suspendable_flow, flow_run=flow_run)
+            else:
+                await run_flow_async(suspendable_flow, flow_run=flow_run)
+
+        assert not flow_ran
+
+        flow_run = await prefect_client.read_flow_run(flow_run.id)
+        assert flow_run.state.is_paused(), flow_run.state
+        assert flow_run.state.name == "Suspended"
+
+    @pytest.mark.parametrize("engine_type", ["sync", "async"])
+    async def test_completion_stops_at_suspension_boundary(
+        self,
+        prefect_client: PrefectClient,
+        engine_type: Literal["sync", "async"],
+    ):
+        task_ran = False
+
+        if engine_type == "sync":
+
+            @task
+            def complete_task_boundary():
+                nonlocal task_ran
+                task_ran = True
+
+            @flow(name=f"test_completion_stops_at_suspension_boundary_{uuid.uuid4()}")
+            def suspendable_flow():
+                flow_run_id = get_run_context().flow_run.id
+                complete_task_boundary()
+                suspend_flow_run(flow_run_id=flow_run_id)
+                return "should-not-complete"
+        else:
+
+            @task
+            async def complete_task_boundary():
+                nonlocal task_ran
+                task_ran = True
+
+            @flow(name=f"test_completion_stops_at_suspension_boundary_{uuid.uuid4()}")
+            async def suspendable_flow():
+                flow_run_id = get_run_context().flow_run.id
+                await complete_task_boundary()
+                await suspend_flow_run(flow_run_id=flow_run_id)
+                return "should-not-complete"
+
+        flow_run_id = await self._run_suspension_boundary_flow(
+            prefect_client, suspendable_flow, engine_type
+        )
+
+        assert task_ran
+
+        flow_run = await prefect_client.read_flow_run(flow_run_id)
+        assert flow_run.state.is_paused(), flow_run.state
+        assert flow_run.state.name == "Suspended"
+
+    @pytest.mark.parametrize("engine_type", ["sync", "async"])
+    async def test_handle_success_rechecks_suspension_before_final_state(
+        self,
+        prefect_client: PrefectClient,
+        sync_prefect_client: SyncPrefectClient,
+        monkeypatch: pytest.MonkeyPatch,
+        engine_type: Literal["sync", "async"],
+    ):
+        suspended_state = states.Suspended()
+
+        original_return_value_to_state = flow_engine_module.return_value_to_state
+
+        async def suspend_during_terminal_state_preparation(*args: Any, **kwargs: Any):
+            terminal_state = await original_return_value_to_state(*args, **kwargs)
+            flow_run_context = FlowRunContext.get()
+            assert flow_run_context
+            flow_run_id = flow_run_context.flow_run.id
+            sync_prefect_client.set_flow_run_state(
+                flow_run_id,
+                suspended_state,
+                force=True,
+            )
+            assert mark_flow_run_suspension_requested(flow_run_id, suspended_state)
+            return terminal_state
+
+        monkeypatch.setattr(
+            "prefect.flow_engine.return_value_to_state",
+            suspend_during_terminal_state_preparation,
+        )
+
+        if engine_type == "sync":
+
+            @flow(
+                name=(
+                    "test_handle_success_rechecks_suspension_before_final_state_"
+                    f"{uuid.uuid4()}"
+                )
+            )
+            def suspendable_flow():
+                return "should-not-complete"
+        else:
+
+            @flow(
+                name=(
+                    "test_handle_success_rechecks_suspension_before_final_state_"
+                    f"{uuid.uuid4()}"
+                )
+            )
+            async def suspendable_flow():
+                return "should-not-complete"
+
+        flow_run = await self._create_deployment_backed_flow_run(
+            prefect_client, suspendable_flow
+        )
+
+        with pytest.raises(Pause):
+            if engine_type == "sync":
+                run_flow_sync(suspendable_flow, flow_run=flow_run)
+            else:
+                await run_flow_async(suspendable_flow, flow_run=flow_run)
+
+        flow_run = await prefect_client.read_flow_run(flow_run.id)
+        assert flow_run.state.is_paused(), flow_run.state
+        assert flow_run.state.name == "Suspended"
+
+    @pytest.mark.parametrize("engine_type", ["sync", "async"])
+    async def test_handle_exception_rechecks_suspension_before_failed_state(
+        self,
+        prefect_client: PrefectClient,
+        sync_prefect_client: SyncPrefectClient,
+        monkeypatch: pytest.MonkeyPatch,
+        engine_type: Literal["sync", "async"],
+    ):
+        suspended_state = states.Suspended()
+
+        original_exception_to_failed_state = (
+            flow_engine_module.exception_to_failed_state
+        )
+
+        async def suspend_during_failed_state_preparation(*args: Any, **kwargs: Any):
+            terminal_state = await original_exception_to_failed_state(*args, **kwargs)
+            flow_run_context = FlowRunContext.get()
+            assert flow_run_context
+            flow_run_id = flow_run_context.flow_run.id
+            sync_prefect_client.set_flow_run_state(
+                flow_run_id,
+                suspended_state,
+                force=True,
+            )
+            assert mark_flow_run_suspension_requested(flow_run_id, suspended_state)
+            return terminal_state
+
+        monkeypatch.setattr(
+            "prefect.flow_engine.exception_to_failed_state",
+            suspend_during_failed_state_preparation,
+        )
+
+        if engine_type == "sync":
+
+            @flow(
+                name=(
+                    "test_handle_exception_rechecks_suspension_before_failed_state_"
+                    f"{uuid.uuid4()}"
+                )
+            )
+            def suspendable_flow():
+                raise ValueError("should pause instead of fail")
+        else:
+
+            @flow(
+                name=(
+                    "test_handle_exception_rechecks_suspension_before_failed_state_"
+                    f"{uuid.uuid4()}"
+                )
+            )
+            async def suspendable_flow():
+                raise ValueError("should pause instead of fail")
+
+        flow_run = await self._create_deployment_backed_flow_run(
+            prefect_client, suspendable_flow
+        )
+
+        with pytest.raises(Pause):
+            if engine_type == "sync":
+                run_flow_sync(suspendable_flow, flow_run=flow_run)
+            else:
+                await run_flow_async(suspendable_flow, flow_run=flow_run)
+
+        flow_run = await prefect_client.read_flow_run(flow_run.id)
+        assert flow_run.state.is_paused(), flow_run.state
+        assert flow_run.state.name == "Suspended"
+
+    @pytest.mark.parametrize("engine_type", ["sync", "async"])
+    async def test_exception_stops_at_suspension_boundary(
+        self,
+        prefect_client: PrefectClient,
+        engine_type: Literal["sync", "async"],
+    ):
+        if engine_type == "sync":
+
+            @flow(name=f"test_exception_stops_at_suspension_boundary_{uuid.uuid4()}")
+            def suspendable_flow():
+                flow_run_id = get_run_context().flow_run.id
+                suspend_flow_run(flow_run_id=flow_run_id)
+                raise ValueError("should pause instead of fail")
+        else:
+
+            @flow(name=f"test_exception_stops_at_suspension_boundary_{uuid.uuid4()}")
+            async def suspendable_flow():
+                flow_run_id = get_run_context().flow_run.id
+                await suspend_flow_run(flow_run_id=flow_run_id)
+                raise ValueError("should pause instead of fail")
+
+        flow_run_id = await self._run_suspension_boundary_flow(
+            prefect_client, suspendable_flow, engine_type
+        )
+
+        flow_run = await prefect_client.read_flow_run(flow_run_id)
+        assert flow_run.state.is_paused(), flow_run.state
+        assert flow_run.state.name == "Suspended"
+
+    @pytest.mark.parametrize("engine_type", ["sync", "async"])
+    async def test_timeout_stops_at_suspension_boundary(
+        self,
+        prefect_client: PrefectClient,
+        engine_type: Literal["sync", "async"],
+    ):
+        if engine_type == "sync":
+
+            @flow(
+                name=f"test_timeout_stops_at_suspension_boundary_{uuid.uuid4()}",
+                timeout_seconds=0.5,
+            )
+            def suspendable_flow():
+                flow_run_id = get_run_context().flow_run.id
+                suspend_flow_run(flow_run_id=flow_run_id)
+                time.sleep(2)
+        else:
+
+            @flow(
+                name=f"test_timeout_stops_at_suspension_boundary_{uuid.uuid4()}",
+                timeout_seconds=0.5,
+            )
+            async def suspendable_flow():
+                flow_run_id = get_run_context().flow_run.id
+                await suspend_flow_run(flow_run_id=flow_run_id)
+                await asyncio.sleep(2)
+
+        flow_run_id = await self._run_suspension_boundary_flow(
+            prefect_client, suspendable_flow, engine_type
+        )
+
+        flow_run = await prefect_client.read_flow_run(flow_run_id)
+        assert flow_run.state.is_paused(), flow_run.state
+        assert flow_run.state.name == "Suspended"
+
+    @pytest.mark.parametrize("engine_type", ["sync", "async"])
+    async def test_setup_run_context_marks_refreshed_suspended_state(
+        self,
+        prefect_client: PrefectClient,
+        sync_prefect_client: SyncPrefectClient,
+        monkeypatch: pytest.MonkeyPatch,
+        engine_type: Literal["sync", "async"],
+    ):
+        flow_ran = False
+
+        def suspend_after_running(flow_run_id: UUID) -> None:
+            sync_prefect_client.set_flow_run_state(
+                flow_run_id,
+                states.Suspended(),
+                force=True,
+            )
+
+        monkeypatch.setattr(
+            "prefect.flow_engine.observe_flow_run_suspension",
+            lambda *args, **kwargs: nullcontext(),
+        )
+        monkeypatch.setattr(
+            "prefect.flow_engine.observe_flow_run_suspension_async",
+            lambda *args, **kwargs: nullcontext(),
+        )
+
+        if engine_type == "sync":
+            original_begin_run = FlowRunEngine.begin_run
+
+            def suspend_after_sync_begin_run(engine):
+                state = original_begin_run(engine)
+                suspend_after_running(engine.flow_run.id)
+                return state
+
+            monkeypatch.setattr(
+                FlowRunEngine, "begin_run", suspend_after_sync_begin_run
+            )
+
+            @flow(name=f"test_setup_run_context_marks_suspended_state_{uuid.uuid4()}")
+            def suspendable_flow():
+                nonlocal flow_ran
+                flow_ran = True
+        else:
+            original_begin_run = AsyncFlowRunEngine.begin_run
+
+            async def suspend_after_async_begin_run(engine):
+                state = await original_begin_run(engine)
+                suspend_after_running(engine.flow_run.id)
+                return state
+
+            monkeypatch.setattr(
+                AsyncFlowRunEngine, "begin_run", suspend_after_async_begin_run
+            )
+
+            @flow(name=f"test_setup_run_context_marks_suspended_state_{uuid.uuid4()}")
+            async def suspendable_flow():
+                nonlocal flow_ran
+                flow_ran = True
+
+        flow_run = await self._create_deployment_backed_flow_run(
+            prefect_client, suspendable_flow
+        )
+
+        with pytest.raises(Pause):
+            if engine_type == "sync":
+                run_flow_sync(suspendable_flow, flow_run=flow_run)
+            else:
+                await run_flow_async(suspendable_flow, flow_run=flow_run)
+
+        assert not flow_ran
+
+        flow_run = await prefect_client.read_flow_run(flow_run.id)
+        assert flow_run.state.is_paused(), flow_run.state
+        assert flow_run.state.name == "Suspended"
+
+    async def test_async_engine_does_not_block_event_loop_while_observing_suspension(
+        self,
+        prefect_client: PrefectClient,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        test_loop = asyncio.get_running_loop()
+        loop_ran_during_start = False
+        observer_stopped = threading.Event()
+
+        class FakeFlowRunSuspendingObserver:
+            def __init__(self, *args: Any, **kwargs: Any):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc_info: Any):
+                observer_stopped.set()
+
+            async def watch_flow_run_id(self, flow_run_id: UUID):
+                nonlocal loop_ran_during_start
+                # Completes only if the engine's event loop keeps running.
+                await asyncio.wait_for(
+                    asyncio.wrap_future(
+                        asyncio.run_coroutine_threadsafe(asyncio.sleep(0), test_loop)
+                    ),
+                    timeout=10,
+                )
+                loop_ran_during_start = True
+
+        monkeypatch.setattr(
+            "prefect._internal.observers.FlowRunSuspendingObserver",
+            FakeFlowRunSuspendingObserver,
+        )
+
+        @flow(name=f"test_async_engine_observer_{uuid.uuid4()}")
+        async def deployment_flow():
+            return 42
+
+        flow_run = await self._create_deployment_backed_flow_run(
+            prefect_client, deployment_flow
+        )
+
+        assert await run_flow_async(deployment_flow, flow_run=flow_run) == 42
+        assert loop_ran_during_start
+        # The engine stops the observer without waiting for it to shut down.
+        assert await asyncio.to_thread(observer_stopped.wait, 10)
+
+    @pytest.mark.parametrize("engine_class", [FlowRunEngine, AsyncFlowRunEngine])
+    async def test_setup_flow_run_suspension_request_is_a_sync_context_manager(
+        self,
+        prefect_client: PrefectClient,
+        monkeypatch: pytest.MonkeyPatch,
+        engine_class: type[BaseFlowRunEngine[Any, Any]],
+    ):
+        observed: list[tuple[UUID, FlowRunSuspensionRequest]] = []
+
+        @contextmanager
+        def record_observation(
+            flow_run_id: UUID, suspension_request: FlowRunSuspensionRequest
+        ) -> Generator[None, None, None]:
+            observed.append((flow_run_id, suspension_request))
+            yield
+
+        monkeypatch.setattr(
+            "prefect.flow_engine.observe_flow_run_suspension", record_observation
+        )
+
+        @flow(name=f"test_setup_flow_run_suspension_request_{uuid.uuid4()}")
+        def deployment_flow():
+            pass
+
+        flow_run = await self._create_deployment_backed_flow_run(
+            prefect_client, deployment_flow
+        )
+        engine = engine_class(flow=deployment_flow, flow_run=flow_run)
+
+        with engine.setup_flow_run_suspension_request() as suspension_request:
+            assert observed == [(flow_run.id, suspension_request)]
+            assert mark_flow_run_suspension_requested(flow_run.id, states.Suspended())
+
+        assert suspension_request.is_requested()
+        assert not mark_flow_run_suspension_requested(flow_run.id, states.Suspended())
+
+    async def test_async_engine_honors_sync_suspension_context_manager_override(self):
+        steps: list[str] = []
+
+        @flow(name=f"test_suspension_context_manager_override_{uuid.uuid4()}")
+        async def example_flow():
+            steps.append("run")
+
+        class CustomEngine(AsyncFlowRunEngine):
+            @contextmanager
+            def setup_flow_run_suspension_request(
+                self,
+            ) -> Generator[FlowRunSuspensionRequest, None, None]:
+                with super().setup_flow_run_suspension_request() as request:
+                    steps.append("enter")
+                    try:
+                        yield request
+                    finally:
+                        steps.append("exit")
+
+            async def begin_run(self) -> State:
+                steps.append("begin")
+                return await super().begin_run()
+
+        engine = CustomEngine(flow=example_flow)
+        async with engine.start(), engine.run_context():
+            await engine.call_flow_fn()
+
+        assert steps == ["enter", "begin", "run", "exit"]
+
+    @pytest.mark.parametrize("engine_type", ["sync", "async"])
+    async def test_task_call_stops_at_suspension_boundary(
+        self,
+        prefect_client: PrefectClient,
+        engine_type: Literal["sync", "async"],
+    ):
+        task_ran = False
+
+        if engine_type == "sync":
+
+            @task
+            def should_not_run():
+                nonlocal task_ran
+                task_ran = True
+
+            @flow(name=f"test_task_call_stops_at_suspension_boundary_{uuid.uuid4()}")
+            def suspendable_flow():
+                flow_run_id = get_run_context().flow_run.id
+                suspend_flow_run(flow_run_id=flow_run_id)
+                should_not_run()
+        else:
+
+            @task
+            async def should_not_run():
+                nonlocal task_ran
+                task_ran = True
+
+            @flow(name=f"test_task_call_stops_at_suspension_boundary_{uuid.uuid4()}")
+            async def suspendable_flow():
+                flow_run_id = get_run_context().flow_run.id
+                await suspend_flow_run(flow_run_id=flow_run_id)
+                await should_not_run()
+
+        await self._run_suspension_boundary_flow(
+            prefect_client, suspendable_flow, engine_type
+        )
+
+        assert not task_ran
+
+    @pytest.mark.parametrize("engine_type", ["sync", "async"])
+    async def test_submit_stops_at_suspension_boundary(
+        self,
+        prefect_client: PrefectClient,
+        engine_type: Literal["sync", "async"],
+    ):
+        task_ran = False
+
+        if engine_type == "sync":
+
+            @task
+            def should_not_run():
+                nonlocal task_ran
+                task_ran = True
+
+            @flow(name=f"test_submit_stops_at_suspension_boundary_{uuid.uuid4()}")
+            def suspendable_flow():
+                flow_run_id = get_run_context().flow_run.id
+                suspend_flow_run(flow_run_id=flow_run_id)
+                should_not_run.submit()
+        else:
+
+            @task
+            async def should_not_run():
+                nonlocal task_ran
+                task_ran = True
+
+            @flow(name=f"test_submit_stops_at_suspension_boundary_{uuid.uuid4()}")
+            async def suspendable_flow():
+                flow_run_id = get_run_context().flow_run.id
+                await suspend_flow_run(flow_run_id=flow_run_id)
+                should_not_run.submit()
+
+        await self._run_suspension_boundary_flow(
+            prefect_client, suspendable_flow, engine_type
+        )
+
+        assert not task_ran
+
+    @pytest.mark.parametrize("engine_type", ["sync", "async"])
+    async def test_map_stops_at_suspension_boundary(
+        self,
+        prefect_client: PrefectClient,
+        engine_type: Literal["sync", "async"],
+    ):
+        task_runs = []
+
+        if engine_type == "sync":
+
+            @task
+            def should_not_run(value: int):
+                task_runs.append(value)
+
+            @flow(name=f"test_map_stops_at_suspension_boundary_{uuid.uuid4()}")
+            def suspendable_flow():
+                flow_run_id = get_run_context().flow_run.id
+                suspend_flow_run(flow_run_id=flow_run_id)
+                should_not_run.map([1, 2, 3])
+        else:
+
+            @task
+            async def should_not_run(value: int):
+                task_runs.append(value)
+
+            @flow(name=f"test_map_stops_at_suspension_boundary_{uuid.uuid4()}")
+            async def suspendable_flow():
+                flow_run_id = get_run_context().flow_run.id
+                await suspend_flow_run(flow_run_id=flow_run_id)
+                should_not_run.map([1, 2, 3])
+
+        await self._run_suspension_boundary_flow(
+            prefect_client, suspendable_flow, engine_type
+        )
+
+        assert task_runs == []
+
+    @pytest.mark.parametrize("engine_type", ["sync", "async"])
+    async def test_apply_async_stops_at_suspension_boundary(
+        self,
+        prefect_client: PrefectClient,
+        engine_type: Literal["sync", "async"],
+    ):
+        if engine_type == "sync":
+
+            @task
+            def should_not_schedule(value: int):
+                return value
+
+            @flow(name=f"test_apply_async_stops_at_suspension_boundary_{uuid.uuid4()}")
+            def suspendable_flow():
+                flow_run_id = get_run_context().flow_run.id
+                suspend_flow_run(flow_run_id=flow_run_id)
+                should_not_schedule.apply_async(kwargs={"value": 1})
+        else:
+
+            @task
+            async def should_not_schedule(value: int):
+                return value
+
+            @flow(name=f"test_apply_async_stops_at_suspension_boundary_{uuid.uuid4()}")
+            async def suspendable_flow():
+                flow_run_id = get_run_context().flow_run.id
+                await suspend_flow_run(flow_run_id=flow_run_id)
+                should_not_schedule.apply_async(kwargs={"value": 1})
+
+        await self._run_suspension_boundary_flow(
+            prefect_client, suspendable_flow, engine_type
+        )
+
+    @pytest.mark.parametrize("engine_type", ["sync", "async"])
+    async def test_child_flow_stops_at_suspension_boundary(
+        self,
+        prefect_client: PrefectClient,
+        engine_type: Literal["sync", "async"],
+    ):
+        child_ran = False
+
+        if engine_type == "sync":
+
+            @flow(name=f"test_child_flow_boundary_child_{uuid.uuid4()}")
+            def child_flow():
+                nonlocal child_ran
+                child_ran = True
+
+            @flow(name=f"test_child_flow_stops_at_suspension_boundary_{uuid.uuid4()}")
+            def suspendable_flow():
+                flow_run_id = get_run_context().flow_run.id
+                suspend_flow_run(flow_run_id=flow_run_id)
+                child_flow()
+        else:
+
+            @flow(name=f"test_child_flow_boundary_child_{uuid.uuid4()}")
+            async def child_flow():
+                nonlocal child_ran
+                child_ran = True
+
+            @flow(name=f"test_child_flow_stops_at_suspension_boundary_{uuid.uuid4()}")
+            async def suspendable_flow():
+                flow_run_id = get_run_context().flow_run.id
+                await suspend_flow_run(flow_run_id=flow_run_id)
+                await child_flow()
+
+        await self._run_suspension_boundary_flow(
+            prefect_client, suspendable_flow, engine_type
+        )
+
+        assert not child_ran
 
     async def test_suspend_can_receive_input(self, deployment, session, prefect_client):
         flow_run_id = None
@@ -1611,6 +5300,578 @@ class TestSuspendFlowRun:
         )
 
         assert age == 42
+
+
+@dataclass
+class FakeSuspendingObserverControls:
+    watch_started: threading.Event = field(default_factory=threading.Event)
+    release_watch: threading.Event = field(default_factory=threading.Event)
+    exited: threading.Event = field(default_factory=threading.Event)
+    watched_flow_run_ids: list[UUID] = field(default_factory=list)
+    suspend_with: State | None = None
+    on_suspended: Callable[[UUID, State], None] | None = None
+
+
+@pytest.fixture
+def fake_suspending_observer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Generator[FakeSuspendingObserverControls, None, None]:
+    controls = FakeSuspendingObserverControls()
+    controls.release_watch.set()
+
+    class FakeFlowRunSuspendingObserver:
+        def __init__(self, on_suspended: Callable[[UUID, State], None], **kwargs: Any):
+            self.on_suspended = on_suspended
+            controls.on_suspended = on_suspended
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc_info: Any):
+            controls.exited.set()
+
+        async def watch_flow_run_id(self, flow_run_id: UUID) -> None:
+            controls.watched_flow_run_ids.append(flow_run_id)
+            controls.watch_started.set()
+            await asyncio.to_thread(controls.release_watch.wait)
+            if controls.suspend_with is not None:
+                self.on_suspended(flow_run_id, controls.suspend_with)
+
+    monkeypatch.setattr(
+        "prefect._internal.observers.FlowRunSuspendingObserver",
+        FakeFlowRunSuspendingObserver,
+    )
+    yield controls
+    controls.release_watch.set()
+
+
+class TestPrestartedFlowRunSuspensionObserver:
+    async def _create_deployment_backed_flow_run(
+        self, prefect_client: PrefectClient, flow_: Flow[Any, Any]
+    ) -> FlowRun:
+        flow_id = await prefect_client.create_flow(flow_)
+        deployment_id = await prefect_client.create_deployment(
+            flow_id=flow_id, name=f"prestarted-observer-{uuid.uuid4()}"
+        )
+        return await prefect_client.create_flow_run_from_deployment(deployment_id)
+
+    @pytest.mark.parametrize("engine_type", ["sync", "async"])
+    async def test_engine_adopts_prestarted_observer_and_waits_until_it_is_ready(
+        self,
+        prefect_client: PrefectClient,
+        fake_suspending_observer: FakeSuspendingObserverControls,
+        monkeypatch: pytest.MonkeyPatch,
+        engine_type: Literal["sync", "async"],
+    ):
+        controls = fake_suspending_observer
+        controls.release_watch.clear()
+        observe_flow_run_suspension = MagicMock(side_effect=AssertionError)
+        monkeypatch.setattr(
+            "prefect.flow_engine.observe_flow_run_suspension",
+            observe_flow_run_suspension,
+        )
+        observe_flow_run_suspension_async = MagicMock(side_effect=AssertionError)
+        monkeypatch.setattr(
+            "prefect.flow_engine.observe_flow_run_suspension_async",
+            observe_flow_run_suspension_async,
+        )
+
+        running_proposed = threading.Event()
+        released_when_running_proposed: list[bool] = []
+
+        def record_running(state: State) -> None:
+            if state.is_running():
+                released_when_running_proposed.append(controls.release_watch.is_set())
+                running_proposed.set()
+
+        if engine_type == "sync":
+            original_set_state = FlowRunEngine.set_state
+
+            def recording_set_state(engine, state, force=False):
+                record_running(state)
+                return original_set_state(engine, state, force=force)
+
+            monkeypatch.setattr(FlowRunEngine, "set_state", recording_set_state)
+
+            @flow(name=f"test_adopt_prestarted_observer_{uuid.uuid4()}")
+            def adopting_flow():
+                return "done"
+        else:
+            original_async_set_state = AsyncFlowRunEngine.set_state
+
+            async def recording_async_set_state(engine, state, force=False):
+                record_running(state)
+                return await original_async_set_state(engine, state, force=force)
+
+            monkeypatch.setattr(
+                AsyncFlowRunEngine, "set_state", recording_async_set_state
+            )
+
+            @flow(name=f"test_adopt_prestarted_observer_{uuid.uuid4()}")
+            async def adopting_flow():
+                return "done"
+
+        flow_run = await self._create_deployment_backed_flow_run(
+            prefect_client, adopting_flow
+        )
+        engine_waiting_for_ready = threading.Event()
+        start_observer = _start_flow_run_suspension_observer
+
+        class ReadyEventWaitRecorder:
+            def __init__(self, ready_event: ObserverReadyEvent):
+                self._ready_event = ready_event
+
+            def is_set(self) -> bool:
+                return self._ready_event.is_set()
+
+            def wait(self, timeout: float | None = None) -> bool:
+                # The async engine must not block its event loop on this wait.
+                assert engine_type == "sync"
+                engine_waiting_for_ready.set()
+                return self._ready_event.wait(timeout)
+
+            async def wait_async(self) -> None:
+                assert engine_type == "async"
+                engine_waiting_for_ready.set()
+                await self._ready_event.wait_async()
+
+        def start_observer_recording_ready_wait(*args: Any, **kwargs: Any):
+            thread, ready_event, stop = start_observer(*args, **kwargs)
+            return thread, ReadyEventWaitRecorder(ready_event), stop
+
+        monkeypatch.setattr(
+            "prefect._flow_run_suspension._start_flow_run_suspension_observer",
+            start_observer_recording_ready_wait,
+        )
+        proposed_running_while_engine_waited: list[bool] = []
+
+        def release_once_engine_waits_for_ready() -> None:
+            # The engine is waiting for the observer here, so any Running
+            # proposal would already have been recorded.
+            if engine_waiting_for_ready.wait(timeout=10):
+                proposed_running_while_engine_waited.append(running_proposed.is_set())
+            controls.release_watch.set()
+
+        releaser = threading.Thread(target=release_once_engine_waits_for_ready)
+        releaser.start()
+        try:
+            with prestart_flow_run_suspension_observer(flow_run.id):
+                if engine_type == "sync":
+                    result = run_flow_sync(adopting_flow, flow_run=flow_run)
+                else:
+                    result = await run_flow_async(adopting_flow, flow_run=flow_run)
+        finally:
+            controls.release_watch.set()
+            engine_waiting_for_ready.set()
+            releaser.join(timeout=5)
+
+        assert result == "done"
+        observe_flow_run_suspension.assert_not_called()
+        observe_flow_run_suspension_async.assert_not_called()
+        assert controls.watched_flow_run_ids == [flow_run.id]
+        assert proposed_running_while_engine_waited == [False]
+        assert released_when_running_proposed == [True]
+
+    @pytest.mark.parametrize("engine_type", ["sync", "async"])
+    async def test_suspension_marked_while_loading_raises_pause(
+        self,
+        prefect_client: PrefectClient,
+        fake_suspending_observer: FakeSuspendingObserverControls,
+        monkeypatch: pytest.MonkeyPatch,
+        engine_type: Literal["sync", "async"],
+    ):
+        controls = fake_suspending_observer
+        suspended_state = states.Suspended()
+        controls.suspend_with = suspended_state
+        monkeypatch.setattr(
+            "prefect.flow_engine.observe_flow_run_suspension",
+            lambda *args, **kwargs: nullcontext(),
+        )
+        monkeypatch.setattr(
+            "prefect.flow_engine.observe_flow_run_suspension_async",
+            lambda *args, **kwargs: nullcontext(),
+        )
+        flow_ran = False
+
+        if engine_type == "sync":
+
+            @flow(name=f"test_prestarted_suspension_{uuid.uuid4()}")
+            def suspendable_flow():
+                nonlocal flow_ran
+                flow_ran = True
+        else:
+
+            @flow(name=f"test_prestarted_suspension_{uuid.uuid4()}")
+            async def suspendable_flow():
+                nonlocal flow_ran
+                flow_ran = True
+
+        flow_run = await self._create_deployment_backed_flow_run(
+            prefect_client, suspendable_flow
+        )
+
+        with prestart_flow_run_suspension_observer(flow_run.id):
+            prestarted_observer = adopt_prestarted_flow_run_suspension_observer(
+                flow_run.id
+            )
+            assert prestarted_observer
+            assert prestarted_observer.ready_event.wait(timeout=5)
+
+            with pytest.raises(Pause) as exc_info:
+                if engine_type == "sync":
+                    run_flow_sync(suspendable_flow, flow_run=flow_run)
+                else:
+                    await run_flow_async(suspendable_flow, flow_run=flow_run)
+
+        assert exc_info.value.state is suspended_state
+        assert not flow_ran
+
+    async def test_suspension_marked_while_running_stops_task_calls(
+        self,
+        prefect_client: PrefectClient,
+        fake_suspending_observer: FakeSuspendingObserverControls,
+    ):
+        """
+        Checks that existing behavior holds with an adopted observer: a suspension
+        marked while the flow runs stops the next task call.
+        """
+        controls = fake_suspending_observer
+        suspended_state = states.Suspended()
+        task_ran = False
+
+        @task
+        def suspendable_task():
+            nonlocal task_ran
+            task_ran = True
+
+        @flow(name=f"test_prestarted_suspension_while_running_{uuid.uuid4()}")
+        def suspendable_flow():
+            flow_run_context = FlowRunContext.get()
+            assert flow_run_context and controls.on_suspended
+            controls.on_suspended(flow_run_context.flow_run.id, suspended_state)
+            suspendable_task()
+
+        flow_run = await self._create_deployment_backed_flow_run(
+            prefect_client, suspendable_flow
+        )
+
+        with prestart_flow_run_suspension_observer(flow_run.id):
+            with pytest.raises(Pause):
+                run_flow_sync(suspendable_flow, flow_run=flow_run)
+
+        assert not task_ran
+
+    async def test_prestarted_observer_for_another_flow_run_is_not_adopted(
+        self,
+        prefect_client: PrefectClient,
+        fake_suspending_observer: FakeSuspendingObserverControls,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        observed_flow_run_ids: list[UUID] = []
+
+        @contextmanager
+        def record_observe_flow_run_suspension(flow_run_id, suspension_request):
+            observed_flow_run_ids.append(flow_run_id)
+            yield
+
+        monkeypatch.setattr(
+            "prefect.flow_engine.observe_flow_run_suspension",
+            record_observe_flow_run_suspension,
+        )
+
+        @flow(name=f"test_other_prestarted_observer_{uuid.uuid4()}")
+        def unrelated_flow():
+            return "done"
+
+        flow_run = await self._create_deployment_backed_flow_run(
+            prefect_client, unrelated_flow
+        )
+        other_flow_run_id = uuid.uuid4()
+
+        with prestart_flow_run_suspension_observer(other_flow_run_id):
+            assert run_flow_sync(unrelated_flow, flow_run=flow_run) == "done"
+            assert adopt_prestarted_flow_run_suspension_observer(flow_run.id) is None
+
+        assert observed_flow_run_ids == [flow_run.id]
+        assert fake_suspending_observer.watched_flow_run_ids == [other_flow_run_id]
+
+    async def test_inline_subflow_of_deployment_run_does_not_adopt_prestarted_observer(
+        self,
+        prefect_client: PrefectClient,
+        fake_suspending_observer: FakeSuspendingObserverControls,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        observed_flow_run_ids: list[UUID] = []
+
+        @contextmanager
+        def record_observe_flow_run_suspension(flow_run_id, suspension_request):
+            observed_flow_run_ids.append(flow_run_id)
+            yield
+
+        monkeypatch.setattr(
+            "prefect.flow_engine.observe_flow_run_suspension",
+            record_observe_flow_run_suspension,
+        )
+        parent_requests: list[FlowRunSuspensionRequest] = []
+        child_requests: list[FlowRunSuspensionRequest] = []
+        child_registered_requests: list[FlowRunSuspensionRequest | None] = []
+        child_observers: list[object] = []
+
+        @flow(name=f"test_inline_subflow_child_{uuid.uuid4()}")
+        def child_flow():
+            flow_run_context = FlowRunContext.get()
+            assert flow_run_context
+            child_requests.append(flow_run_context.flow_run_suspension_request)
+            child_registered_requests.append(
+                _active_flow_run_suspension_requests.get(flow_run_context.flow_run.id)
+            )
+
+        child_flow_run = await self._create_deployment_backed_flow_run(
+            prefect_client, child_flow
+        )
+
+        @flow(name=f"test_inline_subflow_parent_{uuid.uuid4()}")
+        def parent_flow():
+            flow_run_context = FlowRunContext.get()
+            assert flow_run_context
+            parent_requests.append(flow_run_context.flow_run_suspension_request)
+            # The child run has a deployment and an observer prestarted for its
+            # own ID, so only the parent-context check keeps it from adopting one.
+            with prestart_flow_run_suspension_observer(child_flow_run.id):
+                child_observers.append(
+                    adopt_prestarted_flow_run_suspension_observer(child_flow_run.id)
+                )
+                run_flow_sync(child_flow, flow_run=child_flow_run)
+
+        parent_flow_run = await self._create_deployment_backed_flow_run(
+            prefect_client, parent_flow
+        )
+
+        run_flow_sync(parent_flow, flow_run=parent_flow_run)
+
+        assert len(parent_requests) == 1
+        assert child_requests == parent_requests
+        assert child_registered_requests == parent_requests
+        assert len(child_observers) == 1
+        child_observer = child_observers[0]
+        assert isinstance(child_observer, PrestartedFlowRunSuspensionObserver)
+        assert child_observer.suspension_request is not parent_requests[0]
+        assert observed_flow_run_ids == [parent_flow_run.id, child_flow_run.id]
+        assert fake_suspending_observer.watched_flow_run_ids == [child_flow_run.id]
+
+    def _patch_runtime_entrypoint(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        load_flow: Callable[[], Flow[..., Any]],
+    ) -> None:
+        # The control channel settings are read once per process, so the test
+        # process must not consume them.
+        monkeypatch.setattr("prefect.flow_engine.configure_from_env", lambda: None)
+        # Loading from an entrypoint string imports a module from disk; these
+        # tests return the flow defined in the test instead.
+        monkeypatch.setattr(
+            "prefect.flow_engine._load_flow_from_runtime_entrypoint",
+            lambda entrypoint: load_flow(),
+        )
+
+    def _patch_engine_main(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        flow_run_id: UUID,
+        load_flow: Callable[[FlowRun], Flow[..., Any]],
+    ) -> None:
+        monkeypatch.setattr("sys.argv", ["prefect.engine", str(flow_run_id)])
+        # The control channel settings are read once per process, so the test
+        # process must not consume them.
+        monkeypatch.setattr(
+            "prefect._internal.control_listener.configure_from_env", lambda: None
+        )
+        # `load_flow` would load the flow from the deployment's storage; these
+        # tests return the flow defined in the test instead.
+        monkeypatch.setattr("prefect.flow_engine.load_flow", load_flow)
+
+    def _run_engine_main(self) -> None:
+        with warnings.catch_warnings():
+            # runpy warns because `prefect.engine` is already imported.
+            warnings.simplefilter("ignore", RuntimeWarning)
+            runpy.run_module("prefect.engine", run_name="__main__")
+
+    async def test_runtime_entrypoint_stops_prestarted_observer_for_run_without_deployment(
+        self,
+        prefect_client: PrefectClient,
+        fake_suspending_observer: FakeSuspendingObserverControls,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        flow_ran: list[bool] = []
+
+        @flow(name=f"test_entrypoint_without_deployment_{uuid.uuid4()}")
+        def entrypoint_flow():
+            flow_ran.append(True)
+
+        flow_run = await prefect_client.create_flow_run(entrypoint_flow)
+        assert flow_run.deployment_id is None
+        adopted_while_loading_flow: list[object] = []
+
+        def load_flow() -> Flow[..., Any]:
+            adopted_while_loading_flow.append(
+                adopt_prestarted_flow_run_suspension_observer(flow_run.id)
+            )
+            return entrypoint_flow
+
+        self._patch_runtime_entrypoint(monkeypatch, load_flow)
+
+        _run_flow_from_runtime_entrypoint(flow_run.id, "flows.py:entrypoint_flow")
+
+        assert adopted_while_loading_flow == [None]
+        assert flow_ran == [True]
+        assert fake_suspending_observer.exited.wait(timeout=5)
+
+    async def test_runtime_entrypoint_keeps_prestarted_observer_for_deployment_run(
+        self,
+        prefect_client: PrefectClient,
+        fake_suspending_observer: FakeSuspendingObserverControls,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        observed_flow_run_ids: list[UUID] = []
+
+        @contextmanager
+        def record_observe_flow_run_suspension(flow_run_id, suspension_request):
+            observed_flow_run_ids.append(flow_run_id)
+            yield
+
+        monkeypatch.setattr(
+            "prefect.flow_engine.observe_flow_run_suspension",
+            record_observe_flow_run_suspension,
+        )
+        flow_ran: list[bool] = []
+
+        @flow(name=f"test_entrypoint_with_deployment_{uuid.uuid4()}")
+        def entrypoint_flow():
+            flow_ran.append(True)
+
+        flow_run = await self._create_deployment_backed_flow_run(
+            prefect_client, entrypoint_flow
+        )
+        adopted_while_loading_flow: list[object] = []
+
+        def load_flow() -> Flow[..., Any]:
+            adopted_while_loading_flow.append(
+                adopt_prestarted_flow_run_suspension_observer(flow_run.id)
+            )
+            return entrypoint_flow
+
+        self._patch_runtime_entrypoint(monkeypatch, load_flow)
+
+        _run_flow_from_runtime_entrypoint(flow_run.id, "flows.py:entrypoint_flow")
+
+        assert len(adopted_while_loading_flow) == 1
+        assert adopted_while_loading_flow[0] is not None
+        assert flow_ran == [True]
+        assert observed_flow_run_ids == []
+        assert fake_suspending_observer.watched_flow_run_ids == [flow_run.id]
+        assert adopt_prestarted_flow_run_suspension_observer(flow_run.id) is None
+        assert fake_suspending_observer.exited.wait(timeout=5)
+
+    async def test_runtime_entrypoint_stops_prestarted_observer_when_flow_fails_to_load(
+        self,
+        prefect_client: PrefectClient,
+        fake_suspending_observer: FakeSuspendingObserverControls,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        @flow(name=f"test_entrypoint_load_failure_{uuid.uuid4()}")
+        def entrypoint_flow():
+            pass
+
+        flow_run = await self._create_deployment_backed_flow_run(
+            prefect_client, entrypoint_flow
+        )
+
+        def load_flow() -> Flow[..., Any]:
+            raise ValueError("flow could not be loaded")
+
+        self._patch_runtime_entrypoint(monkeypatch, load_flow)
+
+        with pytest.raises(SystemExit):
+            _run_flow_from_runtime_entrypoint(flow_run.id, "flows.py:entrypoint_flow")
+
+        assert adopt_prestarted_flow_run_suspension_observer(flow_run.id) is None
+        assert fake_suspending_observer.exited.wait(timeout=5)
+
+    async def test_engine_main_stops_prestarted_observer_for_run_without_deployment(
+        self,
+        prefect_client: PrefectClient,
+        fake_suspending_observer: FakeSuspendingObserverControls,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        flow_ran: list[bool] = []
+
+        @flow(name=f"test_engine_main_without_deployment_{uuid.uuid4()}")
+        def engine_main_flow():
+            flow_ran.append(True)
+
+        flow_run = await prefect_client.create_flow_run(engine_main_flow)
+        assert flow_run.deployment_id is None
+        adopted_while_loading_flow: list[object] = []
+
+        def load_flow(flow_run_arg: FlowRun) -> Flow[..., Any]:
+            adopted_while_loading_flow.append(
+                adopt_prestarted_flow_run_suspension_observer(flow_run.id)
+            )
+            return engine_main_flow
+
+        self._patch_engine_main(monkeypatch, flow_run.id, load_flow)
+
+        self._run_engine_main()
+
+        assert adopted_while_loading_flow == [None]
+        assert flow_ran == [True]
+        assert fake_suspending_observer.exited.wait(timeout=5)
+
+    async def test_engine_main_keeps_prestarted_observer_for_deployment_run(
+        self,
+        prefect_client: PrefectClient,
+        fake_suspending_observer: FakeSuspendingObserverControls,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        observed_flow_run_ids: list[UUID] = []
+
+        @contextmanager
+        def record_observe_flow_run_suspension(flow_run_id, suspension_request):
+            observed_flow_run_ids.append(flow_run_id)
+            yield
+
+        monkeypatch.setattr(
+            "prefect.flow_engine.observe_flow_run_suspension",
+            record_observe_flow_run_suspension,
+        )
+        flow_ran: list[bool] = []
+
+        @flow(name=f"test_engine_main_with_deployment_{uuid.uuid4()}")
+        def engine_main_flow():
+            flow_ran.append(True)
+
+        flow_run = await self._create_deployment_backed_flow_run(
+            prefect_client, engine_main_flow
+        )
+        adopted_while_loading_flow: list[object] = []
+
+        def load_flow(flow_run_arg: FlowRun) -> Flow[..., Any]:
+            adopted_while_loading_flow.append(
+                adopt_prestarted_flow_run_suspension_observer(flow_run.id)
+            )
+            return engine_main_flow
+
+        self._patch_engine_main(monkeypatch, flow_run.id, load_flow)
+
+        self._run_engine_main()
+
+        assert len(adopted_while_loading_flow) == 1
+        assert adopted_while_loading_flow[0] is not None
+        assert flow_ran == [True]
+        assert observed_flow_run_ids == []
+        assert fake_suspending_observer.watched_flow_run_ids == [flow_run.id]
+        assert adopt_prestarted_flow_run_suspension_observer(flow_run.id) is None
+        assert fake_suspending_observer.exited.wait(timeout=5)
 
 
 class TestGenerators:
@@ -1775,6 +6036,43 @@ class TestGenerators:
 
 
 class TestAsyncGenerators:
+    @pytest.mark.parametrize("retries", [0, 1])
+    async def test_generator_flow_closed_early_is_completed(
+        self, prefect_client: PrefectClient, retries: int
+    ):
+        starts: list[str] = []
+        hooks: list[str] = []
+        finally_ran_in_context: list[bool] = []
+
+        @flow(
+            retries=retries,
+            on_completion=[lambda *args: hooks.append("completion")],
+            on_failure=[lambda *args: hooks.append("failure")],
+        )
+        async def g() -> AsyncGenerator[UUID, None]:
+            starts.append("start")
+            try:
+                yield get_run_context().flow_run.id
+            finally:
+                finally_ran_in_context.append(FlowRunContext.get() is not None)
+
+        gen = g()
+        async for fr_id in gen:
+            break
+        await gen.aclose()
+
+        run = await prefect_client.read_flow_run(fr_id)
+        assert run.state.is_completed()
+        history = await prefect_client.read_flow_run_states(fr_id)
+        assert [state.type for state in history] == [
+            StateType.PENDING,
+            StateType.RUNNING,
+            StateType.COMPLETED,
+        ]
+        assert starts == ["start"]
+        assert hooks == ["completion"]
+        assert finally_ran_in_context == [True]
+
     async def test_generator_flow(self):
         """
         Test for generator behavior including StopIteration
@@ -1951,6 +6249,135 @@ class TestLoadFlowAndFlowRun:
         assert loaded_flow_run.id == flow_run.id
         assert flow.fn() == "woof!"
 
+    def test_load_flow_from_runtime_entrypoint_converts_plain_function(self, tmp_path):
+        flow_code = """
+        def dog():
+            return "woof!"
+        """
+        fpath = tmp_path / "f.py"
+        fpath.write_text(dedent(flow_code))
+
+        flow = _load_flow_from_runtime_entrypoint(f"{fpath}:dog")
+
+        assert flow.name == "dog"
+        assert flow.fn() == "woof!"
+
+    def test_load_flow_from_runtime_entrypoint_supports_module_path(self, tmp_path):
+        package = tmp_path / "package"
+        package.mkdir()
+        (package / "__init__.py").write_text("")
+        (package / "flows.py").write_text(
+            dedent(
+                """
+                from prefect import flow
+
+                @flow
+                def dog():
+                    return "woof!"
+                """
+            )
+        )
+
+        with tmpchdir(tmp_path):
+            flow = _load_flow_from_runtime_entrypoint("package.flows:dog")
+
+        assert flow.name == "dog"
+        assert flow.fn() == "woof!"
+
+    def test_flow_engine_main_reads_flow_run_id_from_env(self, monkeypatch):
+        flow_run_id = uuid.uuid4()
+        captured: dict[str, object] = {}
+
+        def run_flow_from_runtime_entrypoint(flow_run_id_arg, entrypoint):
+            captured["flow_run_id"] = flow_run_id_arg
+            captured["entrypoint"] = entrypoint
+
+        monkeypatch.setenv("PREFECT__FLOW_RUN_ID", str(flow_run_id))
+        monkeypatch.setattr(
+            "prefect.flow_engine._run_flow_from_runtime_entrypoint",
+            run_flow_from_runtime_entrypoint,
+        )
+
+        assert _main(["package.flows:dog"]) == 0
+        assert captured == {
+            "flow_run_id": flow_run_id,
+            "entrypoint": "package.flows:dog",
+        }
+
+    @pytest.mark.parametrize("argv", [[], ["one", "two"]])
+    def test_flow_engine_main_requires_entrypoint_argument(self, monkeypatch, argv):
+        run_flow_from_runtime_entrypoint = MagicMock()
+        monkeypatch.setenv("PREFECT__FLOW_RUN_ID", str(uuid.uuid4()))
+        monkeypatch.setattr(
+            "prefect.flow_engine._run_flow_from_runtime_entrypoint",
+            run_flow_from_runtime_entrypoint,
+        )
+
+        assert _main(argv) == 1
+        run_flow_from_runtime_entrypoint.assert_not_called()
+
+    @pytest.mark.parametrize("flow_run_id", [None, "not-a-uuid"])
+    def test_flow_engine_main_requires_flow_run_id_env(self, monkeypatch, flow_run_id):
+        run_flow_from_runtime_entrypoint = MagicMock()
+        if flow_run_id is None:
+            monkeypatch.delenv("PREFECT__FLOW_RUN_ID", raising=False)
+        else:
+            monkeypatch.setenv("PREFECT__FLOW_RUN_ID", flow_run_id)
+        monkeypatch.setattr(
+            "prefect.flow_engine._run_flow_from_runtime_entrypoint",
+            run_flow_from_runtime_entrypoint,
+        )
+
+        assert _main(["package.flows:dog"]) == 1
+        run_flow_from_runtime_entrypoint.assert_not_called()
+
+    def test_run_flow_from_runtime_entrypoint_runs_loaded_flow(
+        self, monkeypatch, flow_run
+    ):
+        loaded_flow = MagicMock()
+        run_logger = MagicMock()
+        events: list[object] = []
+
+        @contextmanager
+        def run_metrics(flow_run_arg, flow_arg):
+            events.append(("metrics-enter", flow_run_arg, flow_arg))
+            yield
+            events.append("metrics-exit")
+
+        monkeypatch.setattr(
+            "prefect.flow_engine.configure_from_env",
+            lambda: events.append("configure"),
+        )
+        monkeypatch.setattr(
+            "prefect.flow_engine.load_flow_run", lambda flow_run_id: flow_run
+        )
+        monkeypatch.setattr(
+            "prefect.flow_engine._load_flow_from_runtime_entrypoint",
+            lambda entrypoint: loaded_flow,
+        )
+        monkeypatch.setattr(
+            "prefect.flow_engine.flow_run_logger",
+            lambda flow_run: run_logger,
+        )
+        monkeypatch.setattr("prefect.flow_engine.RunMetrics", run_metrics)
+        monkeypatch.setattr(
+            "prefect.flow_engine.run_flow",
+            lambda flow, flow_run, error_logger: "run-result",
+        )
+        monkeypatch.setattr(
+            "prefect.flow_engine._drive_run_flow_result",
+            lambda flow, run_result: events.append(("drive", flow, run_result)),
+        )
+
+        _run_flow_from_runtime_entrypoint(flow_run.id, "package.flows:dog")
+
+        assert events == [
+            "configure",
+            ("metrics-enter", flow_run, loaded_flow),
+            ("drive", loaded_flow, "run-result"),
+            "metrics-exit",
+        ]
+
     async def test_load_flow_from_script_with_module_level_sync_compatible_call(
         self, prefect_client: PrefectClient, tmp_path
     ):
@@ -1985,10 +6412,19 @@ class TestConcurrencyRelease:
     async def test_timeout_concurrency_slot_released_sync(
         self, concurrency_limit_v2: ConcurrencyLimitV2, prefect_client: PrefectClient
     ):
-        @flow(timeout_seconds=0.5)
+        # Use a generous timeout so that the watcher thread does not fire
+        # before `run_context` reaches its `yield` while under heavy CI load
+        # (the heartbeat-thread setup happens inside the timeout scope and
+        # can take a non-trivial amount of time on contended runners).
+        @flow(timeout_seconds=2)
         def expensive_flow():
             with concurrency(concurrency_limit_v2.name):
-                time.sleep(1)
+                # Use a time-bounded busy loop instead of time.sleep()
+                # because sleep is a C-level call that cannot be interrupted
+                # by WatcherThreadCancelScope.
+                deadline = time.monotonic() + 30
+                while time.monotonic() < deadline:
+                    pass
 
         with pytest.raises(TimeoutError):
             expensive_flow()
@@ -2001,10 +6437,10 @@ class TestConcurrencyRelease:
     async def test_timeout_concurrency_slot_released_async(
         self, concurrency_limit_v2: ConcurrencyLimitV2, prefect_client: PrefectClient
     ):
-        @flow(timeout_seconds=0.5)
+        @flow(timeout_seconds=2)
         async def expensive_flow():
             async with aconcurrency(concurrency_limit_v2.name):
-                await asyncio.sleep(1)
+                await asyncio.sleep(10)
 
         with pytest.raises(TimeoutError):
             await expensive_flow()
@@ -2046,6 +6482,130 @@ class TestRunFlowInSubprocess:
         assert flow_run.state.is_completed()
         assert await flow_run.state.result() == 42
 
+    def test_uses_control_bootstrap_wrapper_before_deserializing_payload(
+        self,
+        engine_type: Literal["sync", "async"],
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        captured: dict[str, Any] = {}
+
+        @flow(name=f"control_bootstrap_wrapper_{uuid.uuid4()}")
+        def wrapper_target():
+            return None
+
+        class _FakeProcess:
+            def __init__(self, *, target: Any, args: tuple[Any, ...]) -> None:
+                captured["target"] = target
+                captured["args"] = args
+                self.exitcode = None
+
+            def start(self) -> None:
+                captured["started"] = True
+
+        class _FakeContext:
+            def Process(self, *, target: Any, args: tuple[Any, ...]) -> _FakeProcess:
+                return _FakeProcess(target=target, args=args)
+
+        monkeypatch.setattr(
+            "prefect.flow_engine.multiprocessing.get_context",
+            lambda method: _FakeContext(),
+        )
+
+        def fake_cloudpickle_wrapped_call(fn: Any, **kwargs: Any) -> MagicMock:
+            captured["wrapped_env"] = kwargs["env"]
+            captured["remove_env"] = kwargs["remove_env"]
+            return MagicMock(args=(b"payload",))
+
+        monkeypatch.setattr(
+            "prefect.flow_engine.cloudpickle_wrapped_call",
+            fake_cloudpickle_wrapped_call,
+        )
+        monkeypatch.setattr(
+            "prefect.flow_engine.get_current_settings",
+            lambda: MagicMock(to_environment_variables=MagicMock(return_value={})),
+        )
+        monkeypatch.setattr("prefect.flow_engine.os.environ", {})
+
+        process = run_flow_in_subprocess(
+            wrapper_target,
+            env={
+                "PREFECT__CONTROL_PORT": "4200",
+                "PREFECT__CONTROL_TOKEN": "deadbeef",
+                "UNRELATED": "value",
+            },
+        )
+
+        assert isinstance(process, _FakeProcess)
+        assert captured["started"] is True
+        assert captured["target"] is _run_serialized_call_with_control_bootstrap
+        assert captured["args"][1] == {
+            "PREFECT__CONTROL_PORT": "4200",
+            "PREFECT__CONTROL_TOKEN": "deadbeef",
+        }
+        assert captured["remove_env"] == set()
+        assert captured["wrapped_env"] == {
+            "PREFECT__ENABLE_CANCELLATION_AND_CRASHED_HOOKS": "false",
+            "UNRELATED": "value",
+        }
+
+    def test_run_flow_in_subprocess_marks_none_env_values_for_removal(
+        self,
+        engine_type: Literal["sync", "async"],
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        captured: dict[str, Any] = {}
+
+        @flow(name=f"clear_env_wrapper_{uuid.uuid4()}")
+        def wrapper_target():
+            return None
+
+        class _FakeProcess:
+            def __init__(self, *, target: Any, args: tuple[Any, ...]) -> None:
+                captured["target"] = target
+                captured["args"] = args
+                self.exitcode = None
+
+            def start(self) -> None:
+                captured["started"] = True
+
+        class _FakeContext:
+            def Process(self, *, target: Any, args: tuple[Any, ...]) -> _FakeProcess:
+                return _FakeProcess(target=target, args=args)
+
+        monkeypatch.setattr(
+            "prefect.flow_engine.multiprocessing.get_context",
+            lambda method: _FakeContext(),
+        )
+
+        def fake_cloudpickle_wrapped_call(fn: Any, **kwargs: Any) -> MagicMock:
+            captured["wrapped_env"] = kwargs["env"]
+            captured["remove_env"] = kwargs["remove_env"]
+            return MagicMock(args=(b"payload",))
+
+        monkeypatch.setattr(
+            "prefect.flow_engine.cloudpickle_wrapped_call",
+            fake_cloudpickle_wrapped_call,
+        )
+        monkeypatch.setattr(
+            "prefect.flow_engine.get_current_settings",
+            lambda: MagicMock(to_environment_variables=MagicMock(return_value={})),
+        )
+        monkeypatch.setattr(
+            "prefect.flow_engine.os.environ",
+            {"PREFECT__DEPLOYMENT_NAME": "stale-deployment"},
+        )
+
+        process = run_flow_in_subprocess(
+            wrapper_target,
+            env={"PREFECT__DEPLOYMENT_NAME": None},
+        )
+
+        assert isinstance(process, _FakeProcess)
+        assert captured["wrapped_env"] == {
+            "PREFECT__ENABLE_CANCELLATION_AND_CRASHED_HOOKS": "false"
+        }
+        assert captured["remove_env"] == {"PREFECT__DEPLOYMENT_NAME"}
+
     async def test_with_params(self, engine_type: Literal["sync", "async"]):
         if engine_type == "sync":
 
@@ -2084,7 +6644,7 @@ class TestRunFlowInSubprocess:
         process = run_flow_in_subprocess(foo)
 
         process.join()
-        assert process.exitcode == 1
+        assert process.exitcode == 0
 
         flow_run = await self.get_flow_run_for_flow(foo.name)
 
@@ -2310,7 +6870,7 @@ class TestRunFlowInSubprocess:
 
         process = run_flow_in_subprocess(foo)
         process.join()
-        assert process.exitcode == 1
+        assert process.exitcode == 0
 
         flow_run = await self.get_flow_run_for_flow(foo.name)
         assert flow_run.state.is_crashed()
@@ -2432,7 +6992,7 @@ class TestLeaseRenewal:
         run_flow(foo, flow_run)
 
         mock_maintain_concurrency_lease.assert_called_once_with(
-            ANY, 300, raise_on_lease_renewal_failure=True
+            ANY, 300, raise_on_lease_renewal_failure=True, flow_run_id=flow_run.id
         )
 
     async def test_lease_renewal_async(
@@ -2467,5 +7027,736 @@ class TestLeaseRenewal:
         await run_flow(foo, flow_run)
 
         mock_maintain_concurrency_lease.assert_called_once_with(
-            ANY, 300, raise_on_lease_renewal_failure=True
+            ANY, 300, raise_on_lease_renewal_failure=True, flow_run_id=flow_run.id
         )
+
+    @staticmethod
+    def _renewal_thread(lease_id: UUID) -> threading.Thread:
+        return next(
+            thread
+            for thread in threading.enumerate()
+            if thread.name == f"concurrency-lease-renewal-{lease_id}"
+        )
+
+    @pytest.fixture
+    def fast_lease_renewal(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # Renew every 30ms and retry without backoff so a renewal reaches the
+        # server after the terminal transition has released the lease
+        monkeypatch.setattr("prefect.concurrency._leases._RENEWAL_FRACTION", 0.0001)
+        monkeypatch.setattr(
+            "prefect.concurrency._leases.exponential_backoff_with_jitter",
+            lambda *args: 0.0,
+        )
+
+    async def _create_concurrency_limited_flow_run(
+        self, prefect_client: PrefectClient, flow_obj: Flow[Any, Any]
+    ) -> tuple[FlowRun, UUID]:
+        flow_id = await prefect_client.create_flow(flow_obj)
+        deployment_id = await prefect_client.create_deployment(
+            flow_id=flow_id,
+            name=f"test_lease_renewal_{uuid.uuid4()}",
+            concurrency_limit=1,
+        )
+        flow_run = await prefect_client.create_flow_run_from_deployment(deployment_id)
+        state = await propose_state(prefect_client, states.Pending(), flow_run.id)
+        lease_id = state.state_details.deployment_concurrency_lease_id
+        assert lease_id is not None
+        flow_run = await prefect_client.read_flow_run(flow_run.id)
+        return flow_run, lease_id
+
+    @pytest.mark.usefixtures("fast_lease_renewal")
+    async def test_lease_released_by_terminal_state_does_not_crash_sync(
+        self, prefect_client: PrefectClient, monkeypatch: pytest.MonkeyPatch
+    ):
+        @flow
+        def foo():
+            return 42
+
+        flow_run, lease_id = await self._create_concurrency_limited_flow_run(
+            prefect_client, foo
+        )
+
+        def propose_state_then_wait_for_renewal_failure(*args: Any, **kwargs: Any):
+            # The server applies the terminal state and releases the lease, but the
+            # engine does not process the response until renewal has given up
+            state = propose_state_sync(*args, **kwargs)
+            if state.is_final():
+                self._renewal_thread(lease_id).join(timeout=10)
+            return state
+
+        monkeypatch.setattr(
+            "prefect.flow_engine.propose_state_sync",
+            propose_state_then_wait_for_renewal_failure,
+        )
+
+        assert run_flow(foo, flow_run) == 42
+
+        flow_run = await prefect_client.read_flow_run(flow_run.id)
+        assert flow_run.state.is_completed()
+
+    @pytest.mark.usefixtures("fast_lease_renewal")
+    async def test_lease_released_by_terminal_state_does_not_crash_async(
+        self, prefect_client: PrefectClient, monkeypatch: pytest.MonkeyPatch
+    ):
+        @flow
+        async def foo():
+            return 42
+
+        flow_run, lease_id = await self._create_concurrency_limited_flow_run(
+            prefect_client, foo
+        )
+
+        async def propose_state_then_wait_for_renewal_failure(
+            *args: Any, **kwargs: Any
+        ):
+            # The server applies the terminal state and releases the lease, but the
+            # engine does not process the response until renewal has given up
+            state = await propose_state(*args, **kwargs)
+            if state.is_final():
+                await asyncio.to_thread(self._renewal_thread(lease_id).join, 10)
+                # Give a cancellation requested by the renewal thread a chance to
+                # be delivered before the engine records the terminal state
+                await asyncio.sleep(0.1)
+            return state
+
+        monkeypatch.setattr(
+            "prefect.flow_engine.propose_state",
+            propose_state_then_wait_for_renewal_failure,
+        )
+
+        assert await run_flow(foo, flow_run) == 42
+
+        flow_run = await prefect_client.read_flow_run(flow_run.id)
+        assert flow_run.state.is_completed()
+
+
+class TestFlowRunEngineHeartbeat:
+    """Tests for heartbeat integration in the flow run engine."""
+
+    def test_heartbeat_context_manager_used_during_flow_execution_sync(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Test that heartbeat context manager is used during sync flow execution."""
+        context_entered = []
+        context_exited = []
+
+        @contextmanager
+        def mock__send_heartbeats(engine, **kwargs):
+            context_entered.append(engine)
+            try:
+                yield
+            finally:
+                context_exited.append(engine)
+
+        monkeypatch.setattr(
+            "prefect.flow_engine._send_heartbeats", mock__send_heartbeats
+        )
+
+        # Set heartbeat_frequency to enable heartbeats
+        monkeypatch.setattr(
+            "prefect.flow_engine.get_current_settings",
+            lambda: MagicMock(flows=MagicMock(heartbeat_frequency=30)),
+        )
+
+        @flow
+        def my_flow():
+            return 42
+
+        result = my_flow()
+        assert result == 42
+
+        # Heartbeat context manager should have been entered and exited
+        assert len(context_entered) == 1
+        assert len(context_exited) == 1
+        assert isinstance(context_entered[0], FlowRunEngine)
+
+    async def test_heartbeat_context_manager_used_during_flow_execution_async(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Test that heartbeat context manager is used during async flow execution."""
+        context_entered = []
+        context_exited = []
+
+        @contextmanager
+        def mock__send_heartbeats(engine, **kwargs):
+            context_entered.append(engine)
+            try:
+                yield
+            finally:
+                context_exited.append(engine)
+
+        monkeypatch.setattr(
+            "prefect.flow_engine._send_heartbeats", mock__send_heartbeats
+        )
+
+        monkeypatch.setattr(
+            "prefect.flow_engine.get_current_settings",
+            lambda: MagicMock(flows=MagicMock(heartbeat_frequency=30)),
+        )
+
+        @flow
+        async def my_flow():
+            return 42
+
+        result = await my_flow()
+        assert result == 42
+
+        assert len(context_entered) == 1
+        assert len(context_exited) == 1
+        assert isinstance(context_entered[0], AsyncFlowRunEngine)
+
+    def test_heartbeat_not_emitted_when_frequency_is_none_sync(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Test that heartbeats are not emitted when frequency is None."""
+        emitted_events = []
+
+        def mock_emit_event(**kwargs):
+            if kwargs.get("event") == "prefect.flow-run.heartbeat":
+                emitted_events.append(kwargs)
+
+        monkeypatch.setattr("prefect.flow_engine.emit_event", mock_emit_event)
+
+        # Set heartbeat_frequency to None (disabled)
+        monkeypatch.setattr(
+            "prefect.flow_engine.get_current_settings",
+            lambda: MagicMock(flows=MagicMock(heartbeat_frequency=None)),
+        )
+
+        @flow
+        def my_flow():
+            return 42
+
+        result = my_flow()
+        assert result == 42
+
+        # No heartbeat events should have been emitted
+        assert len(emitted_events) == 0
+
+    async def test_heartbeat_not_emitted_when_frequency_is_none_async(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Test that heartbeats are not emitted when frequency is None."""
+        emitted_events = []
+
+        def mock_emit_event(**kwargs):
+            if kwargs.get("event") == "prefect.flow-run.heartbeat":
+                emitted_events.append(kwargs)
+
+        monkeypatch.setattr("prefect.flow_engine.emit_event", mock_emit_event)
+
+        # Set heartbeat_frequency to None (disabled)
+        monkeypatch.setattr(
+            "prefect.flow_engine.get_current_settings",
+            lambda: MagicMock(flows=MagicMock(heartbeat_frequency=None)),
+        )
+
+        @flow
+        async def my_flow():
+            return 42
+
+        result = await my_flow()
+        assert result == 42
+
+        assert len(emitted_events) == 0
+
+    def test_heartbeat_emits_event_sync(self, monkeypatch: pytest.MonkeyPatch):
+        """Test that heartbeat actually emits events for sync flows."""
+        emitted_events = []
+
+        def mock_emit_event(**kwargs):
+            emitted_events.append(kwargs)
+
+        monkeypatch.setattr("prefect.flow_engine.emit_event", mock_emit_event)
+
+        @flow
+        def my_flow():
+            return 42
+
+        engine = FlowRunEngine(flow=my_flow)
+
+        with engine.initialize_run():
+            # Manually call emit to test the method directly
+            engine._emit_flow_run_heartbeat()
+
+        assert len(emitted_events) == 1
+        assert emitted_events[0]["event"] == "prefect.flow-run.heartbeat"
+        assert (
+            "prefect.flow-run" in emitted_events[0]["resource"]["prefect.resource.id"]
+        )
+
+    async def test_heartbeat_emits_event_async(self, monkeypatch: pytest.MonkeyPatch):
+        """Test that heartbeat actually emits events for async flows."""
+        emitted_events = []
+
+        def mock_emit_event(**kwargs):
+            emitted_events.append(kwargs)
+
+        monkeypatch.setattr("prefect.flow_engine.emit_event", mock_emit_event)
+
+        @flow
+        async def my_flow():
+            return 42
+
+        engine = AsyncFlowRunEngine(flow=my_flow)
+
+        async with engine.initialize_run():
+            engine._emit_flow_run_heartbeat()
+
+        assert len(emitted_events) == 1
+        assert emitted_events[0]["event"] == "prefect.flow-run.heartbeat"
+        assert (
+            "prefect.flow-run" in emitted_events[0]["resource"]["prefect.resource.id"]
+        )
+
+    def test_heartbeat_cleanup_on_exception_sync(self, monkeypatch: pytest.MonkeyPatch):
+        """Test that heartbeat context manager cleans up even when an exception occurs."""
+        context_entered = []
+        context_exited = []
+
+        @contextmanager
+        def mock__send_heartbeats(engine, **kwargs):
+            context_entered.append(engine)
+            try:
+                yield
+            finally:
+                context_exited.append(engine)
+
+        monkeypatch.setattr(
+            "prefect.flow_engine._send_heartbeats", mock__send_heartbeats
+        )
+
+        monkeypatch.setattr(
+            "prefect.flow_engine.get_current_settings",
+            lambda: MagicMock(flows=MagicMock(heartbeat_frequency=30)),
+        )
+
+        @flow
+        def my_flow():
+            raise ValueError("test error")
+
+        with pytest.raises(ValueError, match="test error"):
+            my_flow()
+
+        # Heartbeat context manager should have been entered and exited (cleanup)
+        assert len(context_entered) == 1
+        assert len(context_exited) == 1
+
+    async def test_heartbeat_cleanup_on_exception_async(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Test that heartbeat context manager cleans up even when an exception occurs."""
+        context_entered = []
+        context_exited = []
+
+        @contextmanager
+        def mock__send_heartbeats(engine, **kwargs):
+            context_entered.append(engine)
+            try:
+                yield
+            finally:
+                context_exited.append(engine)
+
+        monkeypatch.setattr(
+            "prefect.flow_engine._send_heartbeats", mock__send_heartbeats
+        )
+
+        monkeypatch.setattr(
+            "prefect.flow_engine.get_current_settings",
+            lambda: MagicMock(flows=MagicMock(heartbeat_frequency=30)),
+        )
+
+        @flow
+        async def my_flow():
+            raise ValueError("test error")
+
+        with pytest.raises(ValueError, match="test error"):
+            await my_flow()
+
+        assert len(context_entered) == 1
+        assert len(context_exited) == 1
+
+    def test_heartbeat_includes_flow_related_resource(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Test that heartbeat event includes flow as related resource."""
+        emitted_events = []
+
+        def mock_emit_event(**kwargs):
+            emitted_events.append(kwargs)
+
+        monkeypatch.setattr("prefect.flow_engine.emit_event", mock_emit_event)
+
+        @flow
+        def my_flow():
+            return 42
+
+        engine = FlowRunEngine(flow=my_flow)
+
+        with engine.initialize_run():
+            engine._emit_flow_run_heartbeat()
+
+        assert len(emitted_events) == 1
+        related = emitted_events[0]["related"]
+        flow_related = [r for r in related if r.get("prefect.resource.role") == "flow"]
+        assert len(flow_related) == 1
+        assert flow_related[0]["prefect.resource.name"] == "my-flow"
+
+    async def test_heartbeat_includes_deployment_related_resource(
+        self, monkeypatch: pytest.MonkeyPatch, prefect_client: PrefectClient
+    ):
+        """Test that heartbeat event includes deployment as related resource when present."""
+        emitted_events = []
+
+        def mock_emit_event(**kwargs):
+            emitted_events.append(kwargs)
+
+        monkeypatch.setattr("prefect.flow_engine.emit_event", mock_emit_event)
+
+        @flow
+        async def my_flow():
+            return 42
+
+        # Create a flow run with a deployment
+        flow_id = await prefect_client.create_flow(my_flow)
+        deployment_id = await prefect_client.create_deployment(
+            flow_id=flow_id,
+            name="test-deployment",
+        )
+        flow_run = await prefect_client.create_flow_run_from_deployment(deployment_id)
+
+        engine = AsyncFlowRunEngine(flow=my_flow, flow_run=flow_run)
+
+        async with engine.initialize_run():
+            engine._emit_flow_run_heartbeat()
+
+        assert len(emitted_events) == 1
+        related = emitted_events[0]["related"]
+        deployment_related = [
+            r for r in related if r.get("prefect.resource.role") == "deployment"
+        ]
+        assert len(deployment_related) == 1
+        assert (
+            f"prefect.deployment.{deployment_id}"
+            in deployment_related[0]["prefect.resource.id"]
+        )
+
+    def test_no_heartbeat_after_terminal_state_sync(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """
+        Regression test for https://github.com/PrefectHQ/prefect/issues/19598
+
+        Verifies that the heartbeat context manager checks flow state before
+        emitting heartbeats and stops if the state is terminal. This prevents
+        the race condition where heartbeats could be emitted after a flow run
+        completes, incorrectly triggering zombie flow detection automations.
+        """
+        heartbeat_state_checks = []
+
+        # Track the original _send_heartbeats to wrap it
+        original__send_heartbeats = _send_heartbeats
+
+        @contextmanager
+        def tracking__send_heartbeats(engine, **kwargs):
+            # Record state when entering context
+            heartbeat_state_checks.append(
+                ("enter", engine.flow_run.state.type if engine.flow_run else None)
+            )
+            with original__send_heartbeats(engine):
+                yield
+            # Record state when exiting context
+            heartbeat_state_checks.append(
+                ("exit", engine.flow_run.state.type if engine.flow_run else None)
+            )
+
+        monkeypatch.setattr(
+            "prefect.flow_engine._send_heartbeats", tracking__send_heartbeats
+        )
+
+        monkeypatch.setattr(
+            "prefect.flow_engine.get_current_settings",
+            lambda: MagicMock(flows=MagicMock(heartbeat_frequency=30)),
+        )
+
+        @flow
+        def my_flow():
+            return 42
+
+        result = my_flow()
+        assert result == 42
+
+        # Context manager should have been entered and exited
+        assert len(heartbeat_state_checks) >= 2
+        # The context manager should exit when the flow completes
+        exit_states = [s for action, s in heartbeat_state_checks if action == "exit"]
+        assert any(
+            state_type in (StateType.COMPLETED, StateType.FAILED, StateType.CANCELLED)
+            for state_type in exit_states
+            if state_type is not None
+        )
+
+    async def test_no_heartbeat_after_terminal_state_async(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """
+        Regression test for https://github.com/PrefectHQ/prefect/issues/19598
+
+        Async version: Verifies that the heartbeat context manager checks flow
+        state before emitting heartbeats and stops if the state is terminal.
+        """
+        heartbeat_state_checks = []
+
+        # Track the original _send_heartbeats to wrap it
+        original__send_heartbeats = _send_heartbeats
+
+        @contextmanager
+        def tracking__send_heartbeats(engine, **kwargs):
+            # Record state when entering context
+            heartbeat_state_checks.append(
+                ("enter", engine.flow_run.state.type if engine.flow_run else None)
+            )
+            with original__send_heartbeats(engine):
+                yield
+            # Record state when exiting context
+            heartbeat_state_checks.append(
+                ("exit", engine.flow_run.state.type if engine.flow_run else None)
+            )
+
+        monkeypatch.setattr(
+            "prefect.flow_engine._send_heartbeats", tracking__send_heartbeats
+        )
+
+        monkeypatch.setattr(
+            "prefect.flow_engine.get_current_settings",
+            lambda: MagicMock(flows=MagicMock(heartbeat_frequency=30)),
+        )
+
+        @flow
+        async def my_flow():
+            return 42
+
+        result = await my_flow()
+        assert result == 42
+
+        assert len(heartbeat_state_checks) >= 2
+        exit_states = [s for action, s in heartbeat_state_checks if action == "exit"]
+        assert any(
+            state_type in (StateType.COMPLETED, StateType.FAILED, StateType.CANCELLED)
+            for state_type in exit_states
+            if state_type is not None
+        )
+
+    @pytest.mark.parametrize("low_value", [1, 5, 10, 29])
+    def test_heartbeat_seconds_property_clamps_low_values(
+        self, monkeypatch: pytest.MonkeyPatch, low_value: int
+    ):
+        """Test that the heartbeat_seconds property clamps values below the minimum."""
+        monkeypatch.setattr(
+            "prefect.flow_engine.get_current_settings",
+            lambda: MagicMock(flows=MagicMock(heartbeat_frequency=low_value)),
+        )
+
+        engine = FlowRunEngine(flow=flow(lambda: None))
+        assert engine.heartbeat_seconds == MINIMUM_HEARTBEAT_INTERVAL
+
+    def test_heartbeat_seconds_property_allows_values_at_or_above_minimum(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Test that values at or above the minimum are not clamped."""
+        monkeypatch.setattr(
+            "prefect.flow_engine.get_current_settings",
+            lambda: MagicMock(flows=MagicMock(heartbeat_frequency=60)),
+        )
+
+        engine = FlowRunEngine(flow=flow(lambda: None))
+        assert engine.heartbeat_seconds == 60
+
+    def test_heartbeat_seconds_property_returns_none_when_disabled(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Test that None is returned when heartbeat is disabled."""
+        monkeypatch.setattr(
+            "prefect.flow_engine.get_current_settings",
+            lambda: MagicMock(flows=MagicMock(heartbeat_frequency=None)),
+        )
+
+        engine = FlowRunEngine(flow=flow(lambda: None))
+        assert engine.heartbeat_seconds is None
+
+    def test__send_heartbeats_clamps_low_values(self, monkeypatch: pytest.MonkeyPatch):
+        """Test that _send_heartbeats clamps heartbeat_seconds below the minimum."""
+        monkeypatch.setattr(
+            "prefect.flow_engine.get_current_settings",
+            lambda: MagicMock(flows=MagicMock(heartbeat_frequency=5)),
+        )
+
+        engine = FlowRunEngine(flow=flow(lambda: None))
+
+        with (
+            mock.patch("prefect.flow_engine.threading.Event") as mock_event,
+            mock.patch("prefect.flow_engine.threading.Thread"),
+        ):
+            mock_event.return_value.is_set.return_value = False
+            with _send_heartbeats(engine):
+                pass
+
+        # The heartbeat_seconds used in the function should be clamped
+        assert engine.heartbeat_seconds == MINIMUM_HEARTBEAT_INTERVAL
+
+    def test_build_heartbeat_event_template(self, monkeypatch: pytest.MonkeyPatch):
+        """Test that _build_heartbeat_event_template returns correct resource/related."""
+        emitted_events: list[dict[str, object]] = []
+
+        def mock_emit_event(**kwargs: object) -> None:
+            emitted_events.append(kwargs)
+
+        monkeypatch.setattr("prefect.flow_engine.emit_event", mock_emit_event)
+
+        @flow
+        def my_flow():
+            return 42
+
+        engine = FlowRunEngine(flow=my_flow)
+
+        with engine.initialize_run():
+            resource, related = engine._build_heartbeat_event_template()
+
+            assert "prefect.flow-run" in resource["prefect.resource.id"]
+            assert resource["prefect.resource.name"] == engine.flow_run.name or ""
+
+            flow_related = [
+                r for r in related if r.get("prefect.resource.role") == "flow"
+            ]
+            assert len(flow_related) == 1
+            assert flow_related[0]["prefect.resource.name"] == "my-flow"
+
+    def test_async_heartbeats_fire_when_event_loop_blocked(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Heartbeats use a daemon thread, so they fire even when the event loop is blocked.
+
+        This is the core fix for issue #20887: CPU-bound async flows previously
+        starved the asyncio-based heartbeat task.
+        """
+        heartbeat_count = 0
+
+        def mock_emit_event(**kwargs: object) -> None:
+            nonlocal heartbeat_count
+            if kwargs.get("event") == "prefect.flow-run.heartbeat":
+                heartbeat_count += 1
+
+        monkeypatch.setattr("prefect.flow_engine.emit_event", mock_emit_event)
+        monkeypatch.setattr(
+            "prefect.flow_engine.get_current_settings",
+            lambda: MagicMock(flows=MagicMock(heartbeat_frequency=30)),
+        )
+
+        engine = FlowRunEngine(flow=flow(lambda: None))
+
+        with engine.initialize_run():
+            with _send_heartbeats(engine):
+                # Block the current thread for 3 seconds — simulates a
+                # CPU-bound task that would starve an asyncio heartbeat task.
+                # The daemon thread should still emit at least one heartbeat.
+                time.sleep(3)
+
+        assert heartbeat_count >= 1
+
+
+@dataclass
+class _HeartbeatSpy:
+    events: list[Event] = field(default_factory=list)
+    emitted: threading.Event = field(default_factory=threading.Event)
+
+
+class TestHeartbeatsAroundTerminalState:
+    """Regression tests for https://github.com/PrefectHQ/prefect/issues/21932
+
+    The server timestamps a terminal state when it accepts it, and the engine
+    records that state only when the response arrives.  A heartbeat emitted
+    in between occurs after the terminal state, and a proactive trigger with
+    `after: prefect.flow-run.heartbeat` then opens a window that no later
+    event closes, so it fires on a run that completed normally.
+    """
+
+    @pytest.fixture
+    def heartbeats(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        asserting_events_worker: EventsWorker,
+    ) -> _HeartbeatSpy:
+        """Emit a heartbeat every 50 milliseconds and record each one."""
+        monkeypatch.setattr(flow_engine_module, "MINIMUM_HEARTBEAT_INTERVAL", 0.05)
+        monkeypatch.setattr(BaseFlowRunEngine, "heartbeat_seconds", 0.05)
+
+        spy = _HeartbeatSpy()
+        real_emit_event = flow_engine_module.emit_event
+
+        def recording_emit_event(**kwargs: Any) -> Event | None:
+            event = real_emit_event(**kwargs)
+            if event is not None and event.event == "prefect.flow-run.heartbeat":
+                spy.events.append(event)
+                spy.emitted.set()
+            return event
+
+        monkeypatch.setattr(flow_engine_module, "emit_event", recording_emit_event)
+        return spy
+
+    @pytest.fixture
+    def slow_terminal_state_responses(
+        self, monkeypatch: pytest.MonkeyPatch, heartbeats: _HeartbeatSpy
+    ) -> None:
+        """After the server accepts a terminal state, hold its response until the
+        heartbeat thread emits, or for five heartbeat intervals if it doesn't."""
+
+        def propose_with_slow_response(*args: Any, **kwargs: Any) -> State:
+            state = propose_state_sync(*args, **kwargs)
+            if state.is_final():
+                heartbeats.emitted.clear()
+                heartbeats.emitted.wait(timeout=0.25)
+            return state
+
+        async def apropose_with_slow_response(*args: Any, **kwargs: Any) -> State:
+            state = await propose_state(*args, **kwargs)
+            if state.is_final():
+                heartbeats.emitted.clear()
+                await asyncio.to_thread(heartbeats.emitted.wait, 0.25)
+            return state
+
+        monkeypatch.setattr(
+            flow_engine_module, "propose_state_sync", propose_with_slow_response
+        )
+        monkeypatch.setattr(
+            flow_engine_module, "propose_state", apropose_with_slow_response
+        )
+
+    def test_no_heartbeat_occurs_after_terminal_state_sync(
+        self, heartbeats: _HeartbeatSpy, slow_terminal_state_responses: None
+    ):
+        @flow
+        def my_flow() -> int:
+            heartbeats.emitted.wait(timeout=5)
+            return 42
+
+        state = my_flow(return_state=True)
+
+        assert state.is_completed()
+        occurred = [heartbeat.occurred for heartbeat in heartbeats.events]
+        assert occurred
+        assert max(occurred) < state.timestamp
+
+    async def test_no_heartbeat_occurs_after_terminal_state_async(
+        self, heartbeats: _HeartbeatSpy, slow_terminal_state_responses: None
+    ):
+        @flow
+        async def my_flow() -> int:
+            await asyncio.to_thread(heartbeats.emitted.wait, 5)
+            return 42
+
+        state = await my_flow(return_state=True)
+
+        assert state.is_completed()
+        occurred = [heartbeat.occurred for heartbeat in heartbeats.events]
+        assert occurred
+        assert max(occurred) < state.timestamp

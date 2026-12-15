@@ -16,13 +16,12 @@ prefect worker start --pool 'my-vertex-pool'
 
 ## Configuration
 Read more about configuring work pools
-[here](https://docs.prefect.io/3.0/deploy/infrastructure-concepts/work-pools).
+[here](https://www.prefect.io/docs/v3/concepts/work-pools).
 """
 
 import asyncio
 import datetime
 import re
-import shlex
 import time
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 from uuid import uuid4
@@ -32,7 +31,9 @@ from jsonpatch import JsonPatch
 from pydantic import Field, field_validator
 from slugify import slugify
 
+from prefect.exceptions import InfrastructureNotFound
 from prefect.logging.loggers import PrefectLogAdapter
+from prefect.utilities.processutils import command_from_string
 from prefect.workers.base import (
     BaseJobConfiguration,
     BaseVariables,
@@ -62,6 +63,8 @@ except ModuleNotFoundError:
 _DISALLOWED_GCP_LABEL_CHARACTERS = re.compile(r"[^-a-zA-Z0-9_]+")
 
 if TYPE_CHECKING:
+    from uuid import UUID
+
     from prefect.client.schemas.objects import Flow, FlowRun, WorkPool
     from prefect.client.schemas.responses import DeploymentResponse
 
@@ -323,8 +326,11 @@ class VertexAIWorkerJobConfiguration(BaseJobConfiguration):
         flow: Optional["Flow"] = None,
         work_pool: Optional["WorkPool"] = None,
         worker_name: Optional[str] = None,
+        worker_id: Optional["UUID"] = None,
     ):
-        super().prepare_for_flow_run(flow_run, deployment, flow, work_pool, worker_name)
+        super().prepare_for_flow_run(
+            flow_run, deployment, flow, work_pool, worker_name, worker_id=worker_id
+        )
 
         self._inject_formatted_env_vars()
         self._inject_formatted_command()
@@ -349,11 +355,11 @@ class VertexAIWorkerJobConfiguration(BaseJobConfiguration):
 
         existing_command = worker_pool_specs[0]["container_spec"].get("command")
         if existing_command is None:
-            worker_pool_specs[0]["container_spec"]["command"] = shlex.split(
+            worker_pool_specs[0]["container_spec"]["command"] = command_from_string(
                 self._base_flow_run_command()
             )
         elif isinstance(existing_command, str):
-            worker_pool_specs[0]["container_spec"]["command"] = shlex.split(
+            worker_pool_specs[0]["container_spec"]["command"] = command_from_string(
                 existing_command
             )
 
@@ -413,8 +419,8 @@ class VertexAIWorker(
         "a Google Cloud Platform account."
     )
     _display_name = "Google Vertex AI"
-    _documentation_url = "https://docs.prefect.io/integrations/prefect-gcp"  # noqa
-    _logo_url = "https://cdn.sanity.io/images/3ugk85nk/production/10424e311932e31c477ac2b9ef3d53cefbaad708-250x250.png"  # noqa
+    _documentation_url = "https://www.prefect.io/docs/integrations/prefect-gcp"  # noqa
+    _logo_url = "https://raw.githubusercontent.com/PrefectHQ/prefect/420d0d6a78bb6df1fc18bcf188fdad43c1d22ea9/assets/block-logos/googlecloud.png"  # noqa
 
     async def _initiate_run(
         self,
@@ -509,9 +515,9 @@ class VertexAIWorker(
         error_msg = final_job_run.error.message
 
         # Vertex will include an error message upon valid
-        # flow cancellations, so we'll avoid raising an error in that case
+        # flow cancellations, so we'll avoid logging an error in that case
         if error_msg and "CANCELED" not in error_msg:
-            raise RuntimeError(error_msg)
+            logger.error(f"Vertex AI job {job_name} failed: {error_msg}")
 
         status_code = 0 if final_job_run.state == JobState.JOB_STATE_SUCCEEDED else 1
 
@@ -651,7 +657,7 @@ class VertexAIWorker(
             if timeout is not None and elapsed_time > timeout:
                 raise RuntimeError(
                     f"Timed out after {elapsed_time}s while watching job for states "
-                    "{until_states!r}"
+                    f"{until_states!r}"
                 )
             await asyncio.sleep(configuration.job_watch_poll_interval)
 
@@ -683,3 +689,44 @@ class VertexAIWorker(
                 regex_pattern=_DISALLOWED_GCP_LABEL_CHARACTERS,
             )
         return compatible_labels
+
+    async def kill_infrastructure(
+        self,
+        infrastructure_pid: str,
+        configuration: VertexAIWorkerJobConfiguration,
+        grace_seconds: int = 30,
+    ) -> None:
+        """
+        Kill a Vertex AI Custom Job by cancelling it.
+
+        Args:
+            infrastructure_pid: The full job name
+                (e.g., "projects/123/locations/us-central1/customJobs/456").
+            configuration: The job configuration used to connect to GCP.
+            grace_seconds: Not used for Vertex AI (GCP handles graceful shutdown).
+
+        Raises:
+            InfrastructureNotFound: If the job doesn't exist.
+        """
+        full_job_name = infrastructure_pid
+
+        client_options = ClientOptions(
+            api_endpoint=f"{configuration.region}-aiplatform.googleapis.com"
+        )
+        job_service_async_client = (
+            configuration.credentials.get_job_service_async_client(
+                client_options=client_options
+            )
+        )
+
+        try:
+            await job_service_async_client.cancel_custom_job(name=full_job_name)
+            self._logger.info(f"Cancelled Vertex AI job {full_job_name!r}")
+        except Exception as exc:
+            # Handle NotFound errors from the GCP API
+            error_str = str(exc)
+            if "404" in error_str or "not found" in error_str.lower():
+                raise InfrastructureNotFound(
+                    f"Vertex AI job {full_job_name!r} not found"
+                )
+            raise

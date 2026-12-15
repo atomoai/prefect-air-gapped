@@ -7,6 +7,8 @@ export const FLOW_RUN_STATES = [
 	"AwaitingRetry",
 	"AwaitingConcurrencySlot",
 	"Pending",
+	"Submitting",
+	"InfrastructurePending",
 	"Paused",
 	"Suspended",
 	"Running",
@@ -23,6 +25,7 @@ export type FlowRunState = (typeof FLOW_RUN_STATES)[number];
 export const FLOW_RUN_STATES_NO_SCHEDULED = FLOW_RUN_STATES.filter(
 	(flowStateFilter) => flowStateFilter !== "Scheduled",
 );
+
 export const FLOW_RUN_STATES_MAP = {
 	Scheduled: "SCHEDULED",
 	Late: "SCHEDULED",
@@ -30,6 +33,8 @@ export const FLOW_RUN_STATES_MAP = {
 	AwaitingRetry: "SCHEDULED",
 	AwaitingConcurrencySlot: "SCHEDULED",
 	Pending: "PENDING",
+	Submitting: "PENDING",
+	InfrastructurePending: "PENDING",
 	Paused: "PAUSED",
 	Suspended: "PAUSED",
 	Running: "RUNNING",

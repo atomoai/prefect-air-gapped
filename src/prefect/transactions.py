@@ -24,6 +24,7 @@ import anyio.to_thread
 from pydantic import Field, PrivateAttr
 from typing_extensions import Self
 
+from prefect._internal.engine import get_hook_name
 from prefect.context import ContextModel
 from prefect.exceptions import (
     ConfigurationError,
@@ -37,7 +38,6 @@ from prefect.results import (
     ResultStore,
     get_result_store,
 )
-from prefect.utilities._engine import get_hook_name
 from prefect.utilities.annotations import NotSet
 from prefect.utilities.asyncutils import run_coro_as_sync
 from prefect.utilities.collections import AutoEnum
@@ -351,6 +351,10 @@ class Transaction(BaseTransaction):
                 else:
                     child.commit()
 
+                if not child.is_committed():
+                    self.rollback()
+                    return False
+
             for hook in self.on_commit_hooks:
                 self.run_hook(hook, "commit")
 
@@ -510,6 +514,10 @@ class AsyncTransaction(BaseTransaction):
                     await child.commit()
                 else:
                     child.commit()
+
+                if not child.is_committed():
+                    await self.rollback()
+                    return False
 
             for hook in self.on_commit_hooks:
                 await self.run_hook(hook, "commit")

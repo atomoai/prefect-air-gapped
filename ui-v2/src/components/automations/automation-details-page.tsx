@@ -9,6 +9,7 @@ import {
 	BreadcrumbSeparator,
 } from "@/components/ui/breadcrumb";
 import { DeleteConfirmationDialog } from "@/components/ui/delete-confirmation-dialog";
+import { usePageTitle } from "@/hooks/use-page-title";
 import {
 	AutomationActions,
 	AutomationDescription,
@@ -25,19 +26,20 @@ type AutomationsDetailsPageProps = {
 export const AutomationDetailsPage = ({ id }: AutomationsDetailsPageProps) => {
 	const [dialogState, confirmDelete] = useDeleteAutomationConfirmationDialog();
 	const { data } = useSuspenseQuery(buildGetAutomationQuery(id));
+	usePageTitle(`Automation: ${data.name}`);
 
 	const handleDelete = () => confirmDelete(data, { shouldNavigate: true });
 
 	return (
 		<>
-			<div className="flex flex-col gap-6">
-				<div className="flex items-center justify-between">
+			<div className="flex flex-col gap-4">
+				<header className="flex items-center justify-between">
 					<NavHeader automation={data} />
 					<div className="flex items-center gap-2">
 						<AutomationEnableToggle automation={data} />
 						<AutomationsActionsMenu id={data.id} onDelete={handleDelete} />
 					</div>
-				</div>
+				</header>
 				<div className="flex flex-col gap-4">
 					<AutomationDescription automation={data} />
 					<AutomationTrigger automation={data} />

@@ -4,6 +4,7 @@ Intended for internal use by the Prefect REST API.
 """
 
 from typing import TYPE_CHECKING, Generator, Optional, Sequence, Tuple
+from uuid import UUID
 
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -37,6 +38,22 @@ def split_logs_into_batches(
         yield batch
 
 
+def _sanitize_log_strings(log: LogCreate) -> LogCreate:
+    """Strip null bytes from log string fields.
+
+    PostgreSQL rejects strings containing null bytes (0x00) with
+    `CharacterNotInRepertoireError`.  Rather than letting the INSERT
+    fail, we replace them here so the rest of the log record is preserved.
+    """
+    sanitized_message = log.message.replace("\x00", "")
+    sanitized_name = log.name.replace("\x00", "")
+    if sanitized_message != log.message or sanitized_name != log.name:
+        return log.model_copy(
+            update={"message": sanitized_message, "name": sanitized_name}
+        )
+    return log
+
+
 @db_injector
 async def create_logs(
     db: PrefectDBInterface, session: AsyncSession, logs: Sequence[LogCreate]
@@ -52,6 +69,7 @@ async def create_logs(
         None
     """
     try:
+        logs = [_sanitize_log_strings(log) for log in logs]
         full_logs = [schemas.core.Log(**log.model_dump()) for log in logs]
         await session.execute(
             db.queries.insert(db.Log).values(
@@ -100,6 +118,26 @@ async def read_logs(
 
     result = await session.execute(query)
     return result.scalars().unique().all()
+
+
+@db_injector
+async def read_flow_run_logs_with_worker_names(
+    db: PrefectDBInterface,
+    session: AsyncSession,
+    flow_run_id: UUID,
+    offset: int,
+    limit: int,
+) -> list[tuple[orm_models.Log, str | None]]:
+    """Read one page of flow run logs with any matching worker names."""
+    query = (
+        select(db.Log, db.Worker.name)
+        .outerjoin(db.Worker, db.Log.worker_id == db.Worker.id)
+        .where(db.Log.flow_run_id == flow_run_id)
+        .order_by(db.Log.timestamp, db.Log.id)
+        .offset(offset)
+        .limit(limit)
+    )
+    return [(log, worker_name) for log, worker_name in await session.execute(query)]
 
 
 @db_injector

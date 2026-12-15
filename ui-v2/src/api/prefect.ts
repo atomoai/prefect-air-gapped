@@ -12,7 +12,7 @@ export interface paths {
             cookie?: never;
         };
         /** Health Check */
-        get: operations["health_check_health_get"];
+        get: operations["health_check"];
         put?: never;
         post?: never;
         delete?: never;
@@ -29,7 +29,7 @@ export interface paths {
             cookie?: never;
         };
         /** Server Version */
-        get: operations["server_version_version_get"];
+        get: operations["server_version"];
         put?: never;
         post?: never;
         delete?: never;
@@ -49,12 +49,12 @@ export interface paths {
         put?: never;
         /**
          * Create Flow
-         * @description Gracefully creates a new flow from the provided schema. If a flow with the
+         * @description Creates a new flow from the provided schema. If a flow with the
          *     same name already exists, the existing flow is returned.
          *
-         *     For more information, see https://docs.prefect.io/v3/concepts/flows.
+         *     For more information, see https://www.prefect.io/docs/v3/concepts/flows.
          */
-        post: operations["create_flow_flows__post"];
+        post: operations["create_flow"];
         delete?: never;
         options?: never;
         head?: never;
@@ -72,21 +72,21 @@ export interface paths {
          * Read Flow
          * @description Get a flow by id.
          */
-        get: operations["read_flow_flows__id__get"];
+        get: operations["read_flow"];
         put?: never;
         post?: never;
         /**
          * Delete Flow
          * @description Delete a flow by id.
          */
-        delete: operations["delete_flow_flows__id__delete"];
+        delete: operations["delete_flow"];
         options?: never;
         head?: never;
         /**
          * Update Flow
          * @description Updates a flow.
          */
-        patch: operations["update_flow_flows__id__patch"];
+        patch: operations["update_flow"];
         trace?: never;
     };
     "/flows/count": {
@@ -102,7 +102,7 @@ export interface paths {
          * Count Flows
          * @description Count flows.
          */
-        post: operations["count_flows_flows_count_post"];
+        post: operations["count_flows"];
         delete?: never;
         options?: never;
         head?: never;
@@ -120,7 +120,7 @@ export interface paths {
          * Read Flow By Name
          * @description Get a flow by name.
          */
-        get: operations["read_flow_by_name_flows_name__name__get"];
+        get: operations["read_flow_by_name"];
         put?: never;
         post?: never;
         delete?: never;
@@ -142,7 +142,31 @@ export interface paths {
          * Read Flows
          * @description Query for flows.
          */
-        post: operations["read_flows_flows_filter_post"];
+        post: operations["read_flows"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/flows/bulk_delete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Bulk Delete Flows
+         * @description Bulk delete flows matching the specified filter criteria.
+         *
+         *     This also deletes all associated deployments.
+         *
+         *     Returns the IDs of flows that were deleted.
+         */
+        post: operations["bulk_delete_flows"];
         delete?: never;
         options?: never;
         head?: never;
@@ -162,7 +186,7 @@ export interface paths {
          * Paginate Flows
          * @description Pagination query for flows.
          */
-        post: operations["paginate_flows_flows_paginate_post"];
+        post: operations["paginate_flows"];
         delete?: never;
         options?: never;
         head?: never;
@@ -185,9 +209,9 @@ export interface paths {
          *
          *     If no state is provided, the flow run will be created in a PENDING state.
          *
-         *     For more information, see https://docs.prefect.io/v3/concepts/flows.
+         *     For more information, see https://www.prefect.io/docs/v3/concepts/flows.
          */
-        post: operations["create_flow_run_flow_runs__post"];
+        post: operations["create_flow_run"];
         delete?: never;
         options?: never;
         head?: never;
@@ -205,21 +229,21 @@ export interface paths {
          * Read Flow Run
          * @description Get a flow run by id.
          */
-        get: operations["read_flow_run_flow_runs__id__get"];
+        get: operations["read_flow_run"];
         put?: never;
         post?: never;
         /**
          * Delete Flow Run
          * @description Delete a flow run by id.
          */
-        delete: operations["delete_flow_run_flow_runs__id__delete"];
+        delete: operations["delete_flow_run"];
         options?: never;
         head?: never;
         /**
          * Update Flow Run
          * @description Updates a flow run.
          */
-        patch: operations["update_flow_run_flow_runs__id__patch"];
+        patch: operations["update_flow_run"];
         trace?: never;
     };
     "/flow_runs/count": {
@@ -235,7 +259,7 @@ export interface paths {
          * Count Flow Runs
          * @description Query for flow runs.
          */
-        post: operations["count_flow_runs_flow_runs_count_post"];
+        post: operations["count_flow_runs"];
         delete?: never;
         options?: never;
         head?: never;
@@ -255,7 +279,7 @@ export interface paths {
          * Average Flow Run Lateness
          * @description Query for average flow-run lateness in seconds.
          */
-        post: operations["average_flow_run_lateness_flow_runs_lateness_post"];
+        post: operations["average_flow_run_lateness"];
         delete?: never;
         options?: never;
         head?: never;
@@ -275,7 +299,7 @@ export interface paths {
          * Flow Run History
          * @description Query for flow run history data across a given range and interval.
          */
-        post: operations["flow_run_history_flow_runs_history_post"];
+        post: operations["flow_run_history"];
         delete?: never;
         options?: never;
         head?: never;
@@ -293,7 +317,7 @@ export interface paths {
          * Read Flow Run Graph V1
          * @description Get a task run dependency map for a given flow run.
          */
-        get: operations["read_flow_run_graph_v1_flow_runs__id__graph_get"];
+        get: operations["read_flow_run_graph_v1"];
         put?: never;
         post?: never;
         delete?: never;
@@ -313,7 +337,7 @@ export interface paths {
          * Read Flow Run Graph V2
          * @description Get a graph of the tasks and subflow runs for the given flow run
          */
-        get: operations["read_flow_run_graph_v2_flow_runs__id__graph_v2_get"];
+        get: operations["read_flow_run_graph_v2"];
         put?: never;
         post?: never;
         delete?: never;
@@ -335,7 +359,7 @@ export interface paths {
          * Resume Flow Run
          * @description Resume a paused flow run.
          */
-        post: operations["resume_flow_run_flow_runs__id__resume_post"];
+        post: operations["resume_flow_run"];
         delete?: never;
         options?: never;
         head?: never;
@@ -355,7 +379,51 @@ export interface paths {
          * Read Flow Runs
          * @description Query for flow runs.
          */
-        post: operations["read_flow_runs_flow_runs_filter_post"];
+        post: operations["read_flow_runs"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/flow_runs/bulk_delete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Bulk Delete Flow Runs
+         * @description Bulk delete flow runs matching the specified filter criteria.
+         *
+         *     Returns the IDs of flow runs that were deleted.
+         */
+        post: operations["bulk_delete_flow_runs"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/flow_runs/bulk_set_state": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Bulk Set Flow Run State
+         * @description Bulk set state for flow runs matching the specified filter criteria.
+         *
+         *     Returns the orchestration results for each flow run.
+         */
+        post: operations["bulk_set_flow_run_state"];
         delete?: never;
         options?: never;
         head?: never;
@@ -375,7 +443,7 @@ export interface paths {
          * Set Flow Run State
          * @description Set a flow run state, invoking any orchestration rules.
          */
-        post: operations["set_flow_run_state_flow_runs__id__set_state_post"];
+        post: operations["set_flow_run_state"];
         delete?: never;
         options?: never;
         head?: never;
@@ -395,7 +463,7 @@ export interface paths {
          * Create Flow Run Input
          * @description Create a key/value input for a flow run.
          */
-        post: operations["create_flow_run_input_flow_runs__id__input_post"];
+        post: operations["create_flow_run_input"];
         delete?: never;
         options?: never;
         head?: never;
@@ -415,7 +483,7 @@ export interface paths {
          * Filter Flow Run Input
          * @description Filter flow run inputs by key prefix
          */
-        post: operations["filter_flow_run_input_flow_runs__id__input_filter_post"];
+        post: operations["filter_flow_run_input"];
         delete?: never;
         options?: never;
         head?: never;
@@ -433,14 +501,14 @@ export interface paths {
          * Read Flow Run Input
          * @description Create a value from a flow run input
          */
-        get: operations["read_flow_run_input_flow_runs__id__input__key__get"];
+        get: operations["read_flow_run_input"];
         put?: never;
         post?: never;
         /**
          * Delete Flow Run Input
          * @description Delete a flow run input
          */
-        delete: operations["delete_flow_run_input_flow_runs__id__input__key__delete"];
+        delete: operations["delete_flow_run_input"];
         options?: never;
         head?: never;
         patch?: never;
@@ -459,7 +527,7 @@ export interface paths {
          * Paginate Flow Runs
          * @description Pagination query for flow runs.
          */
-        post: operations["paginate_flow_runs_flow_runs_paginate_post"];
+        post: operations["paginate_flow_runs"];
         delete?: never;
         options?: never;
         head?: never;
@@ -477,7 +545,7 @@ export interface paths {
          * Download Logs
          * @description Download all flow run logs as a CSV file, collecting all logs until there are no more logs to retrieve.
          */
-        get: operations["download_logs_flow_runs__id__logs_download_get"];
+        get: operations["download_logs"];
         put?: never;
         post?: never;
         delete?: never;
@@ -503,7 +571,7 @@ export interface paths {
          * Update Flow Run Labels
          * @description Update the labels of a flow run.
          */
-        patch: operations["update_flow_run_labels_flow_runs__id__labels_patch"];
+        patch: operations["update_flow_run_labels"];
         trace?: never;
     };
     "/task_runs/": {
@@ -523,9 +591,9 @@ export interface paths {
          *
          *     If no state is provided, the task run will be created in a PENDING state.
          *
-         *     For more information, see https://docs.prefect.io/v3/concepts/tasks.
+         *     For more information, see https://www.prefect.io/docs/v3/concepts/tasks.
          */
-        post: operations["create_task_run_task_runs__post"];
+        post: operations["create_task_run"];
         delete?: never;
         options?: never;
         head?: never;
@@ -543,21 +611,21 @@ export interface paths {
          * Read Task Run
          * @description Get a task run by id.
          */
-        get: operations["read_task_run_task_runs__id__get"];
+        get: operations["read_task_run"];
         put?: never;
         post?: never;
         /**
          * Delete Task Run
          * @description Delete a task run by id.
          */
-        delete: operations["delete_task_run_task_runs__id__delete"];
+        delete: operations["delete_task_run"];
         options?: never;
         head?: never;
         /**
          * Update Task Run
          * @description Updates a task run.
          */
-        patch: operations["update_task_run_task_runs__id__patch"];
+        patch: operations["update_task_run"];
         trace?: never;
     };
     "/task_runs/count": {
@@ -573,7 +641,7 @@ export interface paths {
          * Count Task Runs
          * @description Count task runs.
          */
-        post: operations["count_task_runs_task_runs_count_post"];
+        post: operations["count_task_runs"];
         delete?: never;
         options?: never;
         head?: never;
@@ -593,7 +661,7 @@ export interface paths {
          * Task Run History
          * @description Query for task run history data across a given range and interval.
          */
-        post: operations["task_run_history_task_runs_history_post"];
+        post: operations["task_run_history"];
         delete?: never;
         options?: never;
         head?: never;
@@ -613,7 +681,7 @@ export interface paths {
          * Read Task Runs
          * @description Query for task runs.
          */
-        post: operations["read_task_runs_task_runs_filter_post"];
+        post: operations["read_task_runs"];
         delete?: never;
         options?: never;
         head?: never;
@@ -633,7 +701,7 @@ export interface paths {
          * Paginate Task Runs
          * @description Pagination query for task runs.
          */
-        post: operations["paginate_task_runs_task_runs_paginate_post"];
+        post: operations["paginate_task_runs"];
         delete?: never;
         options?: never;
         head?: never;
@@ -653,7 +721,7 @@ export interface paths {
          * Set Task Run State
          * @description Set a task run state, invoking any orchestration rules.
          */
-        post: operations["set_task_run_state_task_runs__id__set_state_post"];
+        post: operations["set_task_run_state"];
         delete?: never;
         options?: never;
         head?: never;
@@ -671,9 +739,9 @@ export interface paths {
          * Read Flow Run State
          * @description Get a flow run state by id.
          *
-         *     For more information, see https://docs.prefect.io/v3/concepts/flows#final-state-determination.
+         *     For more information, see https://www.prefect.io/docs/v3/concepts/flows#final-state-determination.
          */
-        get: operations["read_flow_run_state_flow_run_states__id__get"];
+        get: operations["read_flow_run_state"];
         put?: never;
         post?: never;
         delete?: never;
@@ -693,7 +761,7 @@ export interface paths {
          * Read Flow Run States
          * @description Get states associated with a flow run.
          */
-        get: operations["read_flow_run_states_flow_run_states__get"];
+        get: operations["read_flow_run_states"];
         put?: never;
         post?: never;
         delete?: never;
@@ -713,9 +781,9 @@ export interface paths {
          * Read Task Run State
          * @description Get a task run state by id.
          *
-         *     For more information, see https://docs.prefect.io/v3/concepts/tasks.
+         *     For more information, see https://www.prefect.io/docs/v3/concepts/tasks.
          */
-        get: operations["read_task_run_state_task_run_states__id__get"];
+        get: operations["read_task_run_state"];
         put?: never;
         post?: never;
         delete?: never;
@@ -735,7 +803,30 @@ export interface paths {
          * Read Task Run States
          * @description Get states associated with a task run.
          */
-        get: operations["read_task_run_states_task_run_states__get"];
+        get: operations["read_task_run_states"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/observed-states": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read Observed States
+         * @description Discover exact state names and types from retained run transitions.
+         *
+         *     Search by case-insensitive name or type prefix. Timestamps describe retained
+         *     history; deleting runs can change them or remove a state from the results.
+         */
+        get: operations["read_observed_states"];
         put?: never;
         post?: never;
         delete?: never;
@@ -755,15 +846,15 @@ export interface paths {
         put?: never;
         /**
          * Create Deployment
-         * @description Gracefully creates a new deployment from the provided schema. If a deployment with
+         * @description Creates a new deployment from the provided schema. If a deployment with
          *     the same name and flow_id already exists, the deployment is updated.
          *
          *     If the deployment has an active schedule, flow runs will be scheduled.
          *     When upserting, any scheduled runs from the existing deployment will be deleted.
          *
-         *     For more information, see https://docs.prefect.io/v3/concepts/deployments.
+         *     For more information, see https://www.prefect.io/docs/v3/concepts/deployments.
          */
-        post: operations["create_deployment_deployments__post"];
+        post: operations["create_deployment"];
         delete?: never;
         options?: never;
         head?: never;
@@ -781,18 +872,18 @@ export interface paths {
          * Read Deployment
          * @description Get a deployment by id.
          */
-        get: operations["read_deployment_deployments__id__get"];
+        get: operations["read_deployment"];
         put?: never;
         post?: never;
         /**
          * Delete Deployment
          * @description Delete a deployment by id.
          */
-        delete: operations["delete_deployment_deployments__id__delete"];
+        delete: operations["delete_deployment"];
         options?: never;
         head?: never;
         /** Update Deployment */
-        patch: operations["update_deployment_deployments__id__patch"];
+        patch: operations["update_deployment"];
         trace?: never;
     };
     "/deployments/name/{flow_name}/{deployment_name}": {
@@ -806,7 +897,7 @@ export interface paths {
          * Read Deployment By Name
          * @description Get a deployment using the name of the flow and the deployment.
          */
-        get: operations["read_deployment_by_name_deployments_name__flow_name___deployment_name__get"];
+        get: operations["read_deployment_by_name"];
         put?: never;
         post?: never;
         delete?: never;
@@ -828,7 +919,7 @@ export interface paths {
          * Read Deployments
          * @description Query for deployments.
          */
-        post: operations["read_deployments_deployments_filter_post"];
+        post: operations["read_deployments"];
         delete?: never;
         options?: never;
         head?: never;
@@ -848,7 +939,7 @@ export interface paths {
          * Paginate Deployments
          * @description Pagination query for flow runs.
          */
-        post: operations["paginate_deployments_deployments_paginate_post"];
+        post: operations["paginate_deployments"];
         delete?: never;
         options?: never;
         head?: never;
@@ -868,7 +959,7 @@ export interface paths {
          * Get Scheduled Flow Runs For Deployments
          * @description Get scheduled runs for a set of deployments. Used by a runner to poll for work.
          */
-        post: operations["get_scheduled_flow_runs_for_deployments_deployments_get_scheduled_flow_runs_post"];
+        post: operations["get_scheduled_flow_runs_for_deployments"];
         delete?: never;
         options?: never;
         head?: never;
@@ -888,7 +979,29 @@ export interface paths {
          * Count Deployments
          * @description Count deployments.
          */
-        post: operations["count_deployments_deployments_count_post"];
+        post: operations["count_deployments"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/deployments/bulk_delete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Bulk Delete Deployments
+         * @description Bulk delete deployments matching the specified filter criteria.
+         *
+         *     Returns the IDs of deployments that were deleted.
+         */
+        post: operations["bulk_delete_deployments"];
         delete?: never;
         options?: never;
         head?: never;
@@ -918,7 +1031,7 @@ export interface paths {
          *         - At least `min_runs` runs will be generated
          *         - Runs will be generated until at least `start_time + min_time` is reached
          */
-        post: operations["schedule_deployment_deployments__id__schedule_post"];
+        post: operations["schedule_deployment"];
         delete?: never;
         options?: never;
         head?: never;
@@ -938,7 +1051,7 @@ export interface paths {
          * Resume Deployment
          * @description Set a deployment schedule to active. Runs will be scheduled immediately.
          */
-        post: operations["resume_deployment_deployments__id__resume_deployment_post"];
+        post: operations["resume_deployment"];
         delete?: never;
         options?: never;
         head?: never;
@@ -959,7 +1072,7 @@ export interface paths {
          * @description Set a deployment schedule to inactive. Any auto-scheduled runs still in a Scheduled
          *     state will be deleted.
          */
-        post: operations["pause_deployment_deployments__id__pause_deployment_post"];
+        post: operations["pause_deployment"];
         delete?: never;
         options?: never;
         head?: never;
@@ -984,7 +1097,32 @@ export interface paths {
          *
          *     If no state is provided, the flow run will be created in a SCHEDULED state.
          */
-        post: operations["create_flow_run_from_deployment_deployments__id__create_flow_run_post"];
+        post: operations["create_flow_run_from_deployment"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/deployments/{id}/create_flow_run/bulk": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Bulk Create Flow Runs From Deployment
+         * @description Create multiple flow runs from a deployment.
+         *
+         *     Any parameters not provided will be inferred from the deployment's parameters.
+         *     If tags are not provided, the deployment's tags will be used.
+         *
+         *     If no state is provided, the flow runs will be created in a SCHEDULED state.
+         */
+        post: operations["bulk_create_flow_runs_from_deployment"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1009,7 +1147,7 @@ export interface paths {
          *     may be deprecated in the future because there is not a strict relationship
          *     between work queues and deployments.
          */
-        get: operations["work_queue_check_for_deployment_deployments__id__work_queue_check_get"];
+        get: operations["work_queue_check_for_deployment"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1026,10 +1164,10 @@ export interface paths {
             cookie?: never;
         };
         /** Read Deployment Schedules */
-        get: operations["read_deployment_schedules_deployments__id__schedules_get"];
+        get: operations["read_deployment_schedules"];
         put?: never;
         /** Create Deployment Schedules */
-        post: operations["create_deployment_schedules_deployments__id__schedules_post"];
+        post: operations["create_deployment_schedules"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1047,11 +1185,11 @@ export interface paths {
         put?: never;
         post?: never;
         /** Delete Deployment Schedule */
-        delete: operations["delete_deployment_schedule_deployments__id__schedules__schedule_id__delete"];
+        delete: operations["delete_deployment_schedule"];
         options?: never;
         head?: never;
         /** Update Deployment Schedule */
-        patch: operations["update_deployment_schedule_deployments__id__schedules__schedule_id__patch"];
+        patch: operations["update_deployment_schedule"];
         trace?: never;
     };
     "/saved_searches/": {
@@ -1064,12 +1202,12 @@ export interface paths {
         get?: never;
         /**
          * Create Saved Search
-         * @description Gracefully creates a new saved search from the provided schema.
+         * @description Creates a new saved search from the provided schema.
          *
          *     If a saved search with the same name already exists, the saved search's fields are
          *     replaced.
          */
-        put: operations["create_saved_search_saved_searches__put"];
+        put: operations["create_saved_search"];
         post?: never;
         delete?: never;
         options?: never;
@@ -1088,14 +1226,14 @@ export interface paths {
          * Read Saved Search
          * @description Get a saved search by id.
          */
-        get: operations["read_saved_search_saved_searches__id__get"];
+        get: operations["read_saved_search"];
         put?: never;
         post?: never;
         /**
          * Delete Saved Search
          * @description Delete a saved search by id.
          */
-        delete: operations["delete_saved_search_saved_searches__id__delete"];
+        delete: operations["delete_saved_search"];
         options?: never;
         head?: never;
         patch?: never;
@@ -1114,7 +1252,7 @@ export interface paths {
          * Read Saved Searches
          * @description Query for saved searches.
          */
-        post: operations["read_saved_searches_saved_searches_filter_post"];
+        post: operations["read_saved_searches"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1134,9 +1272,9 @@ export interface paths {
          * Create Logs
          * @description Create new logs from the provided schema.
          *
-         *     For more information, see https://docs.prefect.io/v3/how-to-guides/workflows/add-logging.
+         *     For more information, see https://www.prefect.io/docs/v3/how-to-guides/workflows/add-logging.
          */
-        post: operations["create_logs_logs__post"];
+        post: operations["create_logs"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1156,7 +1294,7 @@ export interface paths {
          * Read Logs
          * @description Query for logs.
          */
-        post: operations["read_logs_logs_filter_post"];
+        post: operations["read_logs"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1176,9 +1314,9 @@ export interface paths {
          * Create Concurrency Limit
          * @description Create a task run concurrency limit.
          *
-         *     For more information, see https://docs.prefect.io/v3/concepts/tag-based-concurrency-limits.
+         *     For more information, see https://www.prefect.io/docs/v3/concepts/tag-based-concurrency-limits.
          */
-        post: operations["create_concurrency_limit_concurrency_limits__post"];
+        post: operations["create_concurrency_limit"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1199,11 +1337,11 @@ export interface paths {
          *     The `active slots` field contains a list of TaskRun IDs currently using a
          *     concurrency slot for the specified tag.
          */
-        get: operations["read_concurrency_limit_concurrency_limits__id__get"];
+        get: operations["read_concurrency_limit"];
         put?: never;
         post?: never;
         /** Delete Concurrency Limit */
-        delete: operations["delete_concurrency_limit_concurrency_limits__id__delete"];
+        delete: operations["delete_concurrency_limit"];
         options?: never;
         head?: never;
         patch?: never;
@@ -1223,11 +1361,11 @@ export interface paths {
          *     The `active slots` field contains a list of TaskRun IDs currently using a
          *     concurrency slot for the specified tag.
          */
-        get: operations["read_concurrency_limit_by_tag_concurrency_limits_tag__tag__get"];
+        get: operations["read_concurrency_limit_by_tag"];
         put?: never;
         post?: never;
         /** Delete Concurrency Limit By Tag */
-        delete: operations["delete_concurrency_limit_by_tag_concurrency_limits_tag__tag__delete"];
+        delete: operations["delete_concurrency_limit_by_tag"];
         options?: never;
         head?: never;
         patch?: never;
@@ -1249,7 +1387,7 @@ export interface paths {
          *     For each concurrency limit the `active slots` field contains a list of TaskRun IDs
          *     currently using a concurrency slot for the specified tag.
          */
-        post: operations["read_concurrency_limits_concurrency_limits_filter_post"];
+        post: operations["read_concurrency_limits"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1266,7 +1404,7 @@ export interface paths {
         get?: never;
         put?: never;
         /** Reset Concurrency Limit By Tag */
-        post: operations["reset_concurrency_limit_by_tag_concurrency_limits_tag__tag__reset_post"];
+        post: operations["reset_concurrency_limit_by_tag"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1289,7 +1427,7 @@ export interface paths {
          *     During migration, this handles both V1 and V2 limits to support mixed states.
          *     Post-migration, it only uses V2 with lease-based concurrency.
          */
-        post: operations["increment_concurrency_limits_v1_concurrency_limits_increment_post"];
+        post: operations["increment_concurrency_limits_v1"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1312,7 +1450,7 @@ export interface paths {
          *     Finds and revokes the lease for V2 limits or decrements V1 active slots.
          *     Returns the list of limits that were decremented.
          */
-        post: operations["decrement_concurrency_limits_v1_concurrency_limits_decrement_post"];
+        post: operations["decrement_concurrency_limits_v1"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1332,9 +1470,9 @@ export interface paths {
          * Create Concurrency Limit V2
          * @description Create a task run concurrency limit.
          *
-         *     For more information, see https://docs.prefect.io/v3/how-to-guides/workflows/global-concurrency-limits.
+         *     For more information, see https://www.prefect.io/docs/v3/how-to-guides/workflows/global-concurrency-limits.
          */
-        post: operations["create_concurrency_limit_v2_v2_concurrency_limits__post"];
+        post: operations["create_concurrency_limit_v2"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1349,15 +1487,15 @@ export interface paths {
             cookie?: never;
         };
         /** Read Concurrency Limit V2 */
-        get: operations["read_concurrency_limit_v2_v2_concurrency_limits__id_or_name__get"];
+        get: operations["read_concurrency_limit_v2"];
         put?: never;
         post?: never;
         /** Delete Concurrency Limit V2 */
-        delete: operations["delete_concurrency_limit_v2_v2_concurrency_limits__id_or_name__delete"];
+        delete: operations["delete_concurrency_limit_v2"];
         options?: never;
         head?: never;
         /** Update Concurrency Limit V2 */
-        patch: operations["update_concurrency_limit_v2_v2_concurrency_limits__id_or_name__patch"];
+        patch: operations["update_concurrency_limit_v2"];
         trace?: never;
     };
     "/v2/concurrency_limits/filter": {
@@ -1370,7 +1508,7 @@ export interface paths {
         get?: never;
         put?: never;
         /** Read All Concurrency Limits V2 */
-        post: operations["read_all_concurrency_limits_v2_v2_concurrency_limits_filter_post"];
+        post: operations["read_all_concurrency_limits_v2"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1387,7 +1525,7 @@ export interface paths {
         get?: never;
         put?: never;
         /** Bulk Increment Active Slots */
-        post: operations["bulk_increment_active_slots_v2_concurrency_limits_increment_post"];
+        post: operations["bulk_increment_active_slots"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1404,7 +1542,7 @@ export interface paths {
         get?: never;
         put?: never;
         /** Bulk Increment Active Slots With Lease */
-        post: operations["bulk_increment_active_slots_with_lease_v2_concurrency_limits_increment_with_lease_post"];
+        post: operations["bulk_increment_active_slots_with_lease"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1421,7 +1559,7 @@ export interface paths {
         get?: never;
         put?: never;
         /** Bulk Decrement Active Slots */
-        post: operations["bulk_decrement_active_slots_v2_concurrency_limits_decrement_post"];
+        post: operations["bulk_decrement_active_slots"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1438,7 +1576,7 @@ export interface paths {
         get?: never;
         put?: never;
         /** Bulk Decrement Active Slots With Lease */
-        post: operations["bulk_decrement_active_slots_with_lease_v2_concurrency_limits_decrement_with_lease_post"];
+        post: operations["bulk_decrement_active_slots_with_lease"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1455,7 +1593,7 @@ export interface paths {
         get?: never;
         put?: never;
         /** Renew Concurrency Lease */
-        post: operations["renew_concurrency_lease_v2_concurrency_limits_leases__lease_id__renew_post"];
+        post: operations["renew_concurrency_lease"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1475,9 +1613,9 @@ export interface paths {
          * Create Block Type
          * @description Create a new block type.
          *
-         *     For more information, see https://docs.prefect.io/v3/concepts/blocks.
+         *     For more information, see https://www.prefect.io/docs/v3/concepts/blocks.
          */
-        post: operations["create_block_type_block_types__post"];
+        post: operations["create_block_type"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1495,18 +1633,18 @@ export interface paths {
          * Read Block Type By Id
          * @description Get a block type by ID.
          */
-        get: operations["read_block_type_by_id_block_types__id__get"];
+        get: operations["read_block_type_by_id"];
         put?: never;
         post?: never;
         /** Delete Block Type */
-        delete: operations["delete_block_type_block_types__id__delete"];
+        delete: operations["delete_block_type"];
         options?: never;
         head?: never;
         /**
          * Update Block Type
          * @description Update a block type.
          */
-        patch: operations["update_block_type_block_types__id__patch"];
+        patch: operations["update_block_type"];
         trace?: never;
     };
     "/block_types/slug/{slug}": {
@@ -1520,7 +1658,7 @@ export interface paths {
          * Read Block Type By Slug
          * @description Get a block type by name.
          */
-        get: operations["read_block_type_by_slug_block_types_slug__slug__get"];
+        get: operations["read_block_type_by_slug"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1542,7 +1680,7 @@ export interface paths {
          * Read Block Types
          * @description Gets all block types. Optionally limit return with limit and offset.
          */
-        post: operations["read_block_types_block_types_filter_post"];
+        post: operations["read_block_types"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1557,7 +1695,7 @@ export interface paths {
             cookie?: never;
         };
         /** Read Block Documents For Block Type */
-        get: operations["read_block_documents_for_block_type_block_types_slug__slug__block_documents_get"];
+        get: operations["read_block_documents_for_block_type"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1574,7 +1712,7 @@ export interface paths {
             cookie?: never;
         };
         /** Read Block Document By Name For Block Type */
-        get: operations["read_block_document_by_name_for_block_type_block_types_slug__slug__block_documents_name__block_document_name__get"];
+        get: operations["read_block_document_by_name_for_block_type"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1593,7 +1731,7 @@ export interface paths {
         get?: never;
         put?: never;
         /** Install System Block Types */
-        post: operations["install_system_block_types_block_types_install_system_block_types_post"];
+        post: operations["install_system_block_types"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1613,9 +1751,9 @@ export interface paths {
          * Create Block Document
          * @description Create a new block document.
          *
-         *     For more information, see https://docs.prefect.io/v3/concepts/blocks.
+         *     For more information, see https://www.prefect.io/docs/v3/concepts/blocks.
          */
-        post: operations["create_block_document_block_documents__post"];
+        post: operations["create_block_document"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1635,7 +1773,7 @@ export interface paths {
          * Read Block Documents
          * @description Query for block documents.
          */
-        post: operations["read_block_documents_block_documents_filter_post"];
+        post: operations["read_block_documents"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1655,7 +1793,7 @@ export interface paths {
          * Count Block Documents
          * @description Count block documents.
          */
-        post: operations["count_block_documents_block_documents_count_post"];
+        post: operations["count_block_documents"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1670,15 +1808,15 @@ export interface paths {
             cookie?: never;
         };
         /** Read Block Document By Id */
-        get: operations["read_block_document_by_id_block_documents__id__get"];
+        get: operations["read_block_document_by_id"];
         put?: never;
         post?: never;
         /** Delete Block Document */
-        delete: operations["delete_block_document_block_documents__id__delete"];
+        delete: operations["delete_block_document"];
         options?: never;
         head?: never;
         /** Update Block Document Data */
-        patch: operations["update_block_document_data_block_documents__id__patch"];
+        patch: operations["update_block_document_data"];
         trace?: never;
     };
     "/work_pools/": {
@@ -1695,9 +1833,9 @@ export interface paths {
          * @description Creates a new work pool. If a work pool with the same
          *     name already exists, an error will be raised.
          *
-         *     For more information, see https://docs.prefect.io/v3/concepts/work-pools.
+         *     For more information, see https://www.prefect.io/docs/v3/concepts/work-pools.
          */
-        post: operations["create_work_pool_work_pools__post"];
+        post: operations["create_work_pool"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1715,21 +1853,21 @@ export interface paths {
          * Read Work Pool
          * @description Read a work pool by name
          */
-        get: operations["read_work_pool_work_pools__name__get"];
+        get: operations["read_work_pool"];
         put?: never;
         post?: never;
         /**
          * Delete Work Pool
          * @description Delete a work pool
          */
-        delete: operations["delete_work_pool_work_pools__name__delete"];
+        delete: operations["delete_work_pool"];
         options?: never;
         head?: never;
         /**
          * Update Work Pool
          * @description Update a work pool
          */
-        patch: operations["update_work_pool_work_pools__name__patch"];
+        patch: operations["update_work_pool"];
         trace?: never;
     };
     "/work_pools/filter": {
@@ -1745,7 +1883,7 @@ export interface paths {
          * Read Work Pools
          * @description Read multiple work pools
          */
-        post: operations["read_work_pools_work_pools_filter_post"];
+        post: operations["read_work_pools"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1765,7 +1903,29 @@ export interface paths {
          * Count Work Pools
          * @description Count work pools
          */
-        post: operations["count_work_pools_work_pools_count_post"];
+        post: operations["count_work_pools"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/work_pools/{name}/concurrency_status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Read Work Pool Concurrency Status
+         * @description Read concurrency status for a work pool, including per-queue breakdown
+         *     with flow run summaries. Queues are paginated; flow runs per queue are
+         *     capped by flow_run_limit.
+         */
+        post: operations["read_work_pool_concurrency_status"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1785,7 +1945,7 @@ export interface paths {
          * Get Scheduled Flow Runs
          * @description Load scheduled runs for a worker
          */
-        post: operations["get_scheduled_flow_runs_work_pools__name__get_scheduled_flow_runs_post"];
+        post: operations["get_scheduled_flow_runs"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1806,9 +1966,9 @@ export interface paths {
          * @description Creates a new work pool queue. If a work pool queue with the same
          *     name already exists, an error will be raised.
          *
-         *     For more information, see https://docs.prefect.io/v3/concepts/work-pools#work-queues.
+         *     For more information, see https://www.prefect.io/docs/v3/concepts/work-pools#work-queues.
          */
-        post: operations["create_work_queue_work_pools__work_pool_name__queues_post"];
+        post: operations["create_work_pool_queue"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1826,21 +1986,21 @@ export interface paths {
          * Read Work Queue
          * @description Read a work pool queue
          */
-        get: operations["read_work_queue_work_pools__work_pool_name__queues__name__get"];
+        get: operations["read_work_pool_queue"];
         put?: never;
         post?: never;
         /**
          * Delete Work Queue
          * @description Delete a work pool queue
          */
-        delete: operations["delete_work_queue_work_pools__work_pool_name__queues__name__delete"];
+        delete: operations["delete_work_pool_queue"];
         options?: never;
         head?: never;
         /**
          * Update Work Queue
          * @description Update a work pool queue
          */
-        patch: operations["update_work_queue_work_pools__work_pool_name__queues__name__patch"];
+        patch: operations["update_work_pool_queue"];
         trace?: never;
     };
     "/work_pools/{work_pool_name}/queues/filter": {
@@ -1856,7 +2016,7 @@ export interface paths {
          * Read Work Queues
          * @description Read all work pool queues
          */
-        post: operations["read_work_queues_work_pools__work_pool_name__queues_filter_post"];
+        post: operations["read_work_pool_queues"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1872,8 +2032,11 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Worker Heartbeat */
-        post: operations["worker_heartbeat_work_pools__work_pool_name__workers_heartbeat_post"];
+        /**
+         * Worker Heartbeat
+         * @description Record a heartbeat and optionally return the worker's ID.
+         */
+        post: operations["worker_heartbeat"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1893,7 +2056,7 @@ export interface paths {
          * Read Workers
          * @description Read all worker processes
          */
-        post: operations["read_workers_work_pools__work_pool_name__workers_filter_post"];
+        post: operations["read_workers"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1914,7 +2077,7 @@ export interface paths {
          * Delete Worker
          * @description Delete a work pool's worker
          */
-        delete: operations["delete_worker_work_pools__work_pool_name__workers__name__delete"];
+        delete: operations["delete_worker"];
         options?: never;
         head?: never;
         patch?: never;
@@ -1933,9 +2096,9 @@ export interface paths {
          * Read Task Workers
          * @description Read active task workers. Optionally filter by task keys.
          *
-         *     For more information, see https://docs.prefect.io/v3/how-to-guides/workflows/run-background-tasks.
+         *     For more information, see https://www.prefect.io/docs/v3/how-to-guides/workflows/run-background-tasks.
          */
-        post: operations["read_task_workers_task_workers_filter_post"];
+        post: operations["read_task_workers"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1958,9 +2121,9 @@ export interface paths {
          *     If a work queue with the same name already exists, an error
          *     will be raised.
          *
-         *     For more information, see https://docs.prefect.io/v3/concepts/work-pools#work-queues.
+         *     For more information, see https://www.prefect.io/docs/v3/concepts/work-pools#work-queues.
          */
-        post: operations["create_work_queue_work_queues__post"];
+        post: operations["create_work_queue"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1978,21 +2141,21 @@ export interface paths {
          * Read Work Queue
          * @description Get a work queue by id.
          */
-        get: operations["read_work_queue_work_queues__id__get"];
+        get: operations["read_work_queue"];
         put?: never;
         post?: never;
         /**
          * Delete Work Queue
          * @description Delete a work queue by id.
          */
-        delete: operations["delete_work_queue_work_queues__id__delete"];
+        delete: operations["delete_work_queue"];
         options?: never;
         head?: never;
         /**
          * Update Work Queue
          * @description Updates an existing work queue.
          */
-        patch: operations["update_work_queue_work_queues__id__patch"];
+        patch: operations["update_work_queue"];
         trace?: never;
     };
     "/work_queues/name/{name}": {
@@ -2006,7 +2169,7 @@ export interface paths {
          * Read Work Queue By Name
          * @description Get a work queue by id.
          */
-        get: operations["read_work_queue_by_name_work_queues_name__name__get"];
+        get: operations["read_work_queue_by_name"];
         put?: never;
         post?: never;
         delete?: never;
@@ -2028,7 +2191,7 @@ export interface paths {
          * Read Work Queue Runs
          * @description Get flow runs from the work queue.
          */
-        post: operations["read_work_queue_runs_work_queues__id__get_runs_post"];
+        post: operations["read_work_queue_runs"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2048,7 +2211,28 @@ export interface paths {
          * Read Work Queues
          * @description Query for work queues.
          */
-        post: operations["read_work_queues_work_queues_filter_post"];
+        post: operations["read_work_queues"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/work_queues/{id}/concurrency_status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Read Work Queue Concurrency Status
+         * @description Read concurrency status for a work queue, including paginated flow run
+         *     summaries. active_slots always reflects the total count.
+         */
+        post: operations["read_work_queue_concurrency_status"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2066,7 +2250,7 @@ export interface paths {
          * Read Work Queue Status
          * @description Get the status of a work queue.
          */
-        get: operations["read_work_queue_status_work_queues__id__status_get"];
+        get: operations["read_work_queue_status"];
         put?: never;
         post?: never;
         delete?: never;
@@ -2088,9 +2272,9 @@ export interface paths {
          * Create Artifact
          * @description Create an artifact.
          *
-         *     For more information, see https://docs.prefect.io/v3/concepts/artifacts.
+         *     For more information, see https://www.prefect.io/docs/v3/concepts/artifacts.
          */
-        post: operations["create_artifact_artifacts__post"];
+        post: operations["create_artifact"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2108,21 +2292,21 @@ export interface paths {
          * Read Artifact
          * @description Retrieve an artifact from the database.
          */
-        get: operations["read_artifact_artifacts__id__get"];
+        get: operations["read_artifact"];
         put?: never;
         post?: never;
         /**
          * Delete Artifact
          * @description Delete an artifact from the database.
          */
-        delete: operations["delete_artifact_artifacts__id__delete"];
+        delete: operations["delete_artifact"];
         options?: never;
         head?: never;
         /**
          * Update Artifact
          * @description Update an artifact in the database.
          */
-        patch: operations["update_artifact_artifacts__id__patch"];
+        patch: operations["update_artifact"];
         trace?: never;
     };
     "/artifacts/{key}/latest": {
@@ -2136,7 +2320,7 @@ export interface paths {
          * Read Latest Artifact
          * @description Retrieve the latest artifact from the artifact table.
          */
-        get: operations["read_latest_artifact_artifacts__key__latest_get"];
+        get: operations["read_latest_artifact"];
         put?: never;
         post?: never;
         delete?: never;
@@ -2158,7 +2342,7 @@ export interface paths {
          * Read Artifacts
          * @description Retrieve artifacts from the database.
          */
-        post: operations["read_artifacts_artifacts_filter_post"];
+        post: operations["read_artifacts"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2178,7 +2362,7 @@ export interface paths {
          * Read Latest Artifacts
          * @description Retrieve artifacts from the database.
          */
-        post: operations["read_latest_artifacts_artifacts_latest_filter_post"];
+        post: operations["read_latest_artifacts"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2198,7 +2382,7 @@ export interface paths {
          * Count Artifacts
          * @description Count artifacts from the database.
          */
-        post: operations["count_artifacts_artifacts_count_post"];
+        post: operations["count_artifacts"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2218,7 +2402,7 @@ export interface paths {
          * Count Latest Artifacts
          * @description Count artifacts from the database.
          */
-        post: operations["count_latest_artifacts_artifacts_latest_count_post"];
+        post: operations["count_latest_artifacts"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2238,9 +2422,9 @@ export interface paths {
          * Create Block Schema
          * @description Create a block schema.
          *
-         *     For more information, see https://docs.prefect.io/v3/concepts/blocks.
+         *     For more information, see https://www.prefect.io/docs/v3/concepts/blocks.
          */
-        post: operations["create_block_schema_block_schemas__post"];
+        post: operations["create_block_schema"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2258,14 +2442,14 @@ export interface paths {
          * Read Block Schema By Id
          * @description Get a block schema by id.
          */
-        get: operations["read_block_schema_by_id_block_schemas__id__get"];
+        get: operations["read_block_schema_by_id"];
         put?: never;
         post?: never;
         /**
          * Delete Block Schema
          * @description Delete a block schema by id.
          */
-        delete: operations["delete_block_schema_block_schemas__id__delete"];
+        delete: operations["delete_block_schema"];
         options?: never;
         head?: never;
         patch?: never;
@@ -2284,7 +2468,7 @@ export interface paths {
          * Read Block Schemas
          * @description Read all block schemas, optionally filtered by type
          */
-        post: operations["read_block_schemas_block_schemas_filter_post"];
+        post: operations["read_block_schemas"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2299,7 +2483,7 @@ export interface paths {
             cookie?: never;
         };
         /** Read Block Schema By Checksum */
-        get: operations["read_block_schema_by_checksum_block_schemas_checksum__checksum__get"];
+        get: operations["read_block_schema_by_checksum"];
         put?: never;
         post?: never;
         delete?: never;
@@ -2319,9 +2503,9 @@ export interface paths {
          * Read Available Block Capabilities
          * @description Get available block capabilities.
          *
-         *     For more information, see https://docs.prefect.io/v3/concepts/blocks.
+         *     For more information, see https://www.prefect.io/docs/v3/concepts/blocks.
          */
-        get: operations["read_available_block_capabilities_block_capabilities__get"];
+        get: operations["read_available_block_capabilities"];
         put?: never;
         post?: never;
         delete?: never;
@@ -2341,7 +2525,7 @@ export interface paths {
          * Read View Content
          * @description Reads the content of a view from the prefect-collection-registry.
          */
-        get: operations["read_view_content_collections_views__view__get"];
+        get: operations["read_view_content"];
         put?: never;
         post?: never;
         delete?: never;
@@ -2363,9 +2547,9 @@ export interface paths {
          * Create Variable
          * @description Create a variable.
          *
-         *     For more information, see https://docs.prefect.io/v3/concepts/variables.
+         *     For more information, see https://www.prefect.io/docs/v3/concepts/variables.
          */
-        post: operations["create_variable_variables__post"];
+        post: operations["create_variable"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2380,15 +2564,15 @@ export interface paths {
             cookie?: never;
         };
         /** Read Variable */
-        get: operations["read_variable_variables__id__get"];
+        get: operations["read_variable"];
         put?: never;
         post?: never;
         /** Delete Variable */
-        delete: operations["delete_variable_variables__id__delete"];
+        delete: operations["delete_variable"];
         options?: never;
         head?: never;
         /** Update Variable */
-        patch: operations["update_variable_variables__id__patch"];
+        patch: operations["update_variable"];
         trace?: never;
     };
     "/variables/name/{name}": {
@@ -2399,15 +2583,15 @@ export interface paths {
             cookie?: never;
         };
         /** Read Variable By Name */
-        get: operations["read_variable_by_name_variables_name__name__get"];
+        get: operations["read_variable_by_name"];
         put?: never;
         post?: never;
         /** Delete Variable By Name */
-        delete: operations["delete_variable_by_name_variables_name__name__delete"];
+        delete: operations["delete_variable_by_name"];
         options?: never;
         head?: never;
         /** Update Variable By Name */
-        patch: operations["update_variable_by_name_variables_name__name__patch"];
+        patch: operations["update_variable_by_name"];
         trace?: never;
     };
     "/variables/filter": {
@@ -2420,7 +2604,7 @@ export interface paths {
         get?: never;
         put?: never;
         /** Read Variables */
-        post: operations["read_variables_variables_filter_post"];
+        post: operations["read_variables"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2437,7 +2621,7 @@ export interface paths {
         get?: never;
         put?: never;
         /** Count Variables */
-        post: operations["count_variables_variables_count_post"];
+        post: operations["count_variables"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2455,7 +2639,7 @@ export interface paths {
          * Create Csrf Token
          * @description Create or update a CSRF token for a client
          */
-        get: operations["create_csrf_token_csrf_token_get"];
+        get: operations["create_csrf_token"];
         put?: never;
         post?: never;
         delete?: never;
@@ -2477,9 +2661,9 @@ export interface paths {
          * Create Events
          * @description Record a batch of Events.
          *
-         *     For more information, see https://docs.prefect.io/v3/concepts/events.
+         *     For more information, see https://www.prefect.io/docs/v3/concepts/events.
          */
-        post: operations["create_events_events_post"];
+        post: operations["create_events"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2501,7 +2685,7 @@ export interface paths {
          *     the first page of results, and the URL to request the next page (if there are more
          *     results).
          */
-        post: operations["read_events_events_filter_post"];
+        post: operations["read_events"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2520,7 +2704,7 @@ export interface paths {
          * @description Returns the next page of Events for a previous query against the given Account, and
          *     the URL to request the next page (if there are more results).
          */
-        get: operations["read_account_events_page_events_filter_next_get"];
+        get: operations["read_account_events_page"];
         put?: never;
         post?: never;
         delete?: never;
@@ -2544,7 +2728,7 @@ export interface paths {
          *     that can be counted include the day the event occurred, the type of event, or
          *     the IDs of the resources associated with the event.
          */
-        post: operations["count_account_events_events_count_by__countable__post"];
+        post: operations["count_account_events"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2564,9 +2748,9 @@ export interface paths {
          * Create Automation
          * @description Create an automation.
          *
-         *     For more information, see https://docs.prefect.io/v3/concepts/automations.
+         *     For more information, see https://www.prefect.io/docs/v3/concepts/automations.
          */
-        post: operations["create_automation_automations__post"];
+        post: operations["create_automation"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2581,16 +2765,16 @@ export interface paths {
             cookie?: never;
         };
         /** Read Automation */
-        get: operations["read_automation_automations__id__get"];
+        get: operations["read_automation"];
         /** Update Automation */
-        put: operations["update_automation_automations__id__put"];
+        put: operations["update_automation"];
         post?: never;
         /** Delete Automation */
-        delete: operations["delete_automation_automations__id__delete"];
+        delete: operations["delete_automation"];
         options?: never;
         head?: never;
         /** Patch Automation */
-        patch: operations["patch_automation_automations__id__patch"];
+        patch: operations["patch_automation"];
         trace?: never;
     };
     "/automations/filter": {
@@ -2603,7 +2787,7 @@ export interface paths {
         get?: never;
         put?: never;
         /** Read Automations */
-        post: operations["read_automations_automations_filter_post"];
+        post: operations["read_automations"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2620,7 +2804,7 @@ export interface paths {
         get?: never;
         put?: never;
         /** Count Automations */
-        post: operations["count_automations_automations_count_post"];
+        post: operations["count_automations"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2635,7 +2819,7 @@ export interface paths {
             cookie?: never;
         };
         /** Read Automations Related To Resource */
-        get: operations["read_automations_related_to_resource_automations_related_to__resource_id__get"];
+        get: operations["read_automations_related_to_resource"];
         put?: never;
         post?: never;
         delete?: never;
@@ -2655,7 +2839,7 @@ export interface paths {
         put?: never;
         post?: never;
         /** Delete Automations Owned By Resource */
-        delete: operations["delete_automations_owned_by_resource_automations_owned_by__resource_id__delete"];
+        delete: operations["delete_automations_owned_by_resource"];
         options?: never;
         head?: never;
         patch?: never;
@@ -2671,7 +2855,7 @@ export interface paths {
         get?: never;
         put?: never;
         /** Validate Template */
-        post: operations["validate_template_templates_validate_post"];
+        post: operations["validate_template"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2688,7 +2872,7 @@ export interface paths {
         get?: never;
         put?: never;
         /** Validate Template */
-        post: operations["validate_template_automations_templates_validate_post"];
+        post: operations["validate_automation_template"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2708,7 +2892,7 @@ export interface paths {
          * Count Deployments By Flow
          * @description Get deployment counts by flow id.
          */
-        post: operations["count_deployments_by_flow_ui_flows_count_deployments_post"];
+        post: operations["count_deployments_by_flow"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2728,7 +2912,7 @@ export interface paths {
          * Next Runs By Flow
          * @description Get the next flow run by flow id.
          */
-        post: operations["next_runs_by_flow_ui_flows_next_runs_post"];
+        post: operations["next_runs_by_flow"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2745,7 +2929,7 @@ export interface paths {
         get?: never;
         put?: never;
         /** Read Flow Run History */
-        post: operations["read_flow_run_history_ui_flow_runs_history_post"];
+        post: operations["read_flow_run_history"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2765,7 +2949,7 @@ export interface paths {
          * Count Task Runs By Flow Run
          * @description Get task run counts by flow run id.
          */
-        post: operations["count_task_runs_by_flow_run_ui_flow_runs_count_task_runs_post"];
+        post: operations["count_task_runs_by_flow_run"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2782,7 +2966,7 @@ export interface paths {
         get?: never;
         put?: never;
         /** Validate Obj */
-        post: operations["validate_obj_ui_schemas_validate_post"];
+        post: operations["validate_obj"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2799,7 +2983,7 @@ export interface paths {
         get?: never;
         put?: never;
         /** Read Dashboard Task Run Counts */
-        post: operations["read_dashboard_task_run_counts_ui_task_runs_dashboard_counts_post"];
+        post: operations["read_dashboard_task_run_counts"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2816,7 +3000,7 @@ export interface paths {
         get?: never;
         put?: never;
         /** Read Task Run Counts By State */
-        post: operations["read_task_run_counts_by_state_ui_task_runs_count_post"];
+        post: operations["read_task_run_counts_by_state"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2834,7 +3018,7 @@ export interface paths {
          * Read Task Run With Flow Run Name
          * @description Get a task run by id.
          */
-        get: operations["read_task_run_with_flow_run_name_ui_task_runs__id__get"];
+        get: operations["read_task_run_with_flow_run_name"];
         put?: never;
         post?: never;
         delete?: never;
@@ -2856,7 +3040,7 @@ export interface paths {
          *
          *     Secret setting values will be obfuscated.
          */
-        get: operations["read_settings_admin_settings_get"];
+        get: operations["read_settings"];
         put?: never;
         post?: never;
         delete?: never;
@@ -2876,7 +3060,7 @@ export interface paths {
          * Read Version
          * @description Returns the Prefect version number
          */
-        get: operations["read_version_admin_version_get"];
+        get: operations["read_version"];
         put?: never;
         post?: never;
         delete?: never;
@@ -2885,61 +3069,29 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/admin/database/clear": {
+    "/admin/storage": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        get?: never;
-        put?: never;
         /**
-         * Clear Database
-         * @description Clear all database tables without dropping them.
+         * Read Server Default Result Storage
+         * @description Get the configured server default result storage block.
          */
-        post: operations["clear_database_admin_database_clear_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/admin/database/drop": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
+        get: operations["read_server_default_result_storage"];
         /**
-         * Drop Database
-         * @description Drop all database objects.
+         * Update Server Default Result Storage
+         * @description Set the server default result storage block.
          */
-        post: operations["drop_database_admin_database_drop_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/admin/database/create": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
+        put: operations["update_server_default_result_storage"];
+        post?: never;
         /**
-         * Create Database
-         * @description Create all database objects.
+         * Clear Server Default Result Storage
+         * @description Clear the configured server default result storage block.
          */
-        post: operations["create_database_admin_database_create_post"];
-        delete?: never;
+        delete: operations["clear_server_default_result_storage"];
         options?: never;
         head?: never;
         patch?: never;
@@ -2956,7 +3108,7 @@ export interface paths {
          * Hello
          * @description Say hello!
          */
-        get: operations["hello_hello_get"];
+        get: operations["hello"];
         put?: never;
         post?: never;
         delete?: never;
@@ -2973,7 +3125,24 @@ export interface paths {
             cookie?: never;
         };
         /** Perform Readiness Check */
-        get: operations["perform_readiness_check_ready_get"];
+        get: operations["perform_readiness_check"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/ui-settings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Ui Settings */
+        get: operations["ui_settings_ui_settings_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -2986,6 +3155,50 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /**
+         * APISettings
+         * @description Settings for interacting with the Prefect API
+         */
+        APISettings: {
+            /**
+             * Url
+             * @description The URL of the Prefect API. If not set, the client will attempt to infer it.
+             */
+            url?: string | null;
+            /**
+             * Auth String
+             * @description The auth string used for basic authentication with a self-hosted Prefect API. Should be kept secret.
+             */
+            auth_string?: string | null;
+            /**
+             * Key
+             * @description The API key used for authentication with the Prefect API. Should be kept secret.
+             */
+            key?: string | null;
+            /**
+             * Tls Insecure Skip Verify
+             * @description If `True`, disables SSL checking to allow insecure requests. Setting to False is recommended only during development. For example, when using self-signed certificates.
+             * @default false
+             */
+            tls_insecure_skip_verify: boolean;
+            /**
+             * Ssl Cert File
+             * @description This configuration settings option specifies the path to an SSL certificate file.
+             */
+            ssl_cert_file?: string | null;
+            /**
+             * Enable Http2
+             * @description If true, enable support for HTTP/2 for communicating with an API. If the API does not support HTTP/2, this will have no effect and connections will be made via HTTP/1.1.
+             * @default false
+             */
+            enable_http2: boolean;
+            /**
+             * Request Timeout
+             * @description The default timeout for requests to the API
+             * @default 60
+             */
+            request_timeout: number;
+        };
         /** Artifact */
         Artifact: {
             /**
@@ -3139,6 +3352,7 @@ export interface components {
             /**
              * Like
              * @description A string to match artifact keys against. This can include SQL wildcard characters like `%` and `_`.
+             * @example my-artifact-%
              */
             like_?: string | null;
             /**
@@ -3292,6 +3506,7 @@ export interface components {
             /**
              * Like
              * @description A string to match artifact keys against. This can include SQL wildcard characters like `%` and `_`.
+             * @example my-artifact-%
              */
             like_?: string | null;
             /**
@@ -3377,22 +3592,22 @@ export interface components {
              * Trigger
              * @description The criteria for which events this Automation covers and how it will respond to the presence or absence of those events
              */
-            trigger: components["schemas"]["EventTrigger"] | components["schemas"]["CompoundTrigger-Output"] | components["schemas"]["SequenceTrigger-Output"];
+            trigger: components["schemas"]["EventTrigger-Output"] | components["schemas"]["CompoundTrigger-Output"] | components["schemas"]["SequenceTrigger-Output"];
             /**
              * Actions
              * @description The actions to perform when this Automation triggers
              */
-            actions: (components["schemas"]["DoNothing"] | components["schemas"]["RunDeployment"] | components["schemas"]["PauseDeployment"] | components["schemas"]["ResumeDeployment"] | components["schemas"]["CancelFlowRun"] | components["schemas"]["ChangeFlowRunState"] | components["schemas"]["PauseWorkQueue"] | components["schemas"]["ResumeWorkQueue"] | components["schemas"]["SendNotification"] | components["schemas"]["CallWebhook"] | components["schemas"]["PauseAutomation"] | components["schemas"]["ResumeAutomation"] | components["schemas"]["SuspendFlowRun"] | components["schemas"]["ResumeFlowRun"] | components["schemas"]["PauseWorkPool"] | components["schemas"]["ResumeWorkPool"])[];
+            actions: (components["schemas"]["DoNothing"] | components["schemas"]["RunDeployment-Output"] | components["schemas"]["PauseDeployment"] | components["schemas"]["ResumeDeployment"] | components["schemas"]["CancelFlowRun"] | components["schemas"]["DeleteFlowRun"] | components["schemas"]["ChangeFlowRunState"] | components["schemas"]["PauseWorkQueue"] | components["schemas"]["ResumeWorkQueue"] | components["schemas"]["SendNotification"] | components["schemas"]["CallWebhook"] | components["schemas"]["PauseAutomation"] | components["schemas"]["ResumeAutomation"] | components["schemas"]["SuspendFlowRun"] | components["schemas"]["ResumeFlowRun"] | components["schemas"]["PauseWorkPool"] | components["schemas"]["ResumeWorkPool"])[];
             /**
              * Actions On Trigger
              * @description The actions to perform when an Automation goes into a triggered state
              */
-            actions_on_trigger?: (components["schemas"]["DoNothing"] | components["schemas"]["RunDeployment"] | components["schemas"]["PauseDeployment"] | components["schemas"]["ResumeDeployment"] | components["schemas"]["CancelFlowRun"] | components["schemas"]["ChangeFlowRunState"] | components["schemas"]["PauseWorkQueue"] | components["schemas"]["ResumeWorkQueue"] | components["schemas"]["SendNotification"] | components["schemas"]["CallWebhook"] | components["schemas"]["PauseAutomation"] | components["schemas"]["ResumeAutomation"] | components["schemas"]["SuspendFlowRun"] | components["schemas"]["ResumeFlowRun"] | components["schemas"]["PauseWorkPool"] | components["schemas"]["ResumeWorkPool"])[];
+            actions_on_trigger?: (components["schemas"]["DoNothing"] | components["schemas"]["RunDeployment-Output"] | components["schemas"]["PauseDeployment"] | components["schemas"]["ResumeDeployment"] | components["schemas"]["CancelFlowRun"] | components["schemas"]["DeleteFlowRun"] | components["schemas"]["ChangeFlowRunState"] | components["schemas"]["PauseWorkQueue"] | components["schemas"]["ResumeWorkQueue"] | components["schemas"]["SendNotification"] | components["schemas"]["CallWebhook"] | components["schemas"]["PauseAutomation"] | components["schemas"]["ResumeAutomation"] | components["schemas"]["SuspendFlowRun"] | components["schemas"]["ResumeFlowRun"] | components["schemas"]["PauseWorkPool"] | components["schemas"]["ResumeWorkPool"])[];
             /**
              * Actions On Resolve
              * @description The actions to perform when an Automation goes into a resolving state
              */
-            actions_on_resolve?: (components["schemas"]["DoNothing"] | components["schemas"]["RunDeployment"] | components["schemas"]["PauseDeployment"] | components["schemas"]["ResumeDeployment"] | components["schemas"]["CancelFlowRun"] | components["schemas"]["ChangeFlowRunState"] | components["schemas"]["PauseWorkQueue"] | components["schemas"]["ResumeWorkQueue"] | components["schemas"]["SendNotification"] | components["schemas"]["CallWebhook"] | components["schemas"]["PauseAutomation"] | components["schemas"]["ResumeAutomation"] | components["schemas"]["SuspendFlowRun"] | components["schemas"]["ResumeFlowRun"] | components["schemas"]["PauseWorkPool"] | components["schemas"]["ResumeWorkPool"])[];
+            actions_on_resolve?: (components["schemas"]["DoNothing"] | components["schemas"]["RunDeployment-Output"] | components["schemas"]["PauseDeployment"] | components["schemas"]["ResumeDeployment"] | components["schemas"]["CancelFlowRun"] | components["schemas"]["DeleteFlowRun"] | components["schemas"]["ChangeFlowRunState"] | components["schemas"]["PauseWorkQueue"] | components["schemas"]["ResumeWorkQueue"] | components["schemas"]["SendNotification"] | components["schemas"]["CallWebhook"] | components["schemas"]["PauseAutomation"] | components["schemas"]["ResumeAutomation"] | components["schemas"]["SuspendFlowRun"] | components["schemas"]["ResumeFlowRun"] | components["schemas"]["PauseWorkPool"] | components["schemas"]["ResumeWorkPool"])[];
             /**
              * Id
              * Format: uuid
@@ -3431,22 +3646,22 @@ export interface components {
              * Trigger
              * @description The criteria for which events this Automation covers and how it will respond to the presence or absence of those events
              */
-            trigger: components["schemas"]["EventTrigger"] | components["schemas"]["CompoundTrigger-Input"] | components["schemas"]["SequenceTrigger-Input"];
+            trigger: components["schemas"]["EventTrigger-Input"] | components["schemas"]["CompoundTrigger-Input"] | components["schemas"]["SequenceTrigger-Input"];
             /**
              * Actions
              * @description The actions to perform when this Automation triggers
              */
-            actions: (components["schemas"]["DoNothing"] | components["schemas"]["RunDeployment"] | components["schemas"]["PauseDeployment"] | components["schemas"]["ResumeDeployment"] | components["schemas"]["CancelFlowRun"] | components["schemas"]["ChangeFlowRunState"] | components["schemas"]["PauseWorkQueue"] | components["schemas"]["ResumeWorkQueue"] | components["schemas"]["SendNotification"] | components["schemas"]["CallWebhook"] | components["schemas"]["PauseAutomation"] | components["schemas"]["ResumeAutomation"] | components["schemas"]["SuspendFlowRun"] | components["schemas"]["ResumeFlowRun"] | components["schemas"]["PauseWorkPool"] | components["schemas"]["ResumeWorkPool"])[];
+            actions: (components["schemas"]["DoNothing"] | components["schemas"]["RunDeployment-Input"] | components["schemas"]["PauseDeployment"] | components["schemas"]["ResumeDeployment"] | components["schemas"]["CancelFlowRun"] | components["schemas"]["DeleteFlowRun"] | components["schemas"]["ChangeFlowRunState"] | components["schemas"]["PauseWorkQueue"] | components["schemas"]["ResumeWorkQueue"] | components["schemas"]["SendNotification"] | components["schemas"]["CallWebhook"] | components["schemas"]["PauseAutomation"] | components["schemas"]["ResumeAutomation"] | components["schemas"]["SuspendFlowRun"] | components["schemas"]["ResumeFlowRun"] | components["schemas"]["PauseWorkPool"] | components["schemas"]["ResumeWorkPool"])[];
             /**
              * Actions On Trigger
              * @description The actions to perform when an Automation goes into a triggered state
              */
-            actions_on_trigger?: (components["schemas"]["DoNothing"] | components["schemas"]["RunDeployment"] | components["schemas"]["PauseDeployment"] | components["schemas"]["ResumeDeployment"] | components["schemas"]["CancelFlowRun"] | components["schemas"]["ChangeFlowRunState"] | components["schemas"]["PauseWorkQueue"] | components["schemas"]["ResumeWorkQueue"] | components["schemas"]["SendNotification"] | components["schemas"]["CallWebhook"] | components["schemas"]["PauseAutomation"] | components["schemas"]["ResumeAutomation"] | components["schemas"]["SuspendFlowRun"] | components["schemas"]["ResumeFlowRun"] | components["schemas"]["PauseWorkPool"] | components["schemas"]["ResumeWorkPool"])[];
+            actions_on_trigger?: (components["schemas"]["DoNothing"] | components["schemas"]["RunDeployment-Input"] | components["schemas"]["PauseDeployment"] | components["schemas"]["ResumeDeployment"] | components["schemas"]["CancelFlowRun"] | components["schemas"]["DeleteFlowRun"] | components["schemas"]["ChangeFlowRunState"] | components["schemas"]["PauseWorkQueue"] | components["schemas"]["ResumeWorkQueue"] | components["schemas"]["SendNotification"] | components["schemas"]["CallWebhook"] | components["schemas"]["PauseAutomation"] | components["schemas"]["ResumeAutomation"] | components["schemas"]["SuspendFlowRun"] | components["schemas"]["ResumeFlowRun"] | components["schemas"]["PauseWorkPool"] | components["schemas"]["ResumeWorkPool"])[];
             /**
              * Actions On Resolve
              * @description The actions to perform when an Automation goes into a resolving state
              */
-            actions_on_resolve?: (components["schemas"]["DoNothing"] | components["schemas"]["RunDeployment"] | components["schemas"]["PauseDeployment"] | components["schemas"]["ResumeDeployment"] | components["schemas"]["CancelFlowRun"] | components["schemas"]["ChangeFlowRunState"] | components["schemas"]["PauseWorkQueue"] | components["schemas"]["ResumeWorkQueue"] | components["schemas"]["SendNotification"] | components["schemas"]["CallWebhook"] | components["schemas"]["PauseAutomation"] | components["schemas"]["ResumeAutomation"] | components["schemas"]["SuspendFlowRun"] | components["schemas"]["ResumeFlowRun"] | components["schemas"]["PauseWorkPool"] | components["schemas"]["ResumeWorkPool"])[];
+            actions_on_resolve?: (components["schemas"]["DoNothing"] | components["schemas"]["RunDeployment-Input"] | components["schemas"]["PauseDeployment"] | components["schemas"]["ResumeDeployment"] | components["schemas"]["CancelFlowRun"] | components["schemas"]["DeleteFlowRun"] | components["schemas"]["ChangeFlowRunState"] | components["schemas"]["PauseWorkQueue"] | components["schemas"]["ResumeWorkQueue"] | components["schemas"]["SendNotification"] | components["schemas"]["CallWebhook"] | components["schemas"]["PauseAutomation"] | components["schemas"]["ResumeAutomation"] | components["schemas"]["SuspendFlowRun"] | components["schemas"]["ResumeFlowRun"] | components["schemas"]["PauseWorkPool"] | components["schemas"]["ResumeWorkPool"])[];
             /**
              * Owner Resource
              * @description The resource to which this automation belongs
@@ -3460,6 +3675,8 @@ export interface components {
              * @default and_
              */
             operator: components["schemas"]["Operator"];
+            /** @description Filter criteria for `Automation.id` */
+            id?: components["schemas"]["AutomationFilterId"] | null;
             /** @description Filter criteria for `Automation.name` */
             name?: components["schemas"]["AutomationFilterName"] | null;
             /** @description Filter criteria for `Automation.created` */
@@ -3477,6 +3694,17 @@ export interface components {
              * @description Only include automations created before this datetime
              */
             before_?: string | null;
+        };
+        /**
+         * AutomationFilterId
+         * @description Filter by `Automation.id`.
+         */
+        AutomationFilterId: {
+            /**
+             * Any
+             * @description A list of automation ids to include
+             */
+            any_?: string[] | null;
         };
         /**
          * AutomationFilterName
@@ -3502,11 +3730,19 @@ export interface components {
             /**
              * All
              * @description A list of tags. Automations will be returned only if their tags are a superset of the list
+             * @example [
+             *       "tag-1",
+             *       "tag-2"
+             *     ]
              */
             all_?: string[] | null;
             /**
              * Any
              * @description A list of tags. Automations will be returned if their tags contain any of the tags in the list
+             * @example [
+             *       "tag-1",
+             *       "tag-2"
+             *     ]
              */
             any_?: string[] | null;
             /**
@@ -3558,22 +3794,22 @@ export interface components {
              * Trigger
              * @description The criteria for which events this Automation covers and how it will respond to the presence or absence of those events
              */
-            trigger: components["schemas"]["EventTrigger"] | components["schemas"]["CompoundTrigger-Input"] | components["schemas"]["SequenceTrigger-Input"];
+            trigger: components["schemas"]["EventTrigger-Input"] | components["schemas"]["CompoundTrigger-Input"] | components["schemas"]["SequenceTrigger-Input"];
             /**
              * Actions
              * @description The actions to perform when this Automation triggers
              */
-            actions: (components["schemas"]["DoNothing"] | components["schemas"]["RunDeployment"] | components["schemas"]["PauseDeployment"] | components["schemas"]["ResumeDeployment"] | components["schemas"]["CancelFlowRun"] | components["schemas"]["ChangeFlowRunState"] | components["schemas"]["PauseWorkQueue"] | components["schemas"]["ResumeWorkQueue"] | components["schemas"]["SendNotification"] | components["schemas"]["CallWebhook"] | components["schemas"]["PauseAutomation"] | components["schemas"]["ResumeAutomation"] | components["schemas"]["SuspendFlowRun"] | components["schemas"]["ResumeFlowRun"] | components["schemas"]["PauseWorkPool"] | components["schemas"]["ResumeWorkPool"])[];
+            actions: (components["schemas"]["DoNothing"] | components["schemas"]["RunDeployment-Input"] | components["schemas"]["PauseDeployment"] | components["schemas"]["ResumeDeployment"] | components["schemas"]["CancelFlowRun"] | components["schemas"]["DeleteFlowRun"] | components["schemas"]["ChangeFlowRunState"] | components["schemas"]["PauseWorkQueue"] | components["schemas"]["ResumeWorkQueue"] | components["schemas"]["SendNotification"] | components["schemas"]["CallWebhook"] | components["schemas"]["PauseAutomation"] | components["schemas"]["ResumeAutomation"] | components["schemas"]["SuspendFlowRun"] | components["schemas"]["ResumeFlowRun"] | components["schemas"]["PauseWorkPool"] | components["schemas"]["ResumeWorkPool"])[];
             /**
              * Actions On Trigger
              * @description The actions to perform when an Automation goes into a triggered state
              */
-            actions_on_trigger?: (components["schemas"]["DoNothing"] | components["schemas"]["RunDeployment"] | components["schemas"]["PauseDeployment"] | components["schemas"]["ResumeDeployment"] | components["schemas"]["CancelFlowRun"] | components["schemas"]["ChangeFlowRunState"] | components["schemas"]["PauseWorkQueue"] | components["schemas"]["ResumeWorkQueue"] | components["schemas"]["SendNotification"] | components["schemas"]["CallWebhook"] | components["schemas"]["PauseAutomation"] | components["schemas"]["ResumeAutomation"] | components["schemas"]["SuspendFlowRun"] | components["schemas"]["ResumeFlowRun"] | components["schemas"]["PauseWorkPool"] | components["schemas"]["ResumeWorkPool"])[];
+            actions_on_trigger?: (components["schemas"]["DoNothing"] | components["schemas"]["RunDeployment-Input"] | components["schemas"]["PauseDeployment"] | components["schemas"]["ResumeDeployment"] | components["schemas"]["CancelFlowRun"] | components["schemas"]["DeleteFlowRun"] | components["schemas"]["ChangeFlowRunState"] | components["schemas"]["PauseWorkQueue"] | components["schemas"]["ResumeWorkQueue"] | components["schemas"]["SendNotification"] | components["schemas"]["CallWebhook"] | components["schemas"]["PauseAutomation"] | components["schemas"]["ResumeAutomation"] | components["schemas"]["SuspendFlowRun"] | components["schemas"]["ResumeFlowRun"] | components["schemas"]["PauseWorkPool"] | components["schemas"]["ResumeWorkPool"])[];
             /**
              * Actions On Resolve
              * @description The actions to perform when an Automation goes into a resolving state
              */
-            actions_on_resolve?: (components["schemas"]["DoNothing"] | components["schemas"]["RunDeployment"] | components["schemas"]["PauseDeployment"] | components["schemas"]["ResumeDeployment"] | components["schemas"]["CancelFlowRun"] | components["schemas"]["ChangeFlowRunState"] | components["schemas"]["PauseWorkQueue"] | components["schemas"]["ResumeWorkQueue"] | components["schemas"]["SendNotification"] | components["schemas"]["CallWebhook"] | components["schemas"]["PauseAutomation"] | components["schemas"]["ResumeAutomation"] | components["schemas"]["SuspendFlowRun"] | components["schemas"]["ResumeFlowRun"] | components["schemas"]["PauseWorkPool"] | components["schemas"]["ResumeWorkPool"])[];
+            actions_on_resolve?: (components["schemas"]["DoNothing"] | components["schemas"]["RunDeployment-Input"] | components["schemas"]["PauseDeployment"] | components["schemas"]["ResumeDeployment"] | components["schemas"]["CancelFlowRun"] | components["schemas"]["DeleteFlowRun"] | components["schemas"]["ChangeFlowRunState"] | components["schemas"]["PauseWorkQueue"] | components["schemas"]["ResumeWorkQueue"] | components["schemas"]["SendNotification"] | components["schemas"]["CallWebhook"] | components["schemas"]["PauseAutomation"] | components["schemas"]["ResumeAutomation"] | components["schemas"]["SuspendFlowRun"] | components["schemas"]["ResumeFlowRun"] | components["schemas"]["PauseWorkPool"] | components["schemas"]["ResumeWorkPool"])[];
         };
         /**
          * BlockDocument
@@ -3744,6 +3980,7 @@ export interface components {
             /**
              * Like
              * @description A string to match block names against. This can include SQL wildcard characters like `%` and `_`.
+             * @example my-block%
              */
             like_?: string | null;
         };
@@ -3889,6 +4126,10 @@ export interface components {
             /**
              * All
              * @description A list of block capabilities. Block entities will be returned only if an associated block schema has a superset of the defined capabilities.
+             * @example [
+             *       "write-storage",
+             *       "read-storage"
+             *     ]
              */
             all_?: string[] | null;
         };
@@ -3911,6 +4152,10 @@ export interface components {
             /**
              * Any
              * @description A list of block schema versions.
+             * @example [
+             *       "2.0.0",
+             *       "2.1.0"
+             *     ]
              */
             any_?: string[] | null;
         };
@@ -4019,6 +4264,7 @@ export interface components {
             /**
              * Like
              * @description A case-insensitive partial match. For example,  passing 'marvin' will match 'marvin', 'sad-Marvin', and 'marvin-robot'.
+             * @example marvin
              */
             like_?: string | null;
         };
@@ -4047,8 +4293,8 @@ export interface components {
             /** Code Example */
             code_example?: string | null;
         };
-        /** Body_average_flow_run_lateness_flow_runs_lateness_post */
-        Body_average_flow_run_lateness_flow_runs_lateness_post: {
+        /** Body_average_flow_run_lateness */
+        Body_average_flow_run_lateness: {
             flows?: components["schemas"]["FlowFilter"] | null;
             flow_runs?: components["schemas"]["FlowRunFilter"] | null;
             task_runs?: components["schemas"]["TaskRunFilter"] | null;
@@ -4056,8 +4302,8 @@ export interface components {
             work_pools?: components["schemas"]["WorkPoolFilter"] | null;
             work_pool_queues?: components["schemas"]["WorkQueueFilter"] | null;
         };
-        /** Body_bulk_decrement_active_slots_v2_concurrency_limits_decrement_post */
-        Body_bulk_decrement_active_slots_v2_concurrency_limits_decrement_post: {
+        /** Body_bulk_decrement_active_slots */
+        Body_bulk_decrement_active_slots: {
             /** Slots */
             slots: number;
             /** Names */
@@ -4070,8 +4316,8 @@ export interface components {
              */
             create_if_missing?: boolean;
         };
-        /** Body_bulk_decrement_active_slots_with_lease_v2_concurrency_limits_decrement_with_lease_post */
-        Body_bulk_decrement_active_slots_with_lease_v2_concurrency_limits_decrement_with_lease_post: {
+        /** Body_bulk_decrement_active_slots_with_lease */
+        Body_bulk_decrement_active_slots_with_lease: {
             /**
              * Lease Id
              * Format: uuid
@@ -4079,8 +4325,41 @@ export interface components {
              */
             lease_id: string;
         };
-        /** Body_bulk_increment_active_slots_v2_concurrency_limits_increment_post */
-        Body_bulk_increment_active_slots_v2_concurrency_limits_increment_post: {
+        /** Body_bulk_delete_deployments */
+        Body_bulk_delete_deployments: {
+            /** @description Filter criteria for deployments to delete */
+            deployments?: components["schemas"]["DeploymentFilter"] | null;
+            /**
+             * Limit
+             * @description Maximum number of deployments to delete. Defaults to 50.
+             * @default 50
+             */
+            limit: number;
+        };
+        /** Body_bulk_delete_flow_runs */
+        Body_bulk_delete_flow_runs: {
+            /** @description Filter criteria for flow runs to delete */
+            flow_runs?: components["schemas"]["FlowRunFilter"] | null;
+            /**
+             * Limit
+             * @description Maximum number of flow runs to delete. Defaults to 50.
+             * @default 50
+             */
+            limit: number;
+        };
+        /** Body_bulk_delete_flows */
+        Body_bulk_delete_flows: {
+            /** @description Filter criteria for flows to delete */
+            flows?: components["schemas"]["FlowFilter"] | null;
+            /**
+             * Limit
+             * @description Maximum number of flows to delete. Defaults to 50.
+             * @default 50
+             */
+            limit: number;
+        };
+        /** Body_bulk_increment_active_slots */
+        Body_bulk_increment_active_slots: {
             /** Slots */
             slots: number;
             /** Names */
@@ -4097,8 +4376,8 @@ export interface components {
              */
             create_if_missing?: boolean | null;
         };
-        /** Body_bulk_increment_active_slots_with_lease_v2_concurrency_limits_increment_with_lease_post */
-        Body_bulk_increment_active_slots_with_lease_v2_concurrency_limits_increment_with_lease_post: {
+        /** Body_bulk_increment_active_slots_with_lease */
+        Body_bulk_increment_active_slots_with_lease: {
             /** Slots */
             slots: number;
             /** Names */
@@ -4118,17 +4397,27 @@ export interface components {
             /** @description The holder of the lease with type (flow_run, task_run, or deployment) and id. */
             holder?: components["schemas"]["ConcurrencyLeaseHolder"] | null;
         };
-        /** Body_clear_database_admin_database_clear_post */
-        Body_clear_database_admin_database_clear_post: {
+        /** Body_bulk_set_flow_run_state */
+        Body_bulk_set_flow_run_state: {
+            /** @description Filter criteria for flow runs to update */
+            flow_runs?: components["schemas"]["FlowRunFilter"] | null;
+            /** @description The state to set */
+            state: components["schemas"]["StateCreate"];
             /**
-             * Confirm
-             * @description Pass confirm=True to confirm you want to modify the database.
+             * Force
+             * @description If false, orchestration rules will be applied that may alter or prevent the state transition. If True, orchestration rules are not applied.
              * @default false
              */
-            confirm: boolean;
+            force: boolean;
+            /**
+             * Limit
+             * @description Maximum number of flow runs to update. Defaults to 50.
+             * @default 50
+             */
+            limit: number;
         };
-        /** Body_count_account_events_events_count_by__countable__post */
-        Body_count_account_events_events_count_by__countable__post: {
+        /** Body_count_account_events */
+        Body_count_account_events: {
             filter: components["schemas"]["EventFilter"];
             /** @default day */
             time_unit: components["schemas"]["TimeUnit"];
@@ -4138,27 +4427,40 @@ export interface components {
              */
             time_interval: number;
         };
-        /** Body_count_artifacts_artifacts_count_post */
-        Body_count_artifacts_artifacts_count_post: {
-            artifacts?: components["schemas"]["ArtifactFilter"];
-            flow_runs?: components["schemas"]["FlowRunFilter"];
-            task_runs?: components["schemas"]["TaskRunFilter"];
-            flows?: components["schemas"]["FlowFilter"];
-            deployments?: components["schemas"]["DeploymentFilter"];
+        /** Body_count_artifacts */
+        Body_count_artifacts: {
+            artifacts?: components["schemas"]["ArtifactFilter"] | null;
+            flow_runs?: components["schemas"]["FlowRunFilter"] | null;
+            task_runs?: components["schemas"]["TaskRunFilter"] | null;
+            flows?: components["schemas"]["FlowFilter"] | null;
+            deployments?: components["schemas"]["DeploymentFilter"] | null;
         };
-        /** Body_count_block_documents_block_documents_count_post */
-        Body_count_block_documents_block_documents_count_post: {
+        /** Body_count_automations */
+        Body_count_automations: {
+            automations?: components["schemas"]["AutomationFilter"] | null;
+        };
+        /** Body_count_block_documents */
+        Body_count_block_documents: {
             block_documents?: components["schemas"]["BlockDocumentFilter"] | null;
             block_types?: components["schemas"]["BlockTypeFilter"] | null;
             block_schemas?: components["schemas"]["BlockSchemaFilter"] | null;
         };
-        /** Body_count_deployments_by_flow_ui_flows_count_deployments_post */
-        Body_count_deployments_by_flow_ui_flows_count_deployments_post: {
+        /** Body_count_deployments */
+        Body_count_deployments: {
+            flows?: components["schemas"]["FlowFilter"] | null;
+            flow_runs?: components["schemas"]["FlowRunFilter"] | null;
+            task_runs?: components["schemas"]["TaskRunFilter"] | null;
+            deployments?: components["schemas"]["DeploymentFilter"] | null;
+            work_pools?: components["schemas"]["WorkPoolFilter"] | null;
+            work_pool_queues?: components["schemas"]["WorkQueueFilter"] | null;
+        };
+        /** Body_count_deployments_by_flow */
+        Body_count_deployments_by_flow: {
             /** Flow Ids */
             flow_ids: string[];
         };
-        /** Body_count_deployments_deployments_count_post */
-        Body_count_deployments_deployments_count_post: {
+        /** Body_count_flow_runs */
+        Body_count_flow_runs: {
             flows?: components["schemas"]["FlowFilter"] | null;
             flow_runs?: components["schemas"]["FlowRunFilter"] | null;
             task_runs?: components["schemas"]["TaskRunFilter"] | null;
@@ -4166,62 +4468,44 @@ export interface components {
             work_pools?: components["schemas"]["WorkPoolFilter"] | null;
             work_pool_queues?: components["schemas"]["WorkQueueFilter"] | null;
         };
-        /** Body_count_flow_runs_flow_runs_count_post */
-        Body_count_flow_runs_flow_runs_count_post: {
+        /** Body_count_flows */
+        Body_count_flows: {
             flows?: components["schemas"]["FlowFilter"] | null;
             flow_runs?: components["schemas"]["FlowRunFilter"] | null;
             task_runs?: components["schemas"]["TaskRunFilter"] | null;
             deployments?: components["schemas"]["DeploymentFilter"] | null;
             work_pools?: components["schemas"]["WorkPoolFilter"] | null;
-            work_pool_queues?: components["schemas"]["WorkQueueFilter"] | null;
         };
-        /** Body_count_flows_flows_count_post */
-        Body_count_flows_flows_count_post: {
-            flows?: components["schemas"]["FlowFilter"];
-            flow_runs?: components["schemas"]["FlowRunFilter"];
-            task_runs?: components["schemas"]["TaskRunFilter"];
-            deployments?: components["schemas"]["DeploymentFilter"];
-            work_pools?: components["schemas"]["WorkPoolFilter"];
+        /** Body_count_latest_artifacts */
+        Body_count_latest_artifacts: {
+            artifacts?: components["schemas"]["ArtifactCollectionFilter"] | null;
+            flow_runs?: components["schemas"]["FlowRunFilter"] | null;
+            task_runs?: components["schemas"]["TaskRunFilter"] | null;
+            flows?: components["schemas"]["FlowFilter"] | null;
+            deployments?: components["schemas"]["DeploymentFilter"] | null;
         };
-        /** Body_count_latest_artifacts_artifacts_latest_count_post */
-        Body_count_latest_artifacts_artifacts_latest_count_post: {
-            artifacts?: components["schemas"]["ArtifactCollectionFilter"];
-            flow_runs?: components["schemas"]["FlowRunFilter"];
-            task_runs?: components["schemas"]["TaskRunFilter"];
-            flows?: components["schemas"]["FlowFilter"];
-            deployments?: components["schemas"]["DeploymentFilter"];
+        /** Body_count_task_runs */
+        Body_count_task_runs: {
+            flows?: components["schemas"]["FlowFilter"] | null;
+            flow_runs?: components["schemas"]["FlowRunFilter"] | null;
+            task_runs?: components["schemas"]["TaskRunFilter"] | null;
+            deployments?: components["schemas"]["DeploymentFilter"] | null;
         };
-        /** Body_count_task_runs_by_flow_run_ui_flow_runs_count_task_runs_post */
-        Body_count_task_runs_by_flow_run_ui_flow_runs_count_task_runs_post: {
+        /** Body_count_task_runs_by_flow_run */
+        Body_count_task_runs_by_flow_run: {
             /** Flow Run Ids */
             flow_run_ids: string[];
         };
-        /** Body_count_task_runs_task_runs_count_post */
-        Body_count_task_runs_task_runs_count_post: {
-            flows?: components["schemas"]["FlowFilter"];
-            flow_runs?: components["schemas"]["FlowRunFilter"];
-            task_runs?: components["schemas"]["TaskRunFilter"];
-            deployments?: components["schemas"]["DeploymentFilter"];
-        };
-        /** Body_count_variables_variables_count_post */
-        Body_count_variables_variables_count_post: {
+        /** Body_count_variables */
+        Body_count_variables: {
             variables?: components["schemas"]["VariableFilter"] | null;
         };
-        /** Body_count_work_pools_work_pools_count_post */
-        Body_count_work_pools_work_pools_count_post: {
+        /** Body_count_work_pools */
+        Body_count_work_pools: {
             work_pools?: components["schemas"]["WorkPoolFilter"] | null;
         };
-        /** Body_create_database_admin_database_create_post */
-        Body_create_database_admin_database_create_post: {
-            /**
-             * Confirm
-             * @description Pass confirm=True to confirm you want to modify the database.
-             * @default false
-             */
-            confirm: boolean;
-        };
-        /** Body_create_flow_run_input_flow_runs__id__input_post */
-        Body_create_flow_run_input_flow_runs__id__input_post: {
+        /** Body_create_flow_run_input */
+        Body_create_flow_run_input: {
             /**
              * Key
              * @description The input key
@@ -4229,7 +4513,6 @@ export interface components {
             key: string;
             /**
              * Value
-             * Format: binary
              * @description The value of the input
              */
             value: string;
@@ -4239,8 +4522,8 @@ export interface components {
              */
             sender?: string | null;
         };
-        /** Body_decrement_concurrency_limits_v1_concurrency_limits_decrement_post */
-        Body_decrement_concurrency_limits_v1_concurrency_limits_decrement_post: {
+        /** Body_decrement_concurrency_limits_v1 */
+        Body_decrement_concurrency_limits_v1: {
             /**
              * Names
              * @description The tags to release a slot for
@@ -4253,17 +4536,8 @@ export interface components {
              */
             task_run_id: string;
         };
-        /** Body_drop_database_admin_database_drop_post */
-        Body_drop_database_admin_database_drop_post: {
-            /**
-             * Confirm
-             * @description Pass confirm=True to confirm you want to modify the database.
-             * @default false
-             */
-            confirm: boolean;
-        };
-        /** Body_filter_flow_run_input_flow_runs__id__input_filter_post */
-        Body_filter_flow_run_input_flow_runs__id__input_filter_post: {
+        /** Body_filter_flow_run_input */
+        Body_filter_flow_run_input: {
             /**
              * Prefix
              * @description The input key prefix
@@ -4282,8 +4556,8 @@ export interface components {
              */
             exclude_keys: string[];
         };
-        /** Body_flow_run_history_flow_runs_history_post */
-        Body_flow_run_history_flow_runs_history_post: {
+        /** Body_flow_run_history */
+        Body_flow_run_history: {
             /**
              * History Start
              * Format: date-time
@@ -4297,11 +4571,11 @@ export interface components {
              */
             history_end: string;
             /**
-             * History Interval
+             * History Interval Seconds
              * Format: time-delta
              * @description The size of each history interval, in seconds. Must be at least 1 second.
              */
-            history_interval: number;
+            history_interval_seconds: number;
             flows?: components["schemas"]["FlowFilter"] | null;
             flow_runs?: components["schemas"]["FlowRunFilter"] | null;
             task_runs?: components["schemas"]["TaskRunFilter"] | null;
@@ -4309,27 +4583,8 @@ export interface components {
             work_pools?: components["schemas"]["WorkPoolFilter"] | null;
             work_queues?: components["schemas"]["WorkQueueFilter"] | null;
         };
-        /** Body_get_scheduled_flow_runs_for_deployments_deployments_get_scheduled_flow_runs_post */
-        Body_get_scheduled_flow_runs_for_deployments_deployments_get_scheduled_flow_runs_post: {
-            /**
-             * Deployment Ids
-             * @description The deployment IDs to get scheduled runs for
-             */
-            deployment_ids: string[];
-            /**
-             * Scheduled Before
-             * Format: date-time
-             * @description The maximum time to look for scheduled flow runs
-             */
-            scheduled_before?: string;
-            /**
-             * Limit
-             * @description Defaults to PREFECT_API_DEFAULT_LIMIT if not provided.
-             */
-            limit?: number;
-        };
-        /** Body_get_scheduled_flow_runs_work_pools__name__get_scheduled_flow_runs_post */
-        Body_get_scheduled_flow_runs_work_pools__name__get_scheduled_flow_runs_post: {
+        /** Body_get_scheduled_flow_runs */
+        Body_get_scheduled_flow_runs: {
             /**
              * Work Queue Names
              * @description The names of work pool queues
@@ -4349,12 +4604,31 @@ export interface components {
             scheduled_after?: string;
             /**
              * Limit
-             * @description Defaults to PREFECT_API_DEFAULT_LIMIT if not provided.
+             * @description Defaults to PREFECT_SERVER_API_DEFAULT_LIMIT if not provided.
              */
-            limit?: number;
+            limit?: number | null;
         };
-        /** Body_increment_concurrency_limits_v1_concurrency_limits_increment_post */
-        Body_increment_concurrency_limits_v1_concurrency_limits_increment_post: {
+        /** Body_get_scheduled_flow_runs_for_deployments */
+        Body_get_scheduled_flow_runs_for_deployments: {
+            /**
+             * Deployment Ids
+             * @description The deployment IDs to get scheduled runs for
+             */
+            deployment_ids: string[];
+            /**
+             * Scheduled Before
+             * Format: date-time
+             * @description The maximum time to look for scheduled flow runs
+             */
+            scheduled_before?: string;
+            /**
+             * Limit
+             * @description Defaults to PREFECT_SERVER_API_DEFAULT_LIMIT if not provided.
+             */
+            limit?: number | null;
+        };
+        /** Body_increment_concurrency_limits_v1 */
+        Body_increment_concurrency_limits_v1: {
             /**
              * Names
              * @description The tags to acquire a slot for
@@ -4367,13 +4641,13 @@ export interface components {
              */
             task_run_id: string;
         };
-        /** Body_next_runs_by_flow_ui_flows_next_runs_post */
-        Body_next_runs_by_flow_ui_flows_next_runs_post: {
+        /** Body_next_runs_by_flow */
+        Body_next_runs_by_flow: {
             /** Flow Ids */
             flow_ids: string[];
         };
-        /** Body_paginate_deployments_deployments_paginate_post */
-        Body_paginate_deployments_deployments_paginate_post: {
+        /** Body_paginate_deployments */
+        Body_paginate_deployments: {
             /**
              * Page
              * @default 1
@@ -4389,12 +4663,12 @@ export interface components {
             sort: components["schemas"]["DeploymentSort"];
             /**
              * Limit
-             * @description Defaults to PREFECT_API_DEFAULT_LIMIT if not provided.
+             * @description Defaults to PREFECT_SERVER_API_DEFAULT_LIMIT if not provided.
              */
-            limit?: number;
+            limit?: number | null;
         };
-        /** Body_paginate_flow_runs_flow_runs_paginate_post */
-        Body_paginate_flow_runs_flow_runs_paginate_post: {
+        /** Body_paginate_flow_runs */
+        Body_paginate_flow_runs: {
             /** @default ID_DESC */
             sort: components["schemas"]["FlowRunSort"];
             /**
@@ -4410,12 +4684,12 @@ export interface components {
             work_pool_queues?: components["schemas"]["WorkQueueFilter"] | null;
             /**
              * Limit
-             * @description Defaults to PREFECT_API_DEFAULT_LIMIT if not provided.
+             * @description Defaults to PREFECT_SERVER_API_DEFAULT_LIMIT if not provided.
              */
-            limit?: number;
+            limit?: number | null;
         };
-        /** Body_paginate_flows_flows_paginate_post */
-        Body_paginate_flows_flows_paginate_post: {
+        /** Body_paginate_flows */
+        Body_paginate_flows: {
             /**
              * Page
              * @default 1
@@ -4430,12 +4704,12 @@ export interface components {
             sort: components["schemas"]["FlowSort"];
             /**
              * Limit
-             * @description Defaults to PREFECT_API_DEFAULT_LIMIT if not provided.
+             * @description Defaults to PREFECT_SERVER_API_DEFAULT_LIMIT if not provided.
              */
-            limit?: number;
+            limit?: number | null;
         };
-        /** Body_paginate_task_runs_task_runs_paginate_post */
-        Body_paginate_task_runs_task_runs_paginate_post: {
+        /** Body_paginate_task_runs */
+        Body_paginate_task_runs: {
             /** @default ID_DESC */
             sort: components["schemas"]["TaskRunSort"];
             /**
@@ -4449,12 +4723,12 @@ export interface components {
             deployments?: components["schemas"]["DeploymentFilter"] | null;
             /**
              * Limit
-             * @description Defaults to PREFECT_API_DEFAULT_LIMIT if not provided.
+             * @description Defaults to PREFECT_SERVER_API_DEFAULT_LIMIT if not provided.
              */
-            limit?: number;
+            limit?: number | null;
         };
-        /** Body_read_all_concurrency_limits_v2_v2_concurrency_limits_filter_post */
-        Body_read_all_concurrency_limits_v2_v2_concurrency_limits_filter_post: {
+        /** Body_read_all_concurrency_limits_v2 */
+        Body_read_all_concurrency_limits_v2: {
             /**
              * Offset
              * @default 0
@@ -4462,34 +4736,34 @@ export interface components {
             offset: number;
             /**
              * Limit
-             * @description Defaults to PREFECT_API_DEFAULT_LIMIT if not provided.
+             * @description Defaults to PREFECT_SERVER_API_DEFAULT_LIMIT if not provided.
              */
-            limit?: number;
+            limit?: number | null;
         };
-        /** Body_read_artifacts_artifacts_filter_post */
-        Body_read_artifacts_artifacts_filter_post: {
+        /** Body_read_artifacts */
+        Body_read_artifacts: {
             /** @default ID_DESC */
-            sort: components["schemas"]["ArtifactSort"];
+            sort: components["schemas"]["ArtifactSort"] | null;
             /**
              * Offset
              * @default 0
              */
-            offset: number;
-            artifacts?: components["schemas"]["ArtifactFilter"];
-            flow_runs?: components["schemas"]["FlowRunFilter"];
-            task_runs?: components["schemas"]["TaskRunFilter"];
-            flows?: components["schemas"]["FlowFilter"];
-            deployments?: components["schemas"]["DeploymentFilter"];
+            offset: number | null;
+            artifacts?: components["schemas"]["ArtifactFilter"] | null;
+            flow_runs?: components["schemas"]["FlowRunFilter"] | null;
+            task_runs?: components["schemas"]["TaskRunFilter"] | null;
+            flows?: components["schemas"]["FlowFilter"] | null;
+            deployments?: components["schemas"]["DeploymentFilter"] | null;
             /**
              * Limit
-             * @description Defaults to PREFECT_API_DEFAULT_LIMIT if not provided.
+             * @description Defaults to PREFECT_SERVER_API_DEFAULT_LIMIT if not provided.
              */
-            limit?: number;
+            limit?: number | null;
         };
-        /** Body_read_automations_automations_filter_post */
-        Body_read_automations_automations_filter_post: {
+        /** Body_read_automations */
+        Body_read_automations: {
             /** @default NAME_ASC */
-            sort: components["schemas"]["AutomationSort"];
+            sort: components["schemas"]["AutomationSort"] | null;
             /**
              * Offset
              * @default 0
@@ -4498,12 +4772,12 @@ export interface components {
             automations?: components["schemas"]["AutomationFilter"] | null;
             /**
              * Limit
-             * @description Defaults to PREFECT_API_DEFAULT_LIMIT if not provided.
+             * @description Defaults to PREFECT_SERVER_API_DEFAULT_LIMIT if not provided.
              */
-            limit?: number;
+            limit?: number | null;
         };
-        /** Body_read_block_documents_block_documents_filter_post */
-        Body_read_block_documents_block_documents_filter_post: {
+        /** Body_read_block_documents */
+        Body_read_block_documents: {
             block_documents?: components["schemas"]["BlockDocumentFilter"] | null;
             block_types?: components["schemas"]["BlockTypeFilter"] | null;
             block_schemas?: components["schemas"]["BlockSchemaFilter"] | null;
@@ -4519,15 +4793,15 @@ export interface components {
              * Offset
              * @default 0
              */
-            offset: number;
+            offset: number | null;
             /**
              * Limit
-             * @description Defaults to PREFECT_API_DEFAULT_LIMIT if not provided.
+             * @description Defaults to PREFECT_SERVER_API_DEFAULT_LIMIT if not provided.
              */
-            limit?: number;
+            limit?: number | null;
         };
-        /** Body_read_block_schemas_block_schemas_filter_post */
-        Body_read_block_schemas_block_schemas_filter_post: {
+        /** Body_read_block_schemas */
+        Body_read_block_schemas: {
             block_schemas?: components["schemas"]["BlockSchemaFilter"] | null;
             /**
              * Offset
@@ -4536,12 +4810,12 @@ export interface components {
             offset: number;
             /**
              * Limit
-             * @description Defaults to PREFECT_API_DEFAULT_LIMIT if not provided.
+             * @description Defaults to PREFECT_SERVER_API_DEFAULT_LIMIT if not provided.
              */
-            limit?: number;
+            limit?: number | null;
         };
-        /** Body_read_block_types_block_types_filter_post */
-        Body_read_block_types_block_types_filter_post: {
+        /** Body_read_block_types */
+        Body_read_block_types: {
             block_types?: components["schemas"]["BlockTypeFilter"] | null;
             block_schemas?: components["schemas"]["BlockSchemaFilter"] | null;
             /**
@@ -4551,12 +4825,12 @@ export interface components {
             offset: number;
             /**
              * Limit
-             * @description Defaults to PREFECT_API_DEFAULT_LIMIT if not provided.
+             * @description Defaults to PREFECT_SERVER_API_DEFAULT_LIMIT if not provided.
              */
-            limit?: number;
+            limit?: number | null;
         };
-        /** Body_read_concurrency_limits_concurrency_limits_filter_post */
-        Body_read_concurrency_limits_concurrency_limits_filter_post: {
+        /** Body_read_concurrency_limits */
+        Body_read_concurrency_limits: {
             /**
              * Offset
              * @default 0
@@ -4564,12 +4838,12 @@ export interface components {
             offset: number;
             /**
              * Limit
-             * @description Defaults to PREFECT_API_DEFAULT_LIMIT if not provided.
+             * @description Defaults to PREFECT_SERVER_API_DEFAULT_LIMIT if not provided.
              */
-            limit?: number;
+            limit?: number | null;
         };
-        /** Body_read_dashboard_task_run_counts_ui_task_runs_dashboard_counts_post */
-        Body_read_dashboard_task_run_counts_ui_task_runs_dashboard_counts_post: {
+        /** Body_read_dashboard_task_run_counts */
+        Body_read_dashboard_task_run_counts: {
             task_runs: components["schemas"]["TaskRunFilter"];
             flows?: components["schemas"]["FlowFilter"] | null;
             flow_runs?: components["schemas"]["FlowRunFilter"] | null;
@@ -4577,8 +4851,8 @@ export interface components {
             work_pools?: components["schemas"]["WorkPoolFilter"] | null;
             work_queues?: components["schemas"]["WorkQueueFilter"] | null;
         };
-        /** Body_read_deployments_deployments_filter_post */
-        Body_read_deployments_deployments_filter_post: {
+        /** Body_read_deployments */
+        Body_read_deployments: {
             /**
              * Offset
              * @default 0
@@ -4591,15 +4865,15 @@ export interface components {
             work_pools?: components["schemas"]["WorkPoolFilter"] | null;
             work_pool_queues?: components["schemas"]["WorkQueueFilter"] | null;
             /** @default NAME_ASC */
-            sort: components["schemas"]["DeploymentSort"];
+            sort: components["schemas"]["DeploymentSort"] | null;
             /**
              * Limit
-             * @description Defaults to PREFECT_API_DEFAULT_LIMIT if not provided.
+             * @description Defaults to PREFECT_SERVER_API_DEFAULT_LIMIT if not provided.
              */
-            limit?: number;
+            limit?: number | null;
         };
-        /** Body_read_events_events_filter_post */
-        Body_read_events_events_filter_post: {
+        /** Body_read_events */
+        Body_read_events: {
             /** @description Additional optional filter criteria to narrow down the set of Events */
             filter?: components["schemas"]["EventFilter"] | null;
             /**
@@ -4609,8 +4883,8 @@ export interface components {
              */
             limit: number;
         };
-        /** Body_read_flow_run_history_ui_flow_runs_history_post */
-        Body_read_flow_run_history_ui_flow_runs_history_post: {
+        /** Body_read_flow_run_history */
+        Body_read_flow_run_history: {
             /** @default EXPECTED_START_TIME_DESC */
             sort: components["schemas"]["FlowRunSort"];
             /**
@@ -4629,10 +4903,10 @@ export interface components {
             deployments?: components["schemas"]["DeploymentFilter"];
             work_pools?: components["schemas"]["WorkPoolFilter"];
         };
-        /** Body_read_flow_runs_flow_runs_filter_post */
-        Body_read_flow_runs_flow_runs_filter_post: {
+        /** Body_read_flow_runs */
+        Body_read_flow_runs: {
             /** @default ID_DESC */
-            sort: components["schemas"]["FlowRunSort"];
+            sort: components["schemas"]["FlowRunSort"] | null;
             /**
              * Offset
              * @default 0
@@ -4646,68 +4920,68 @@ export interface components {
             work_pool_queues?: components["schemas"]["WorkQueueFilter"] | null;
             /**
              * Limit
-             * @description Defaults to PREFECT_API_DEFAULT_LIMIT if not provided.
+             * @description Defaults to PREFECT_SERVER_API_DEFAULT_LIMIT if not provided.
              */
-            limit?: number;
+            limit?: number | null;
         };
-        /** Body_read_flows_flows_filter_post */
-        Body_read_flows_flows_filter_post: {
+        /** Body_read_flows */
+        Body_read_flows: {
             /**
              * Offset
              * @default 0
              */
             offset: number;
-            flows?: components["schemas"]["FlowFilter"];
-            flow_runs?: components["schemas"]["FlowRunFilter"];
-            task_runs?: components["schemas"]["TaskRunFilter"];
-            deployments?: components["schemas"]["DeploymentFilter"];
-            work_pools?: components["schemas"]["WorkPoolFilter"];
+            flows?: components["schemas"]["FlowFilter"] | null;
+            flow_runs?: components["schemas"]["FlowRunFilter"] | null;
+            task_runs?: components["schemas"]["TaskRunFilter"] | null;
+            deployments?: components["schemas"]["DeploymentFilter"] | null;
+            work_pools?: components["schemas"]["WorkPoolFilter"] | null;
             /** @default NAME_ASC */
-            sort: components["schemas"]["FlowSort"];
+            sort: components["schemas"]["FlowSort"] | null;
             /**
              * Limit
-             * @description Defaults to PREFECT_API_DEFAULT_LIMIT if not provided.
+             * @description Defaults to PREFECT_SERVER_API_DEFAULT_LIMIT if not provided.
              */
-            limit?: number;
+            limit?: number | null;
         };
-        /** Body_read_latest_artifacts_artifacts_latest_filter_post */
-        Body_read_latest_artifacts_artifacts_latest_filter_post: {
+        /** Body_read_latest_artifacts */
+        Body_read_latest_artifacts: {
             /** @default ID_DESC */
-            sort: components["schemas"]["ArtifactCollectionSort"];
+            sort: components["schemas"]["ArtifactCollectionSort"] | null;
             /**
              * Offset
              * @default 0
              */
-            offset: number;
-            artifacts?: components["schemas"]["ArtifactCollectionFilter"];
-            flow_runs?: components["schemas"]["FlowRunFilter"];
-            task_runs?: components["schemas"]["TaskRunFilter"];
-            flows?: components["schemas"]["FlowFilter"];
-            deployments?: components["schemas"]["DeploymentFilter"];
+            offset: number | null;
+            artifacts?: components["schemas"]["ArtifactCollectionFilter"] | null;
+            flow_runs?: components["schemas"]["FlowRunFilter"] | null;
+            task_runs?: components["schemas"]["TaskRunFilter"] | null;
+            flows?: components["schemas"]["FlowFilter"] | null;
+            deployments?: components["schemas"]["DeploymentFilter"] | null;
             /**
              * Limit
-             * @description Defaults to PREFECT_API_DEFAULT_LIMIT if not provided.
+             * @description Defaults to PREFECT_SERVER_API_DEFAULT_LIMIT if not provided.
              */
-            limit?: number;
+            limit?: number | null;
         };
-        /** Body_read_logs_logs_filter_post */
-        Body_read_logs_logs_filter_post: {
+        /** Body_read_logs */
+        Body_read_logs: {
             /**
              * Offset
              * @default 0
              */
-            offset: number;
+            offset: number | null;
             logs?: components["schemas"]["LogFilter"] | null;
             /** @default TIMESTAMP_ASC */
             sort: components["schemas"]["LogSort"];
             /**
              * Limit
-             * @description Defaults to PREFECT_API_DEFAULT_LIMIT if not provided.
+             * @description Defaults to PREFECT_SERVER_API_DEFAULT_LIMIT if not provided.
              */
-            limit?: number;
+            limit?: number | null;
         };
-        /** Body_read_saved_searches_saved_searches_filter_post */
-        Body_read_saved_searches_saved_searches_filter_post: {
+        /** Body_read_saved_searches */
+        Body_read_saved_searches: {
             /**
              * Offset
              * @default 0
@@ -4715,21 +4989,21 @@ export interface components {
             offset: number;
             /**
              * Limit
-             * @description Defaults to PREFECT_API_DEFAULT_LIMIT if not provided.
+             * @description Defaults to PREFECT_SERVER_API_DEFAULT_LIMIT if not provided.
              */
-            limit?: number;
+            limit?: number | null;
         };
-        /** Body_read_task_run_counts_by_state_ui_task_runs_count_post */
-        Body_read_task_run_counts_by_state_ui_task_runs_count_post: {
+        /** Body_read_task_run_counts_by_state */
+        Body_read_task_run_counts_by_state: {
             flows?: components["schemas"]["FlowFilter"] | null;
             flow_runs?: components["schemas"]["FlowRunFilter"] | null;
             task_runs?: components["schemas"]["TaskRunFilter"] | null;
             deployments?: components["schemas"]["DeploymentFilter"] | null;
         };
-        /** Body_read_task_runs_task_runs_filter_post */
-        Body_read_task_runs_task_runs_filter_post: {
+        /** Body_read_task_runs */
+        Body_read_task_runs: {
             /** @default ID_DESC */
-            sort: components["schemas"]["TaskRunSort"];
+            sort: components["schemas"]["TaskRunSort"] | null;
             /**
              * Offset
              * @default 0
@@ -4741,17 +5015,17 @@ export interface components {
             deployments?: components["schemas"]["DeploymentFilter"] | null;
             /**
              * Limit
-             * @description Defaults to PREFECT_API_DEFAULT_LIMIT if not provided.
+             * @description Defaults to PREFECT_SERVER_API_DEFAULT_LIMIT if not provided.
              */
-            limit?: number;
+            limit?: number | null;
         };
-        /** Body_read_task_workers_task_workers_filter_post */
-        Body_read_task_workers_task_workers_filter_post: {
+        /** Body_read_task_workers */
+        Body_read_task_workers: {
             /** @description The task worker filter */
             task_worker_filter?: components["schemas"]["TaskWorkerFilter"] | null;
         };
-        /** Body_read_variables_variables_filter_post */
-        Body_read_variables_variables_filter_post: {
+        /** Body_read_variables */
+        Body_read_variables: {
             /**
              * Offset
              * @default 0
@@ -4759,15 +5033,48 @@ export interface components {
             offset: number;
             variables?: components["schemas"]["VariableFilter"] | null;
             /** @default NAME_ASC */
-            sort: components["schemas"]["VariableSort"];
+            sort: components["schemas"]["VariableSort"] | null;
             /**
              * Limit
-             * @description Defaults to PREFECT_API_DEFAULT_LIMIT if not provided.
+             * @description Defaults to PREFECT_SERVER_API_DEFAULT_LIMIT if not provided.
              */
-            limit?: number;
+            limit?: number | null;
         };
-        /** Body_read_work_pools_work_pools_filter_post */
-        Body_read_work_pools_work_pools_filter_post: {
+        /** Body_read_work_pool_concurrency_status */
+        Body_read_work_pool_concurrency_status: {
+            /**
+             * Page
+             * @default 1
+             */
+            page: number;
+            /**
+             * Flow Run Limit
+             * @description Max flow runs per queue
+             * @default 10
+             */
+            flow_run_limit: number;
+            /**
+             * Limit
+             * @description Defaults to PREFECT_SERVER_API_DEFAULT_LIMIT if not provided.
+             */
+            limit?: number | null;
+        };
+        /** Body_read_work_pool_queues */
+        Body_read_work_pool_queues: {
+            work_queues?: components["schemas"]["WorkQueueFilter"] | null;
+            /**
+             * Offset
+             * @default 0
+             */
+            offset: number | null;
+            /**
+             * Limit
+             * @description Defaults to PREFECT_SERVER_API_DEFAULT_LIMIT if not provided.
+             */
+            limit?: number | null;
+        };
+        /** Body_read_work_pools */
+        Body_read_work_pools: {
             work_pools?: components["schemas"]["WorkPoolFilter"] | null;
             /**
              * Offset
@@ -4776,12 +5083,25 @@ export interface components {
             offset: number;
             /**
              * Limit
-             * @description Defaults to PREFECT_API_DEFAULT_LIMIT if not provided.
+             * @description Defaults to PREFECT_SERVER_API_DEFAULT_LIMIT if not provided.
              */
-            limit?: number;
+            limit?: number | null;
         };
-        /** Body_read_work_queue_runs_work_queues__id__get_runs_post */
-        Body_read_work_queue_runs_work_queues__id__get_runs_post: {
+        /** Body_read_work_queue_concurrency_status */
+        Body_read_work_queue_concurrency_status: {
+            /**
+             * Page
+             * @default 1
+             */
+            page: number;
+            /**
+             * Limit
+             * @description Defaults to PREFECT_SERVER_API_DEFAULT_LIMIT if not provided.
+             */
+            limit?: number | null;
+        };
+        /** Body_read_work_queue_runs */
+        Body_read_work_queue_runs: {
             /**
              * Scheduled Before
              * Format: date-time
@@ -4790,54 +5110,40 @@ export interface components {
             scheduled_before?: string;
             /**
              * Limit
-             * @description Defaults to PREFECT_API_DEFAULT_LIMIT if not provided.
+             * @description Defaults to PREFECT_SERVER_API_DEFAULT_LIMIT if not provided.
              */
-            limit?: number;
+            limit?: number | null;
         };
-        /** Body_read_work_queues_work_pools__work_pool_name__queues_filter_post */
-        Body_read_work_queues_work_pools__work_pool_name__queues_filter_post: {
-            work_queues?: components["schemas"]["WorkQueueFilter"];
+        /** Body_read_work_queues */
+        Body_read_work_queues: {
             /**
              * Offset
              * @default 0
              */
-            offset: number;
-            /**
-             * Limit
-             * @description Defaults to PREFECT_API_DEFAULT_LIMIT if not provided.
-             */
-            limit?: number;
-        };
-        /** Body_read_work_queues_work_queues_filter_post */
-        Body_read_work_queues_work_queues_filter_post: {
-            /**
-             * Offset
-             * @default 0
-             */
-            offset: number;
+            offset: number | null;
             work_queues?: components["schemas"]["WorkQueueFilter"] | null;
             /**
              * Limit
-             * @description Defaults to PREFECT_API_DEFAULT_LIMIT if not provided.
+             * @description Defaults to PREFECT_SERVER_API_DEFAULT_LIMIT if not provided.
              */
-            limit?: number;
+            limit?: number | null;
         };
-        /** Body_read_workers_work_pools__work_pool_name__workers_filter_post */
-        Body_read_workers_work_pools__work_pool_name__workers_filter_post: {
+        /** Body_read_workers */
+        Body_read_workers: {
             workers?: components["schemas"]["WorkerFilter"] | null;
             /**
              * Offset
              * @default 0
              */
-            offset: number;
+            offset: number | null;
             /**
              * Limit
-             * @description Defaults to PREFECT_API_DEFAULT_LIMIT if not provided.
+             * @description Defaults to PREFECT_SERVER_API_DEFAULT_LIMIT if not provided.
              */
-            limit?: number;
+            limit?: number | null;
         };
-        /** Body_renew_concurrency_lease_v2_concurrency_limits_leases__lease_id__renew_post */
-        Body_renew_concurrency_lease_v2_concurrency_limits_leases__lease_id__renew_post: {
+        /** Body_renew_concurrency_lease */
+        Body_renew_concurrency_lease: {
             /**
              * Lease Duration
              * @description The duration of the lease in seconds.
@@ -4845,23 +5151,23 @@ export interface components {
              */
             lease_duration: number;
         };
-        /** Body_reset_concurrency_limit_by_tag_concurrency_limits_tag__tag__reset_post */
-        Body_reset_concurrency_limit_by_tag_concurrency_limits_tag__tag__reset_post: {
+        /** Body_reset_concurrency_limit_by_tag */
+        Body_reset_concurrency_limit_by_tag: {
             /**
              * Slot Override
              * @description Manual override for active concurrency limit slots.
              */
             slot_override?: string[] | null;
         };
-        /** Body_resume_flow_run_flow_runs__id__resume_post */
-        Body_resume_flow_run_flow_runs__id__resume_post: {
+        /** Body_resume_flow_run */
+        Body_resume_flow_run: {
             /** Run Input */
             run_input?: {
                 [key: string]: unknown;
             } | null;
         };
-        /** Body_schedule_deployment_deployments__id__schedule_post */
-        Body_schedule_deployment_deployments__id__schedule_post: {
+        /** Body_schedule_deployment */
+        Body_schedule_deployment: {
             /**
              * Start Time
              * Format: date-time
@@ -4891,8 +5197,8 @@ export interface components {
              */
             max_runs?: number;
         };
-        /** Body_set_flow_run_state_flow_runs__id__set_state_post */
-        Body_set_flow_run_state_flow_runs__id__set_state_post: {
+        /** Body_set_flow_run_state */
+        Body_set_flow_run_state: {
             /** @description The intended state. */
             state: components["schemas"]["StateCreate"];
             /**
@@ -4902,8 +5208,8 @@ export interface components {
              */
             force: boolean;
         };
-        /** Body_set_task_run_state_task_runs__id__set_state_post */
-        Body_set_task_run_state_task_runs__id__set_state_post: {
+        /** Body_set_task_run_state */
+        Body_set_task_run_state: {
             /** @description The intended state. */
             state: components["schemas"]["StateCreate"];
             /**
@@ -4913,8 +5219,8 @@ export interface components {
              */
             force: boolean;
         };
-        /** Body_task_run_history_task_runs_history_post */
-        Body_task_run_history_task_runs_history_post: {
+        /** Body_task_run_history */
+        Body_task_run_history: {
             /**
              * History Start
              * Format: date-time
@@ -4928,18 +5234,18 @@ export interface components {
              */
             history_end: string;
             /**
-             * History Interval
+             * History Interval Seconds
              * Format: time-delta
              * @description The size of each history interval, in seconds. Must be at least 1 second.
              */
-            history_interval: number;
-            flows?: components["schemas"]["FlowFilter"];
-            flow_runs?: components["schemas"]["FlowRunFilter"];
-            task_runs?: components["schemas"]["TaskRunFilter"];
-            deployments?: components["schemas"]["DeploymentFilter"];
+            history_interval_seconds: number;
+            flows?: components["schemas"]["FlowFilter"] | null;
+            flow_runs?: components["schemas"]["FlowRunFilter"] | null;
+            task_runs?: components["schemas"]["TaskRunFilter"] | null;
+            deployments?: components["schemas"]["DeploymentFilter"] | null;
         };
-        /** Body_validate_obj_ui_schemas_validate_post */
-        Body_validate_obj_ui_schemas_validate_post: {
+        /** Body_validate_obj */
+        Body_validate_obj: {
             /** Schema */
             schema: {
                 [key: string]: unknown;
@@ -4949,8 +5255,8 @@ export interface components {
                 [key: string]: unknown;
             };
         };
-        /** Body_worker_heartbeat_work_pools__work_pool_name__workers_heartbeat_post */
-        Body_worker_heartbeat_work_pools__work_pool_name__workers_heartbeat_post: {
+        /** Body_worker_heartbeat */
+        Body_worker_heartbeat: {
             /**
              * Name
              * @description The worker process name
@@ -4961,6 +5267,34 @@ export interface components {
              * @description The worker's heartbeat interval in seconds
              */
             heartbeat_interval_seconds?: number | null;
+            /**
+             * Return Id
+             * @description Return the worker ID. Defaults to false.
+             */
+            return_id?: boolean;
+        };
+        /**
+         * CLISettings
+         * @description Settings for controlling CLI behavior
+         */
+        CLISettings: {
+            /**
+             * Colors
+             * @description If True, use colors in CLI output. If `False`, output will not include colors codes.
+             * @default true
+             */
+            colors: boolean;
+            /**
+             * Prompt
+             * @description If `True`, use interactive prompts in CLI commands. If `False`, no interactive prompts will be used. If `None`, the value will be dynamically determined based on the presence of an interactive-enabled terminal.
+             */
+            prompt?: boolean | null;
+            /**
+             * Wrap Lines
+             * @description If `True`, wrap text by inserting new lines in long lines in CLI output. If `False`, output will not be wrapped.
+             * @default true
+             */
+            wrap_lines: boolean;
         };
         /**
          * CallWebhook
@@ -5021,6 +5355,133 @@ export interface components {
              * @description An optional message to associate with the state change
              */
             message?: string | null;
+            /**
+             * Force
+             * @description Force the state change even if the transition is not allowed
+             * @default false
+             */
+            force: boolean;
+        };
+        /**
+         * ClientMetricsSettings
+         * @description Settings for controlling metrics reporting from the client
+         */
+        ClientMetricsSettings: {
+            /**
+             * Enabled
+             * @description Whether or not to enable Prometheus metrics in the client.
+             * @default false
+             */
+            enabled: boolean;
+            /**
+             * Port
+             * @description The port to expose the client Prometheus metrics on.
+             * @default 4201
+             */
+            port: number;
+        };
+        /**
+         * ClientSettings
+         * @description Settings for controlling API client behavior
+         */
+        ClientSettings: {
+            /**
+             * Max Retries
+             * @description The maximum number of retries to perform on failed HTTP requests.
+             *             Defaults to 5. Set to 0 to disable retries.
+             *             See `PREFECT_CLIENT_RETRY_EXTRA_CODES` for details on which HTTP status codes are
+             *             retried.
+             * @default 5
+             */
+            max_retries: number;
+            /**
+             * Retry Jitter Factor
+             * @description A value greater than or equal to zero to control the amount of jitter added to retried
+             *             client requests. Higher values introduce larger amounts of jitter.
+             *             Set to 0 to disable jitter. See `clamped_poisson_interval` for details on the how jitter
+             *             can affect retry lengths.
+             * @default 0.2
+             */
+            retry_jitter_factor: number;
+            /**
+             * Retry Extra Codes
+             * @description A list of extra HTTP status codes to retry on. Defaults to an empty list.
+             *             429, 502 and 503 are always retried. Please note that not all routes are idempotent and retrying
+             *             may result in unexpected behavior.
+             * @example 404,429,503
+             * @example 429
+             * @example [
+             *       404,
+             *       429,
+             *       503
+             *     ]
+             */
+            retry_extra_codes?: string | number | number[] | null;
+            /**
+             * Csrf Support Enabled
+             * @description Determines if CSRF token handling is active in the Prefect client for API
+             *             requests.
+             *
+             *             When enabled (`True`), the client automatically manages CSRF tokens by
+             *             retrieving, storing, and including them in applicable state-changing requests
+             * @default true
+             */
+            csrf_support_enabled: boolean;
+            /**
+             * Custom Headers
+             * @description Custom HTTP headers to include with every API request to the Prefect server.
+             *             Headers are specified as key-value pairs. Note that headers like 'User-Agent'
+             *             and CSRF-related headers are managed by Prefect and cannot be overridden.
+             * @example {
+             *       "X-Custom-Header": "value"
+             *     }
+             * @example {
+             *       "Authorization": "Bearer token"
+             *     }
+             */
+            custom_headers?: {
+                [key: string]: string;
+            };
+            /**
+             * Server Version Check Enabled
+             * @description Whether the client should check the server's API version on startup.
+             *             When disabled, the client will skip the call to /admin/version that
+             *             normally runs once per client context entry.  This is useful for worker
+             *             subprocesses that inherit a known-compatible server configuration and
+             *             do not need to repeat the version handshake.
+             * @default true
+             */
+            server_version_check_enabled: boolean;
+            metrics?: components["schemas"]["ClientMetricsSettings"];
+        };
+        /**
+         * CloudSettings
+         * @description Settings for interacting with Prefect Cloud
+         */
+        CloudSettings: {
+            /**
+             * Api Url
+             * @description API URL for Prefect Cloud. Used for authentication with Prefect Cloud.
+             * @default https://api.prefect.cloud/api
+             */
+            api_url: string;
+            /**
+             * Enable Orchestration Telemetry
+             * @description Whether or not to enable orchestration telemetry.
+             * @default true
+             */
+            enable_orchestration_telemetry: boolean;
+            /**
+             * Max Log Size
+             * @description Maximum size in characters for a single log when sending logs to Prefect Cloud.
+             * @default 25000
+             */
+            max_log_size: number;
+            /**
+             * Ui Url
+             * @description The URL of the Prefect Cloud UI. If not set, the client will attempt to infer it.
+             */
+            ui_url?: string | null;
         };
         /**
          * CompoundTrigger
@@ -5041,9 +5502,9 @@ export interface components {
              */
             id?: string;
             /** Triggers */
-            triggers: (components["schemas"]["EventTrigger"] | components["schemas"]["CompoundTrigger-Input"] | components["schemas"]["SequenceTrigger-Input"])[];
+            triggers: (components["schemas"]["EventTrigger-Input"] | components["schemas"]["CompoundTrigger-Input"] | components["schemas"]["SequenceTrigger-Input"])[];
             /** Within */
-            within: number | null;
+            within: number | string | null;
             /** Require */
             require: number | ("any" | "all");
         };
@@ -5066,7 +5527,7 @@ export interface components {
              */
             id?: string;
             /** Triggers */
-            triggers: (components["schemas"]["EventTrigger"] | components["schemas"]["CompoundTrigger-Output"] | components["schemas"]["SequenceTrigger-Output"])[];
+            triggers: (components["schemas"]["EventTrigger-Output"] | components["schemas"]["CompoundTrigger-Output"] | components["schemas"]["SequenceTrigger-Output"])[];
             /** Within */
             within: number | null;
             /** Require */
@@ -5269,6 +5730,11 @@ export interface components {
          */
         ConcurrencyOptions: {
             collision_strategy: components["schemas"]["ConcurrencyLimitStrategy"];
+            /**
+             * Grace Period Seconds
+             * @description Grace period in seconds for infrastructure to start before concurrency slots are revoked. If not set, falls back to server setting.
+             */
+            grace_period_seconds?: number | null;
         };
         /**
          * Constant
@@ -5379,9 +5845,15 @@ export interface components {
          *             2nd friday of a month by setting the days of month and the weekday.
          */
         CronSchedule: {
-            /** Cron */
+            /**
+             * Cron
+             * @example 0 0 * * *
+             */
             cron: string;
-            /** Timezone */
+            /**
+             * Timezone
+             * @example America/New_York
+             */
             timezone?: string | null;
             /**
              * Day Or
@@ -5418,6 +5890,18 @@ export interface components {
              */
             expiration: string;
         };
+        /**
+         * DeleteFlowRun
+         * @description Deletes a flow run associated with the trigger
+         */
+        DeleteFlowRun: {
+            /**
+             * Type
+             * @default delete-flow-run
+             * @constant
+             */
+            type: "delete-flow-run";
+        };
         /** DependencyResult */
         DependencyResult: {
             /**
@@ -5444,6 +5928,14 @@ export interface components {
             untrackable_result: boolean;
         };
         /**
+         * DeploymentBulkDeleteResponse
+         * @description Response from bulk deployment deletion.
+         */
+        DeploymentBulkDeleteResponse: {
+            /** Deleted */
+            deleted?: string[];
+        };
+        /**
          * DeploymentCreate
          * @description Data used by the Prefect REST API to create a deployment.
          */
@@ -5451,6 +5943,7 @@ export interface components {
             /**
              * Name
              * @description The name of the deployment.
+             * @example my-deployment
              */
             name: string;
             /**
@@ -5507,11 +6000,19 @@ export interface components {
             /**
              * Tags
              * @description A list of deployment tags.
+             * @example [
+             *       "tag-1",
+             *       "tag-2"
+             *     ]
              */
             tags?: string[];
             /**
              * Labels
              * @description A dictionary of key-value labels. Values can be strings, numbers, or booleans.
+             * @example {
+             *       "key": "value1",
+             *       "key2": 42
+             *     }
              */
             labels?: {
                 [key: string]: boolean | number | string;
@@ -5525,6 +6026,7 @@ export interface components {
             /**
              * Work Pool Name
              * @description The name of the deployment's work pool.
+             * @example my-work-pool
              */
             work_pool_name?: string | null;
             /** Storage Document Id */
@@ -5622,11 +6124,16 @@ export interface components {
             /**
              * Any
              * @description A list of deployment names to include
+             * @example [
+             *       "my-deployment-1",
+             *       "my-deployment-2"
+             *     ]
              */
             any_?: string[] | null;
             /**
              * Like
              * @description A case-insensitive partial match. For example,  passing 'marvin' will match 'marvin', 'sad-Marvin', and 'marvin-robot'.
+             * @example marvin
              */
             like_?: string | null;
         };
@@ -5654,11 +6161,19 @@ export interface components {
             /**
              * All
              * @description A list of tags. Deployments will be returned only if their tags are a superset of the list
+             * @example [
+             *       "tag-1",
+             *       "tag-2"
+             *     ]
              */
             all_?: string[] | null;
             /**
              * Any
              * @description A list of tags to include
+             * @example [
+             *       "tag-1",
+             *       "tag-2"
+             *     ]
              */
             any_?: string[] | null;
             /**
@@ -5675,6 +6190,10 @@ export interface components {
             /**
              * Any
              * @description A list of work queue names to include
+             * @example [
+             *       "work_queue_1",
+             *       "work_queue_2"
+             *     ]
              */
             any_?: string[] | null;
         };
@@ -5688,6 +6207,7 @@ export interface components {
             /**
              * Name
              * @description The name of the flow run. Defaults to a random slug if not specified.
+             * @example my-flow-run
              */
             name?: string;
             /** Parameters */
@@ -5710,6 +6230,10 @@ export interface components {
             /**
              * Tags
              * @description A list of tags for the flow run.
+             * @example [
+             *       "tag-1",
+             *       "tag-2"
+             *     ]
              */
             tags?: string[];
             /**
@@ -5720,6 +6244,10 @@ export interface components {
             /**
              * Labels
              * @description A dictionary of key-value labels. Values can be strings, numbers, or booleans.
+             * @example {
+             *       "key": "value1",
+             *       "key2": 42
+             *     }
              */
             labels?: {
                 [key: string]: boolean | number | string;
@@ -5829,11 +6357,19 @@ export interface components {
             /**
              * Tags
              * @description A list of tags for the deployment
+             * @example [
+             *       "tag-1",
+             *       "tag-2"
+             *     ]
              */
             tags?: string[];
             /**
              * Labels
              * @description A dictionary of key-value labels. Values can be strings, numbers, or booleans.
+             * @example {
+             *       "key": "value1",
+             *       "key2": 42
+             *     }
              */
             labels?: {
                 [key: string]: boolean | number | string;
@@ -5843,6 +6379,11 @@ export interface components {
              * @description The work queue for the deployment. If no work queue is set, work will not be scheduled.
              */
             work_queue_name?: string | null;
+            /**
+             * Work Queue Id
+             * @description The id of the work pool queue to which this deployment is assigned.
+             */
+            work_queue_id?: string | null;
             /**
              * Last Polled
              * @description The last time the deployment was polled for status updates.
@@ -5925,7 +6466,7 @@ export interface components {
              * Schedule
              * @description The schedule for the deployment.
              */
-            schedule: components["schemas"]["IntervalSchedule"] | components["schemas"]["CronSchedule"] | components["schemas"]["RRuleSchedule"];
+            schedule: components["schemas"]["IntervalSchedule-Output"] | components["schemas"]["CronSchedule"] | components["schemas"]["RRuleSchedule"];
             /**
              * Active
              * @description Whether or not the schedule is active.
@@ -5962,7 +6503,7 @@ export interface components {
              * Schedule
              * @description The schedule for the deployment.
              */
-            schedule: components["schemas"]["IntervalSchedule"] | components["schemas"]["CronSchedule"] | components["schemas"]["RRuleSchedule"];
+            schedule: components["schemas"]["IntervalSchedule-Input"] | components["schemas"]["CronSchedule"] | components["schemas"]["RRuleSchedule"];
             /**
              * Max Scheduled Runs
              * @description The maximum number of scheduled runs for the schedule.
@@ -5980,6 +6521,11 @@ export interface components {
              * @description A unique identifier for the schedule.
              */
             slug?: string | null;
+            /**
+             * Replaces
+             * @description The slug of an existing schedule that this schedule replaces. Used for renaming slugs.
+             */
+            replaces?: string | null;
         };
         /** DeploymentScheduleUpdate */
         DeploymentScheduleUpdate: {
@@ -5992,7 +6538,7 @@ export interface components {
              * Schedule
              * @description The schedule for the deployment.
              */
-            schedule?: components["schemas"]["IntervalSchedule"] | components["schemas"]["CronSchedule"] | components["schemas"]["RRuleSchedule"] | null;
+            schedule?: components["schemas"]["IntervalSchedule-Input"] | components["schemas"]["CronSchedule"] | components["schemas"]["RRuleSchedule"] | null;
             /**
              * Max Scheduled Runs
              * @description The maximum number of scheduled runs for the schedule.
@@ -6010,6 +6556,11 @@ export interface components {
              * @description A unique identifier for the schedule.
              */
             slug?: string | null;
+            /**
+             * Replaces
+             * @description The slug of an existing schedule that this schedule replaces. Used for renaming slugs.
+             */
+            replaces?: string | null;
         };
         /**
          * DeploymentSort
@@ -6072,6 +6623,10 @@ export interface components {
             /**
              * Tags
              * @description A list of deployment tags.
+             * @example [
+             *       "tag-1",
+             *       "tag-2"
+             *     ]
              */
             tags?: string[];
             /** Work Queue Name */
@@ -6079,6 +6634,7 @@ export interface components {
             /**
              * Work Pool Name
              * @description The name of the deployment's work pool.
+             * @example my-work-pool
              */
             work_pool_name?: string | null;
             /** Path */
@@ -6107,6 +6663,30 @@ export interface components {
             enforce_parameter_schema?: boolean | null;
             /** @description A description of this version of the deployment. */
             version_info?: components["schemas"]["VersionInfo"] | null;
+        };
+        /**
+         * DeploymentsSettings
+         * @description Settings for configuring deployments defaults
+         */
+        DeploymentsSettings: {
+            /**
+             * Clear Schedules On Empty
+             * @description Clear existing schedules when an empty schedules list is passed to RunnerDeployment.apply or aapply, including via prefect deploy. This opt-in setting will be removed when clearing becomes the default, after a deprecation period of at least six months or three minor releases, whichever is longer.
+             * @default false
+             */
+            clear_schedules_on_empty: boolean;
+            /**
+             * Default Work Pool Name
+             * @description The default work pool to use when creating deployments.
+             */
+            default_work_pool_name?: string | null;
+            /**
+             * Default Docker Build Namespace
+             * @description The default Docker namespace to use when building images.
+             * @example my-dockerhub-registry
+             * @example 4999999999999.dkr.ecr.us-east-2.amazonaws.com/my-ecr-repo
+             */
+            default_docker_build_namespace?: string | null;
         };
         /**
          * DoNothing
@@ -6371,6 +6951,10 @@ export interface components {
             /**
              * Query
              * @description Text search query string
+             * @example error
+             * @example error -debug
+             * @example "connection timeout"
+             * @example +required -excluded
              */
             query: string;
         };
@@ -6379,7 +6963,7 @@ export interface components {
          * @description A trigger that fires based on the presence or absence of events within a given
          *     period of time.
          */
-        EventTrigger: {
+        "EventTrigger-Input": {
             /**
              * Type
              * @default event
@@ -6392,13 +6976,90 @@ export interface components {
              * @description The unique ID of this trigger
              */
             id?: string;
-            /** @description Labels for resources which this trigger will match. */
-            match?: components["schemas"]["ResourceSpecification"];
+            /**
+             * Match
+             * @description Labels for resources which this trigger will match.
+             */
+            match?: components["schemas"]["ResourceSpecification"] | {
+                [key: string]: string | string[];
+            };
             /**
              * Match Related
              * @description Labels for related resources which this trigger will match.
              */
-            match_related?: components["schemas"]["ResourceSpecification"] | components["schemas"]["ResourceSpecification"][];
+            match_related?: components["schemas"]["ResourceSpecification"] | {
+                [key: string]: string | string[];
+            } | (components["schemas"]["ResourceSpecification"] | {
+                [key: string]: string | string[];
+            })[];
+            /**
+             * After
+             * @description The event(s) which must first been seen to fire this trigger.  If empty, then fire this trigger immediately.  Events may include trailing wildcards, like `prefect.flow-run.*`
+             */
+            after?: string[];
+            /**
+             * Expect
+             * @description The event(s) this trigger is expecting to see.  If empty, this trigger will match any event.  Events may include trailing wildcards, like `prefect.flow-run.*`
+             */
+            expect?: string[];
+            /**
+             * For Each
+             * @description Evaluate the trigger separately for each distinct value of these labels on the resource.  By default, labels refer to the primary resource of the triggering event.  You may also refer to labels from related resources by specifying `related:<role>:<label>`.  This will use the value of that label for the first related resource in that role.  For example, `"for_each": ["related:flow:prefect.resource.id"]` would evaluate the trigger for each flow.
+             */
+            for_each?: string[];
+            /**
+             * Posture
+             * @description The posture of this trigger, either Reactive or Proactive.  Reactive triggers respond to the _presence_ of the expected events, while Proactive triggers respond to the _absence_ of those expected events.
+             * @enum {string}
+             */
+            posture: "Reactive" | "Proactive";
+            /**
+             * Threshold
+             * @description The number of events required for this trigger to fire (for Reactive triggers), or the number of events expected (for Proactive triggers)
+             * @default 1
+             */
+            threshold: number;
+            /**
+             * Within
+             * @description The time period over which the events must occur.  For Reactive triggers, this may be as low as 0 seconds, but must be at least 10 seconds for Proactive triggers
+             * @default PT0S
+             */
+            within: number | string;
+        };
+        /**
+         * EventTrigger
+         * @description A trigger that fires based on the presence or absence of events within a given
+         *     period of time.
+         */
+        "EventTrigger-Output": {
+            /**
+             * Type
+             * @default event
+             * @constant
+             */
+            type: "event";
+            /**
+             * Id
+             * Format: uuid
+             * @description The unique ID of this trigger
+             */
+            id?: string;
+            /**
+             * Match
+             * @description Labels for resources which this trigger will match.
+             */
+            match?: components["schemas"]["ResourceSpecification"] | {
+                [key: string]: string | string[];
+            };
+            /**
+             * Match Related
+             * @description Labels for related resources which this trigger will match.
+             */
+            match_related?: components["schemas"]["ResourceSpecification"] | {
+                [key: string]: string | string[];
+            } | (components["schemas"]["ResourceSpecification"] | {
+                [key: string]: string | string[];
+            })[];
             /**
              * After
              * @description The event(s) which must first been seen to fire this trigger.  If empty, then fire this trigger immediately.  Events may include trailing wildcards, like `prefect.flow-run.*`
@@ -6434,6 +7095,41 @@ export interface components {
             within: number;
         };
         /**
+         * EventsSettings
+         * @description Settings for controlling events behavior
+         */
+        EventsSettings: {
+            /**
+             * Worker Max Queue Size
+             * @description Maximum number of events that can be queued for delivery to the
+             *             Prefect server. When the queue is full, new events are dropped with
+             *             a warning. Set to 0 for unbounded (the default).
+             *
+             *             Warning: setting this value too low may result in data loss as events
+             *             will be silently dropped when the queue is full.
+             * @default 0
+             */
+            worker_max_queue_size: number;
+        };
+        /**
+         * ExperimentsSettings
+         * @description Settings for configuring experimental features
+         */
+        ExperimentsSettings: {
+            /**
+             * Warn
+             * @description If `True`, warn on usage of experimental features.
+             * @default true
+             */
+            warn: boolean;
+            /**
+             * Aggregate Nested States
+             * @description Whether to aggregate nested collections of states when determining a flow or task run's final state. When enabled, returning nested collections of states (for example, the results of several `.map()` calls) aggregates the states at any depth, so a run fails if any nested state failed. When disabled (default), only a single state or a flat collection of states is aggregated and nested collections are treated as plain data, preserving the historical behavior.
+             * @default false
+             */
+            aggregate_nested_states: boolean;
+        };
+        /**
          * Flow
          * @description An ORM representation of flow data.
          */
@@ -6450,20 +7146,37 @@ export interface components {
             /**
              * Name
              * @description The name of the flow
+             * @example my-flow
              */
             name: string;
             /**
              * Tags
              * @description A list of flow tags
+             * @example [
+             *       "tag-1",
+             *       "tag-2"
+             *     ]
              */
             tags?: string[];
             /**
              * Labels
              * @description A dictionary of key-value labels. Values can be strings, numbers, or booleans.
+             * @example {
+             *       "key": "value1",
+             *       "key2": 42
+             *     }
              */
             labels?: {
                 [key: string]: boolean | number | string;
             } | null;
+        };
+        /**
+         * FlowBulkDeleteResponse
+         * @description Response from bulk flow deletion.
+         */
+        FlowBulkDeleteResponse: {
+            /** Deleted */
+            deleted?: string[];
         };
         /**
          * FlowCreate
@@ -6473,16 +7186,25 @@ export interface components {
             /**
              * Name
              * @description The name of the flow
+             * @example my-flow
              */
             name: string;
             /**
              * Tags
              * @description A list of flow tags
+             * @example [
+             *       "tag-1",
+             *       "tag-2"
+             *     ]
              */
             tags?: string[];
             /**
              * Labels
              * @description A dictionary of key-value labels. Values can be strings, numbers, or booleans.
+             * @example {
+             *       "key": "value1",
+             *       "key2": 42
+             *     }
              */
             labels?: {
                 [key: string]: boolean | number | string;
@@ -6533,6 +7255,11 @@ export interface components {
              * @description A list of flow ids to include
              */
             any_?: string[] | null;
+            /**
+             * Not Any
+             * @description A list of flow ids to exclude
+             */
+            not_any_?: string[] | null;
         };
         /**
          * FlowFilterName
@@ -6542,11 +7269,16 @@ export interface components {
             /**
              * Any
              * @description A list of flow names to include
+             * @example [
+             *       "my-flow-1",
+             *       "my-flow-2"
+             *     ]
              */
             any_?: string[] | null;
             /**
              * Like
              * @description A case-insensitive partial match. For example,  passing 'marvin' will match 'marvin', 'sad-Marvin', and 'marvin-robot'.
+             * @example marvin
              */
             like_?: string | null;
         };
@@ -6563,6 +7295,10 @@ export interface components {
             /**
              * All
              * @description A list of tags. Flows will be returned only if their tags are a superset of the list
+             * @example [
+             *       "tag-1",
+             *       "tag-2"
+             *     ]
              */
             all_?: string[] | null;
             /**
@@ -6601,6 +7337,7 @@ export interface components {
             /**
              * Name
              * @description The name of the flow run. Defaults to a random slug if not specified.
+             * @example my-flow-run
              */
             name?: string;
             /**
@@ -6622,6 +7359,7 @@ export interface components {
             /**
              * Deployment Version
              * @description The version of the deployment associated with this flow run.
+             * @example 1.0
              */
             deployment_version?: string | null;
             /**
@@ -6632,6 +7370,7 @@ export interface components {
             /**
              * Flow Version
              * @description The version of the flow executed in this flow run.
+             * @example 1.0
              */
             flow_version?: string | null;
             /**
@@ -6649,6 +7388,9 @@ export interface components {
             /**
              * Context
              * @description Additional context for the flow run.
+             * @example {
+             *       "my_var": "my_value"
+             *     }
              */
             context?: {
                 [key: string]: unknown;
@@ -6657,11 +7399,19 @@ export interface components {
             /**
              * Tags
              * @description A list of tags on the flow run
+             * @example [
+             *       "tag-1",
+             *       "tag-2"
+             *     ]
              */
             tags?: string[];
             /**
              * Labels
              * @description A dictionary of key-value labels. Values can be strings, numbers, or booleans.
+             * @example {
+             *       "key": "value1",
+             *       "key2": 42
+             *     }
              */
             labels?: {
                 [key: string]: boolean | number | string;
@@ -6756,6 +7506,30 @@ export interface components {
             } | null;
         };
         /**
+         * FlowRunBulkCreateResponse
+         * @description Response from bulk flow run creation.
+         */
+        FlowRunBulkCreateResponse: {
+            /** Results */
+            results?: components["schemas"]["FlowRunCreateResult"][];
+        };
+        /**
+         * FlowRunBulkDeleteResponse
+         * @description Response from bulk flow run deletion.
+         */
+        FlowRunBulkDeleteResponse: {
+            /** Deleted */
+            deleted?: string[];
+        };
+        /**
+         * FlowRunBulkSetStateResponse
+         * @description Response from bulk set state operation.
+         */
+        FlowRunBulkSetStateResponse: {
+            /** Results */
+            results?: components["schemas"]["FlowRunOrchestrationResult"][];
+        };
+        /**
          * FlowRunCreate
          * @description Data used by the Prefect REST API to create a flow run.
          */
@@ -6765,6 +7539,7 @@ export interface components {
             /**
              * Name
              * @description The name of the flow run. Defaults to a random slug if not specified.
+             * @example my-flow-run
              */
             name?: string;
             /**
@@ -6798,11 +7573,19 @@ export interface components {
             /**
              * Tags
              * @description A list of tags for the flow run.
+             * @example [
+             *       "tag-1",
+             *       "tag-2"
+             *     ]
              */
             tags?: string[];
             /**
              * Labels
              * @description A dictionary of key-value labels. Values can be strings, numbers, or booleans.
+             * @example {
+             *       "key": "value1",
+             *       "key2": 42
+             *     }
              */
             labels?: {
                 [key: string]: boolean | number | string;
@@ -6835,6 +7618,21 @@ export interface components {
              * @description DEPRECATED: The id of the deployment associated with this flow run, if available.
              */
             deployment_id?: string | null;
+        };
+        /**
+         * FlowRunCreateResult
+         * @description Per-run result for bulk create operations.
+         */
+        FlowRunCreateResult: {
+            /** Flow Run Id */
+            flow_run_id?: string | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "CREATED" | "FAILED";
+            /** Error */
+            error?: string | null;
         };
         /**
          * FlowRunFilter
@@ -6874,6 +7672,38 @@ export interface components {
             parent_task_run_id?: components["schemas"]["FlowRunFilterParentTaskRunId"] | null;
             /** @description Filter criteria for `FlowRun.idempotency_key` */
             idempotency_key?: components["schemas"]["FlowRunFilterIdempotencyKey"] | null;
+            /** @description Filter criteria for `FlowRun.created_by` */
+            created_by?: components["schemas"]["FlowRunFilterCreatedBy"] | null;
+        };
+        /**
+         * FlowRunFilterCreatedBy
+         * @description Filter by `FlowRun.created_by`.
+         */
+        FlowRunFilterCreatedBy: {
+            /**
+             * @description Operator for combining filter criteria. Defaults to 'and_'.
+             * @default and_
+             */
+            operator: components["schemas"]["Operator"];
+            /**
+             * Id
+             * @description A list of creator IDs to include
+             */
+            id_?: string[] | null;
+            /**
+             * Type
+             * @description A list of creator types to include. For example, 'DEPLOYMENT' for scheduled runs or 'AUTOMATION' for runs triggered by automations.
+             * @example [
+             *       "DEPLOYMENT",
+             *       "AUTOMATION"
+             *     ]
+             */
+            type_?: string[] | null;
+            /**
+             * Is Null
+             * @description If true, only include flow runs without a creator
+             */
+            is_null_?: boolean | null;
         };
         /**
          * FlowRunFilterDeploymentId
@@ -6984,11 +7814,16 @@ export interface components {
             /**
              * Any
              * @description A list of flow run names to include
+             * @example [
+             *       "my-flow-run-1",
+             *       "my-flow-run-2"
+             *     ]
              */
             any_?: string[] | null;
             /**
              * Like
              * @description A case-insensitive partial match. For example,  passing 'marvin' will match 'marvin', 'sad-Marvin', and 'marvin-robot'.
+             * @example marvin
              */
             like_?: string | null;
         };
@@ -7126,11 +7961,19 @@ export interface components {
             /**
              * All
              * @description A list of tags. Flow runs will be returned only if their tags are a superset of the list
+             * @example [
+             *       "tag-1",
+             *       "tag-2"
+             *     ]
              */
             all_?: string[] | null;
             /**
              * Any
              * @description A list of tags to include
+             * @example [
+             *       "tag-1",
+             *       "tag-2"
+             *     ]
              */
             any_?: string[] | null;
             /**
@@ -7152,6 +7995,10 @@ export interface components {
             /**
              * Any
              * @description A list of work queue names to include
+             * @example [
+             *       "work_queue_1",
+             *       "work_queue_2"
+             *     ]
              */
             any_?: string[] | null;
             /**
@@ -7192,6 +8039,21 @@ export interface components {
              * @description The sender of the input.
              */
             sender?: string | null;
+        };
+        /**
+         * FlowRunOrchestrationResult
+         * @description Per-run result for bulk state operations.
+         */
+        FlowRunOrchestrationResult: {
+            /**
+             * Flow Run Id
+             * Format: uuid
+             */
+            flow_run_id: string;
+            status: components["schemas"]["SetStateStatus"];
+            state?: components["schemas"]["State"] | null;
+            /** Details */
+            details: components["schemas"]["StateAcceptDetails"] | components["schemas"]["StateWaitDetails"] | components["schemas"]["StateRejectDetails"] | components["schemas"]["StateAbortDetails"];
         };
         /** FlowRunPaginationResponse */
         FlowRunPaginationResponse: {
@@ -7266,6 +8128,7 @@ export interface components {
             /**
              * Name
              * @description The name of the flow run. Defaults to a random slug if not specified.
+             * @example my-flow-run
              */
             name?: string;
             /**
@@ -7287,6 +8150,7 @@ export interface components {
             /**
              * Deployment Version
              * @description The version of the deployment associated with this flow run.
+             * @example 1.0
              */
             deployment_version?: string | null;
             /**
@@ -7302,6 +8166,7 @@ export interface components {
             /**
              * Flow Version
              * @description The version of the flow executed in this flow run.
+             * @example 1.0
              */
             flow_version?: string | null;
             /**
@@ -7319,6 +8184,9 @@ export interface components {
             /**
              * Context
              * @description Additional context for the flow run.
+             * @example {
+             *       "my_var": "my_val"
+             *     }
              */
             context?: {
                 [key: string]: unknown;
@@ -7327,11 +8195,19 @@ export interface components {
             /**
              * Tags
              * @description A list of tags on the flow run
+             * @example [
+             *       "tag-1",
+             *       "tag-2"
+             *     ]
              */
             tags?: string[];
             /**
              * Labels
              * @description A dictionary of key-value labels. Values can be strings, numbers, or booleans.
+             * @example {
+             *       "key": "value1",
+             *       "key2": 42
+             *     }
              */
             labels?: {
                 [key: string]: boolean | number | string;
@@ -7418,6 +8294,7 @@ export interface components {
             /**
              * Work Pool Name
              * @description The name of the flow run's work pool.
+             * @example my-work-pool
              */
             work_pool_name?: string | null;
             /** @description The current state of the flow run. */
@@ -7443,6 +8320,28 @@ export interface components {
              * Format: uuid
              */
             id: string;
+        };
+        /**
+         * FlowRunSlotSummary
+         * @description Summary of a flow run occupying a concurrency slot.
+         */
+        FlowRunSlotSummary: {
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Name */
+            name: string;
+            state_type?: components["schemas"]["StateType"] | null;
+            /** State Name */
+            state_name?: string | null;
+            /** Start Time */
+            start_time?: string | null;
+            /** State Timestamp */
+            state_timestamp?: string | null;
+            /** Time In Current State */
+            time_in_current_state?: number | null;
         };
         /**
          * FlowRunSort
@@ -7487,8 +8386,36 @@ export interface components {
             /**
              * Tags
              * @description A list of flow tags
+             * @example [
+             *       "tag-1",
+             *       "tag-2"
+             *     ]
              */
             tags?: string[];
+        };
+        /**
+         * FlowsSettings
+         * @description Settings for controlling flow behavior
+         */
+        FlowsSettings: {
+            /**
+             * Heartbeat Frequency
+             * @description Number of seconds between flow run heartbeats. Heartbeats are used to detect crashed flow runs.
+             * @default 180
+             */
+            heartbeat_frequency: number | null;
+            /**
+             * Default Retries
+             * @description This value sets the default number of retries for all flows.
+             * @default 0
+             */
+            default_retries: number;
+            /**
+             * Default Retry Delay Seconds
+             * @description This value sets the default retry delay seconds for all flows.
+             * @default 0
+             */
+            default_retry_delay_seconds: number | number[];
         };
         /**
          * GlobalConcurrencyLimitResponse
@@ -7587,10 +8514,13 @@ export interface components {
             /** Name */
             name: string;
         };
-        /** HTTPValidationError */
-        HTTPValidationError: {
+        /**
+         * HTTPErrorResponse
+         * @description An HTTP exception body, whose detail may contain any JSON value.
+         */
+        HTTPErrorResponse: {
             /** Detail */
-            detail?: components["schemas"]["ValidationError"][];
+            detail: unknown;
         };
         /**
          * HistoryResponse
@@ -7643,6 +8573,16 @@ export interface components {
              */
             sum_estimated_lateness: number;
         };
+        /** InternalSettings */
+        InternalSettings: {
+            /**
+             * Logging Level
+             * @description The default logging level for Prefect's internal machinery loggers.
+             * @default ERROR
+             * @enum {string}
+             */
+            logging_level: "DEBUG" | "INFO" | "WARNING" | "ERROR" | "CRITICAL";
+        };
         /**
          * IntervalSchedule
          * @description A schedule formed by adding `interval` increments to an `anchor_date`. If no
@@ -7671,16 +8611,77 @@ export interface components {
          *             if not provided, the current timestamp will be used.
          *         timezone (str, optional): a valid timezone string.
          */
-        IntervalSchedule: {
+        "IntervalSchedule-Input": {
+            /** Interval */
+            interval: number | string;
+            /**
+             * Anchor Date
+             * Format: date-time
+             * @example 2020-01-01T00:00:00Z
+             */
+            anchor_date?: string;
+            /**
+             * Timezone
+             * @example America/New_York
+             */
+            timezone?: string | null;
+        };
+        /**
+         * IntervalSchedule
+         * @description A schedule formed by adding `interval` increments to an `anchor_date`. If no
+         *     `anchor_date` is supplied, the current UTC time is used.  If a
+         *     timezone-naive datetime is provided for `anchor_date`, it is assumed to be
+         *     in the schedule's timezone (or UTC). Even if supplied with an IANA timezone,
+         *     anchor dates are always stored as UTC offsets, so a `timezone` can be
+         *     provided to determine localization behaviors like DST boundary handling. If
+         *     none is provided it will be inferred from the anchor date.
+         *
+         *     NOTE: If the `IntervalSchedule` `anchor_date` or `timezone` is provided in a
+         *     DST-observing timezone, then the schedule will adjust itself appropriately.
+         *     Intervals greater than 24 hours will follow DST conventions, while intervals
+         *     of less than 24 hours will follow UTC intervals. For example, an hourly
+         *     schedule will fire every UTC hour, even across DST boundaries. When clocks
+         *     are set back, this will result in two runs that *appear* to both be
+         *     scheduled for 1am local time, even though they are an hour apart in UTC
+         *     time. For longer intervals, like a daily schedule, the interval schedule
+         *     will adjust for DST boundaries so that the clock-hour remains constant. This
+         *     means that a daily schedule that always fires at 9am will observe DST and
+         *     continue to fire at 9am in the local time zone.
+         *
+         *     Args:
+         *         interval (datetime.timedelta): an interval to schedule on.
+         *         anchor_date (DateTime, optional): an anchor date to schedule increments against;
+         *             if not provided, the current timestamp will be used.
+         *         timezone (str, optional): a valid timezone string.
+         */
+        "IntervalSchedule-Output": {
             /** Interval */
             interval: number;
             /**
              * Anchor Date
              * Format: date-time
+             * @example 2020-01-01T00:00:00Z
              */
             anchor_date?: string;
-            /** Timezone */
+            /**
+             * Timezone
+             * @example America/New_York
+             */
             timezone?: string | null;
+        };
+        /**
+         * InvalidRequestResponse
+         * @description The 422 body sent by Prefect's request validation handler.
+         */
+        InvalidRequestResponse: {
+            /** Exception Message */
+            exception_message: string;
+            /** Exception Detail */
+            exception_detail: {
+                [key: string]: unknown;
+            }[];
+            /** Request Body */
+            request_body: unknown;
         };
         /**
          * Log
@@ -7727,6 +8728,11 @@ export interface components {
              * @description The task run ID associated with the log.
              */
             task_run_id?: string | null;
+            /**
+             * Worker Id
+             * @description The ID of the worker that wrote the log.
+             */
+            worker_id?: string | null;
         };
         /**
          * LogCreate
@@ -7758,6 +8764,8 @@ export interface components {
             flow_run_id?: string | null;
             /** Task Run Id */
             task_run_id?: string | null;
+            /** Worker Id */
+            worker_id?: string | null;
         };
         /**
          * LogFilter
@@ -7799,11 +8807,13 @@ export interface components {
             /**
              * Ge
              * @description Include logs with a level greater than or equal to this level
+             * @example 20
              */
             ge_?: number | null;
             /**
              * Le
              * @description Include logs with a level less than or equal to this level
+             * @example 50
              */
             le_?: number | null;
         };
@@ -7831,6 +8841,10 @@ export interface components {
             /**
              * Query
              * @description Text search query string
+             * @example error
+             * @example error -debug
+             * @example "connection timeout"
+             * @example +required -excluded
              */
             query: string;
         };
@@ -7856,6 +8870,103 @@ export interface components {
          * @enum {string}
          */
         LogSort: "TIMESTAMP_ASC" | "TIMESTAMP_DESC";
+        /**
+         * LoggingSettings
+         * @description Settings for controlling logging behavior
+         */
+        LoggingSettings: {
+            /**
+             * Level
+             * @description The default logging level for Prefect loggers.
+             * @default INFO
+             * @enum {string}
+             */
+            level: "DEBUG" | "INFO" | "WARNING" | "ERROR" | "CRITICAL";
+            /**
+             * Config Path
+             * Format: path
+             * @description A path to a logging configuration file. Defaults to $PREFECT_HOME/logging.yml
+             */
+            config_path?: string;
+            /**
+             * Extra Loggers
+             * @description Additional loggers to attach to Prefect logging at runtime.
+             */
+            extra_loggers?: string | string[] | null;
+            /**
+             * Log Prints
+             * @description If `True`, `print` statements in flows and tasks will be redirected to the Prefect logger for the given run.
+             * @default false
+             */
+            log_prints: boolean;
+            /**
+             * Colors
+             * @description If `True`, use colors in CLI output. If `False`, output will not include colors codes.
+             * @default true
+             */
+            colors: boolean;
+            /**
+             * Markup
+             * @description Whether to interpret strings wrapped in square brackets as a style.
+             *             This allows styles to be conveniently added to log messages, e.g.
+             *             `[red]This is a red message.[/red]`. However, the downside is, if enabled,
+             *             strings that contain square brackets may be inaccurately interpreted and
+             *             lead to incomplete output, e.g.
+             *             `[red]This is a red message.[/red]` may be interpreted as
+             *             `[red]This is a red message.[/red]`.
+             * @default false
+             */
+            markup: boolean;
+            to_api?: components["schemas"]["LoggingToAPISettings"];
+        };
+        /**
+         * LoggingToAPISettings
+         * @description Settings for controlling logging to the API
+         */
+        LoggingToAPISettings: {
+            /**
+             * Enabled
+             * @description If `True`, logs will be sent to the API.
+             * @default true
+             */
+            enabled: boolean;
+            /**
+             * Batch Interval
+             * @description The number of seconds between batched writes of logs to the API.
+             * @default 2
+             */
+            batch_interval: number;
+            /**
+             * Batch Size
+             * @description The number of logs to batch before sending to the API.
+             * @default 4000000
+             */
+            batch_size: number;
+            /**
+             * Max Log Size
+             * @description The maximum size in characters for a single log. When connected to Prefect Cloud, this value is capped at `PREFECT_CLOUD_MAX_LOG_SIZE` (default 25,000).
+             * @default 1000000
+             */
+            max_log_size: number;
+            /**
+             * When Missing Flow
+             * @description Controls the behavior when loggers attempt to send logs to the API handler from outside of a flow.
+             *
+             *             All logs sent to the API must be associated with a flow run. The API log handler can
+             *             only be used outside of a flow by manually providing a flow run identifier. Logs
+             *             that are not associated with a flow run will not be sent to the API. This setting can
+             *             be used to determine if a warning or error is displayed when the identifier is missing.
+             *
+             *             The following options are available:
+             *
+             *             - "warn": Log a warning message.
+             *             - "error": Raise an error.
+             *             - "ignore": Do not log a warning message or raise an error.
+             * @default warn
+             * @enum {string}
+             */
+            when_missing_flow: "warn" | "error" | "ignore";
+        };
         /** MinimalConcurrencyLimitResponse */
         MinimalConcurrencyLimitResponse: {
             /**
@@ -7899,6 +9010,40 @@ export interface components {
             /** Artifacts */
             artifacts: components["schemas"]["GraphArtifact"][];
         };
+        /**
+         * ObservedState
+         * @description An exact state type/name pair and the bounds of its retained transitions.
+         */
+        ObservedState: {
+            /**
+             * State Type
+             * @description The state type.
+             */
+            state_type: string;
+            /**
+             * State Name
+             * @description The exact state name.
+             */
+            state_name: string;
+            /**
+             * First Seen
+             * Format: date-time
+             * @description Earliest retained transition timestamp.
+             */
+            first_seen: string;
+            /**
+             * Last Seen
+             * Format: date-time
+             * @description Latest retained transition timestamp.
+             */
+            last_seen: string;
+        };
+        /**
+         * ObservedStateSort
+         * @description Supported ordering for observed state discovery.
+         * @enum {string}
+         */
+        ObservedStateSort: "NAME_ASC" | "LAST_SEEN_DESC";
         /**
          * Operator
          * @description Operators for combining filter criteria.
@@ -8026,6 +9171,51 @@ export interface components {
             work_queue_id?: string | null;
         };
         /**
+         * PluginsSettings
+         * @description Settings for configuring the plugin system.
+         *
+         *     Each field also accepts the legacy `PREFECT_EXPERIMENTS_PLUGINS_*` env-var
+         *     name. The system warns once at import time when any of those legacy names
+         *     is present in the environment. Legacy `[experiments.plugins]` TOML tables
+         *     are read as a lower-priority fallback for the same backward-compat reason.
+         */
+        PluginsSettings: {
+            /**
+             * Enabled
+             * @description Enable the plugin system.
+             * @default false
+             */
+            enabled: boolean;
+            /**
+             * Allow
+             * @description Comma-separated list of plugin names to allow. If set, only these plugins will be loaded.
+             */
+            allow?: string[] | null;
+            /**
+             * Deny
+             * @description Comma-separated list of plugin names to deny. These plugins will not be loaded.
+             */
+            deny?: string[] | null;
+            /**
+             * Setup Timeout Seconds
+             * @description Maximum time in seconds for all plugins to complete their setup hooks.
+             * @default 20
+             */
+            setup_timeout_seconds: number;
+            /**
+             * Strict
+             * @description If True, exit if a required plugin fails during setup.
+             * @default false
+             */
+            strict: boolean;
+            /**
+             * Safe Mode
+             * @description If True, load plugins but do not execute their hooks. Useful for testing.
+             * @default false
+             */
+            safe_mode: boolean;
+        };
+        /**
          * QueueFilter
          * @description Filter criteria definition for a work queue.
          */
@@ -8135,6 +9325,35 @@ export interface components {
         /** ResourceSpecification */
         ResourceSpecification: {
             [key: string]: string | string[];
+        };
+        /**
+         * ResultsSettings
+         * @description Settings for controlling result storage behavior
+         */
+        ResultsSettings: {
+            /**
+             * Default Serializer
+             * @description The default serializer to use when not otherwise specified.
+             * @default pickle
+             */
+            default_serializer: string;
+            /**
+             * Persist By Default
+             * @description The default setting for persisting results when not otherwise specified.
+             * @default false
+             */
+            persist_by_default: boolean;
+            /**
+             * Default Storage Block
+             * @description The `block-type/block-document` slug of a block to use as the default result storage.
+             */
+            default_storage_block?: string | null;
+            /**
+             * Local Storage Path
+             * Format: path
+             * @description The default location for locally persisted results. Defaults to $PREFECT_HOME/storage.
+             */
+            local_storage_path?: string;
         };
         /**
          * ResumeAutomation
@@ -8248,7 +9467,50 @@ export interface components {
          * RunDeployment
          * @description Runs the given deployment with the given parameters
          */
-        RunDeployment: {
+        "RunDeployment-Input": {
+            /**
+             * Type
+             * @default run-deployment
+             * @constant
+             */
+            type: "run-deployment";
+            /**
+             * Source
+             * @description Whether this Action applies to a specific selected deployment (given by `deployment_id`), or to a deployment that is inferred from the triggering event.  If the source is 'inferred', the `deployment_id` may not be set.  If the source is 'selected', the `deployment_id` must be set.
+             * @default selected
+             * @enum {string}
+             */
+            source: "selected" | "inferred";
+            /**
+             * Deployment Id
+             * @description The identifier of the deployment
+             */
+            deployment_id?: string | null;
+            /**
+             * Parameters
+             * @description The parameters to pass to the deployment, or None to use the deployment's default parameters
+             */
+            parameters?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Job Variables
+             * @description The job variables to pass to the created flow run, or None to use the deployment's default job variables
+             */
+            job_variables?: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Schedule After
+             * @description The amount of time to wait before running the deployment. Defaults to running the deployment immediately.
+             */
+            schedule_after?: number | string;
+        };
+        /**
+         * RunDeployment
+         * @description Runs the given deployment with the given parameters
+         */
+        "RunDeployment-Output": {
             /**
              * Type
              * @default run-deployment
@@ -8286,6 +9548,170 @@ export interface components {
              * @description The amount of time to wait before running the deployment. Defaults to running the deployment immediately.
              */
             schedule_after?: number;
+        };
+        /**
+         * RunnerServerSettings
+         * @description Settings for controlling runner server behavior
+         */
+        RunnerServerSettings: {
+            /**
+             * Enable
+             * @description Whether or not to enable the runner's webserver.
+             * @default false
+             */
+            enable: boolean;
+            /**
+             * Host
+             * @description The host address the runner's webserver should bind to.
+             * @default localhost
+             */
+            host: string;
+            /**
+             * Port
+             * @description The port the runner's webserver should bind to.
+             * @default 8080
+             */
+            port: number;
+            /**
+             * Log Level
+             * @description The log level of the runner's webserver.
+             * @default ERROR
+             * @enum {string}
+             */
+            log_level: "DEBUG" | "INFO" | "WARNING" | "ERROR" | "CRITICAL";
+            /**
+             * Missed Polls Tolerance
+             * @description Number of missed polls before a runner is considered unhealthy by its webserver.
+             * @default 2
+             */
+            missed_polls_tolerance: number;
+        };
+        /**
+         * RunnerSettings
+         * @description Settings for controlling runner behavior
+         */
+        RunnerSettings: {
+            /**
+             * Process Limit
+             * @description Maximum number of processes a runner will execute in parallel.
+             * @default 5
+             */
+            process_limit: number;
+            /**
+             * Poll Frequency
+             * @description Number of seconds a runner should wait between queries for scheduled work.
+             * @default 10
+             */
+            poll_frequency: number;
+            /**
+             * Crash On Cancellation Failure
+             * @description Whether to crash flow runs and shut down the runner when cancellation observing fails. When enabled, if both websocket and polling mechanisms for detecting cancellation events fail, all in-flight flow runs will be marked as crashed and the runner will shut down. When disabled (default), the runner will log an error but continue executing flow runs.
+             * @default false
+             */
+            crash_on_cancellation_failure: boolean;
+            /**
+             * Auto Install Dependencies
+             * @description Whether runners may install dependencies before executing flow runs. Enable this when deployments pull code that needs dependencies prepared at runtime.
+             * @default false
+             */
+            auto_install_dependencies: boolean;
+            server?: components["schemas"]["RunnerServerSettings"];
+        };
+        /**
+         * SQLAlchemyConnectArgsSettings
+         * @description Settings for controlling SQLAlchemy connection behavior; note that these settings only take effect when
+         *     using a PostgreSQL database.
+         */
+        SQLAlchemyConnectArgsSettings: {
+            /**
+             * Application Name
+             * @description Controls the application_name field for connections opened from the connection pool when using a PostgreSQL database with the Prefect backend.
+             */
+            application_name?: string | null;
+            /**
+             * Search Path
+             * @description PostgreSQL schema name to set in search_path when using a PostgreSQL database with the Prefect backend. Note: The public schema should be included in the search path (e.g. 'myschema, public') to ensure that pg_trgm and other extensions remain available.
+             */
+            search_path?: string | null;
+            /**
+             * Statement Cache Size
+             * @description Controls statement cache size for PostgreSQL connections. Setting this to 0 is required when using PgBouncer in transaction mode. Defaults to None.
+             */
+            statement_cache_size?: number | null;
+            /**
+             * Prepared Statement Cache Size
+             * @description Controls the size of the statement cache for PostgreSQL connections. When set to 0, statement caching is disabled. Defaults to None to use SQLAlchemy's default behavior.
+             */
+            prepared_statement_cache_size?: number | null;
+            /** @description Settings for controlling SQLAlchemy mTLS behavior */
+            tls?: components["schemas"]["SQLAlchemyTLSSettings"];
+        };
+        /**
+         * SQLAlchemySettings
+         * @description Settings for controlling SQLAlchemy behavior; note that these settings only take effect when
+         *     using a PostgreSQL database.
+         */
+        SQLAlchemySettings: {
+            /** @description Settings for controlling SQLAlchemy connection behavior */
+            connect_args?: components["schemas"]["SQLAlchemyConnectArgsSettings"];
+            /**
+             * Pool Size
+             * @description Controls connection pool size of database connection pools from the Prefect backend.
+             * @default 5
+             */
+            pool_size: number;
+            /**
+             * Pool Recycle
+             * @description This setting causes the pool to recycle connections after the given number of seconds has passed; set it to -1 to avoid recycling entirely.
+             * @default 3600
+             */
+            pool_recycle: number;
+            /**
+             * Pool Timeout
+             * @description Number of seconds to wait before giving up on getting a connection from the pool. Defaults to 30 seconds.
+             * @default 30
+             */
+            pool_timeout: number | null;
+            /**
+             * Max Overflow
+             * @description Controls maximum overflow of the connection pool. To prevent overflow, set to -1.
+             * @default 10
+             */
+            max_overflow: number;
+        };
+        /**
+         * SQLAlchemyTLSSettings
+         * @description Settings for controlling SQLAlchemy mTLS context when
+         *     using a PostgreSQL database.
+         */
+        SQLAlchemyTLSSettings: {
+            /**
+             * Enabled
+             * @description Controls whether connected to mTLS enabled PostgreSQL when using a PostgreSQL database with the Prefect backend.
+             * @default false
+             */
+            enabled: boolean;
+            /**
+             * Ca File
+             * @description This configuration settings option specifies the path to PostgreSQL client certificate authority file.
+             */
+            ca_file?: string | null;
+            /**
+             * Cert File
+             * @description This configuration settings option specifies the path to PostgreSQL client certificate file.
+             */
+            cert_file?: string | null;
+            /**
+             * Key File
+             * @description This configuration settings option specifies the path to PostgreSQL client key file.
+             */
+            key_file?: string | null;
+            /**
+             * Check Hostname
+             * @description This configuration settings option specifies whether to verify PostgreSQL server hostname.
+             * @default true
+             */
+            check_hostname: boolean;
         };
         /**
          * SavedSearch
@@ -8427,9 +9853,9 @@ export interface components {
              */
             id?: string;
             /** Triggers */
-            triggers: (components["schemas"]["EventTrigger"] | components["schemas"]["CompoundTrigger-Input"] | components["schemas"]["SequenceTrigger-Input"])[];
+            triggers: (components["schemas"]["EventTrigger-Input"] | components["schemas"]["CompoundTrigger-Input"] | components["schemas"]["SequenceTrigger-Input"])[];
             /** Within */
-            within: number | null;
+            within: number | string | null;
         };
         /**
          * SequenceTrigger
@@ -8450,9 +9876,1045 @@ export interface components {
              */
             id?: string;
             /** Triggers */
-            triggers: (components["schemas"]["EventTrigger"] | components["schemas"]["CompoundTrigger-Output"] | components["schemas"]["SequenceTrigger-Output"])[];
+            triggers: (components["schemas"]["EventTrigger-Output"] | components["schemas"]["CompoundTrigger-Output"] | components["schemas"]["SequenceTrigger-Output"])[];
             /** Within */
             within: number | null;
+        };
+        /**
+         * ServerAPISettings
+         * @description Settings for controlling API server behavior
+         */
+        ServerAPISettings: {
+            /**
+             * Auth String
+             * @description A string to use for basic authentication with the API in the form 'user:password'.
+             */
+            auth_string?: string | null;
+            /**
+             * Host
+             * @description The API's host address (defaults to `127.0.0.1`).
+             * @default 127.0.0.1
+             */
+            host: string;
+            /**
+             * Port
+             * @description The API's port address (defaults to `4200`).
+             * @default 4200
+             */
+            port: number;
+            /**
+             * Base Path
+             * @description The base URL path to serve the API under.
+             * @example /v2/api
+             */
+            base_path?: string | null;
+            /**
+             * Default Limit
+             * @description The default limit applied to queries that can return multiple objects, such as `POST /flow_runs/filter`.
+             * @default 200
+             */
+            default_limit: number;
+            /**
+             * Keepalive Timeout
+             * @description The API's keep alive timeout (defaults to `5`).
+             *             Refer to https://www.uvicorn.org/settings/#timeouts for details.
+             *
+             *             When the API is hosted behind a load balancer, you may want to set this to a value
+             *             greater than the load balancer's idle timeout.
+             *
+             *             Note this setting only applies when calling `prefect server start`; if hosting the
+             *             API with another tool you will need to configure this there instead.
+             * @default 5
+             */
+            keepalive_timeout: number;
+            /**
+             * Csrf Protection Enabled
+             * @description Controls the activation of CSRF protection for the Prefect server API.
+             *
+             *             When enabled (`True`), the server enforces CSRF validation checks on incoming
+             *             state-changing requests (POST, PUT, PATCH, DELETE), requiring a valid CSRF
+             *             token to be included in the request headers or body. This adds a layer of
+             *             security by preventing unauthorized or malicious sites from making requests on
+             *             behalf of authenticated users.
+             *
+             *             It is recommended to enable this setting in production environments where the
+             *             API is exposed to web clients to safeguard against CSRF attacks.
+             *
+             *             Note: Enabling this setting requires corresponding support in the client for
+             *             CSRF token management. See PREFECT_CLIENT_CSRF_SUPPORT_ENABLED for more.
+             * @default false
+             */
+            csrf_protection_enabled: boolean;
+            /**
+             * Csrf Token Expiration
+             * Format: duration
+             * @description Specifies the duration for which a CSRF token remains valid after being issued
+             *             by the server.
+             *
+             *             The default expiration time is set to 1 hour, which offers a reasonable
+             *             compromise. Adjust this setting based on your specific security requirements
+             *             and usage patterns.
+             * @default PT1H
+             */
+            csrf_token_expiration: string;
+            /**
+             * Cors Allowed Origins
+             * @description A comma-separated list of origins that are authorized to make cross-origin requests to the API.
+             *
+             *             By default, this is set to `*`, which allows requests from all origins.
+             * @default *
+             */
+            cors_allowed_origins: string;
+            /**
+             * Cors Allowed Methods
+             * @description A comma-separated list of methods that are authorized to make cross-origin requests to the API.
+             *
+             *             By default, this is set to `*`, which allows requests from all methods.
+             * @default *
+             */
+            cors_allowed_methods: string;
+            /**
+             * Cors Allowed Headers
+             * @description A comma-separated list of headers that are authorized to make cross-origin requests to the API.
+             *
+             *             By default, this is set to `*`, which allows requests from all headers.
+             * @default *
+             */
+            cors_allowed_headers: string;
+            /**
+             * Websocket Ping Interval
+             * @description WebSocket ping interval in seconds. Only applies when starting the server with `prefect server start`.
+             * @default 20
+             */
+            websocket_ping_interval: number;
+            /**
+             * Websocket Ping Timeout
+             * @description WebSocket ping timeout in seconds. Only applies when starting the server with `prefect server start`.
+             * @default 20
+             */
+            websocket_ping_timeout: number;
+            /**
+             * Max Parameter Size
+             * @description The maximum size of parameters (in bytes, JSON-serialized) that can be stored on a flow run or deployment. Set to 0 to disable the limit.
+             * @default 524288
+             */
+            max_parameter_size: number;
+        };
+        /** ServerConcurrencySettings */
+        ServerConcurrencySettings: {
+            /**
+             * Lease Storage
+             * @description The module to use for storing concurrency limit leases.
+             * @default prefect.server.concurrency.lease_storage.memory
+             */
+            lease_storage: string;
+            /**
+             * Initial Deployment Lease Duration
+             * @description Initial duration for deployment concurrency lease in seconds.
+             * @default 300
+             */
+            initial_deployment_lease_duration: number;
+            /**
+             * Maximum Concurrency Slot Wait Seconds
+             * @description The maximum number of seconds to wait before retrying when a concurrency slot cannot be acquired.
+             * @default 30
+             */
+            maximum_concurrency_slot_wait_seconds: number;
+        };
+        /**
+         * ServerDatabaseSettings
+         * @description Settings for controlling server database behavior
+         */
+        ServerDatabaseSettings: {
+            /** @description Settings for controlling SQLAlchemy behavior */
+            sqlalchemy?: components["schemas"]["SQLAlchemySettings"];
+            /**
+             * Connection Url
+             * @description A database connection URL in a SQLAlchemy-compatible
+             *             format. Prefect currently supports SQLite and Postgres. Note that all
+             *             Prefect database engines must use an async driver - for SQLite, use
+             *             `sqlite+aiosqlite` and for Postgres use `postgresql+asyncpg`.
+             *
+             *             SQLite in-memory databases can be used by providing the url
+             *             `sqlite+aiosqlite:///file::memory:?cache=shared&uri=true&check_same_thread=false`,
+             *             which will allow the database to be accessed by multiple threads. Note
+             *             that in-memory databases can not be accessed from multiple processes and
+             *             should only be used for simple tests.
+             */
+            connection_url?: string | null;
+            /**
+             * Driver
+             * @description The database driver to use when connecting to the database. If not set, the driver will be inferred from the connection URL.
+             */
+            driver?: ("postgresql+asyncpg" | "sqlite+aiosqlite") | null;
+            /**
+             * Host
+             * @description The database server host.
+             */
+            host?: string | null;
+            /**
+             * Port
+             * @description The database server port.
+             */
+            port?: number | null;
+            /**
+             * User
+             * @description The user to use when connecting to the database.
+             */
+            user?: string | null;
+            /**
+             * Name
+             * @description The name of the Prefect database on the remote server, or the path to the database file for SQLite.
+             */
+            name?: string | null;
+            /**
+             * Password
+             * @description The password to use when connecting to the database. Should be kept secret.
+             */
+            password?: string | null;
+            /**
+             * Echo
+             * @description If `True`, SQLAlchemy will log all SQL issued to the database. Defaults to `False`.
+             * @default false
+             */
+            echo: boolean;
+            /**
+             * Migrate On Start
+             * @description If `True`, the database will be migrated on application startup.
+             * @default true
+             */
+            migrate_on_start: boolean;
+            /**
+             * Timeout
+             * @description A statement timeout, in seconds, applied to all database interactions made by the Prefect backend. Defaults to 10 seconds.
+             * @default 10
+             */
+            timeout: number | null;
+            /**
+             * Connection Timeout
+             * @description A connection timeout, in seconds, applied to database connections. Defaults to `5`.
+             * @default 5
+             */
+            connection_timeout: number | null;
+            /**
+             * Migration Timeout
+             * @description A statement timeout, in seconds, applied to database migrations. Schema changes such as concurrent index builds on large tables can take much longer than an ordinary API query, so migrations are not bound by `server.database.timeout`. Defaults to `None` (no timeout); set a positive value to bound migration statement duration.
+             */
+            migration_timeout?: number | null;
+        };
+        /**
+         * ServerDefaultResultStorage
+         * @description Server-side default result storage configuration.
+         */
+        ServerDefaultResultStorage: {
+            /**
+             * Default Result Storage Block Id
+             * @description The block document ID of the server default result storage block.
+             */
+            default_result_storage_block_id?: string | null;
+        };
+        /**
+         * ServerDefaultResultStorageUpdate
+         * @description Request payload for setting the server default result storage block.
+         */
+        ServerDefaultResultStorageUpdate: {
+            /**
+             * Default Result Storage Block Id
+             * Format: uuid
+             * @description The block document ID of the server default result storage block.
+             */
+            default_result_storage_block_id: string;
+        };
+        /** ServerDeploymentsSettings */
+        ServerDeploymentsSettings: {
+            /**
+             * Concurrency Slot Wait Seconds
+             * @description The number of seconds to wait before retrying when a deployment flow run cannot secure a concurrency slot from the server.
+             * @default 30
+             */
+            concurrency_slot_wait_seconds: number;
+        };
+        /**
+         * ServerDocketSettings
+         * @description Settings for controlling Docket behavior
+         */
+        ServerDocketSettings: {
+            /**
+             * Name
+             * @description The name of the Docket instance.
+             * @default prefect-server
+             */
+            name: string;
+            /**
+             * Url
+             * @description The URL of the Redis server to use for Docket. Supports the memory:// (single-server only), redis://, rediss://, redis+sentinel:// and rediss+sentinel:// schemes; the Sentinel schemes discover the current master through the listed Sentinel daemons and follow failover automatically (requires pydocket>=0.23.1).
+             * @default memory://
+             */
+            url: string;
+        };
+        /**
+         * ServerEphemeralSettings
+         * @description Settings for controlling ephemeral server behavior
+         */
+        ServerEphemeralSettings: {
+            /**
+             * Enabled
+             * @description Controls whether or not a subprocess server can be started when no API URL is provided.
+             * @default false
+             */
+            enabled: boolean;
+            /**
+             * Startup Timeout Seconds
+             * @description The number of seconds to wait for the server to start when ephemeral mode is enabled.
+             *             Defaults to `20`.
+             * @default 20
+             */
+            startup_timeout_seconds: number;
+        };
+        /**
+         * ServerEventsSettings
+         * @description Settings for controlling behavior of the events subsystem
+         */
+        ServerEventsSettings: {
+            /**
+             * Stream Out Enabled
+             * @description Whether or not to stream events out to the API via websockets.
+             * @default true
+             */
+            stream_out_enabled: boolean;
+            /**
+             * Related Resource Cache Ttl
+             * Format: duration
+             * @description The number of seconds to cache related resources for in the API.
+             * @default PT5M
+             */
+            related_resource_cache_ttl: string;
+            /**
+             * Maximum Labels Per Resource
+             * @description The maximum number of labels a resource may have.
+             * @default 500
+             */
+            maximum_labels_per_resource: number;
+            /**
+             * Maximum Related Resources
+             * @description The maximum number of related resources an Event may have.
+             * @default 100
+             */
+            maximum_related_resources: number;
+            /**
+             * Maximum Size Bytes
+             * @description The maximum size of an Event when serialized to JSON
+             * @default 1500000
+             */
+            maximum_size_bytes: number;
+            /**
+             * Expired Bucket Buffer
+             * Format: duration
+             * @description The amount of time to retain expired automation buckets
+             * @default PT1M
+             */
+            expired_bucket_buffer: string;
+            /**
+             * Proactive Granularity
+             * Format: duration
+             * @description How frequently proactive automations are evaluated
+             * @default PT5S
+             */
+            proactive_granularity: string;
+            /**
+             * Retention Period
+             * Format: duration
+             * @description The amount of time to retain events in the database.
+             * @default P7D
+             */
+            retention_period: string;
+            /**
+             * Maximum Websocket Backfill
+             * Format: duration
+             * @description The maximum range to look back for backfilling events for a websocket subscriber.
+             * @default PT15M
+             */
+            maximum_websocket_backfill: string;
+            /**
+             * Websocket Backfill Page Size
+             * @description The page size for the queries to backfill events for websocket subscribers.
+             * @default 250
+             */
+            websocket_backfill_page_size: number;
+            /**
+             * Messaging Broker
+             * @description Which message broker implementation to use for the messaging system, should point to a module that exports a Publisher and Consumer class.
+             * @default prefect.server.utilities.messaging.memory
+             */
+            messaging_broker: string;
+            /**
+             * Messaging Cache
+             * @description Which cache implementation to use for the events system. Should point to a module that exports a Cache class.
+             * @default prefect.server.utilities.messaging.memory
+             */
+            messaging_cache: string;
+            /**
+             * Causal Ordering
+             * @description Which causal ordering implementation to use for the events system. Should point to a module that exports a CausalOrdering class.
+             * @default prefect.server.events.ordering.memory
+             */
+            causal_ordering: string;
+            /**
+             * Maximum Event Name Length
+             * @description The maximum length of an event name.
+             * @default 1024
+             */
+            maximum_event_name_length: number;
+        };
+        /**
+         * ServerFlowRunGraphSettings
+         * @description Settings for controlling behavior of the flow run graph
+         */
+        ServerFlowRunGraphSettings: {
+            /**
+             * Max Nodes
+             * @description The maximum size of a flow run graph on the v2 API
+             * @default 10000
+             */
+            max_nodes: number;
+            /**
+             * Max Artifacts
+             * @description The maximum number of artifacts to show on a flow run graph on the v2 API
+             * @default 10000
+             */
+            max_artifacts: number;
+        };
+        /**
+         * ServerLogsSettings
+         * @description Settings for controlling behavior of the logs subsystem
+         */
+        ServerLogsSettings: {
+            /**
+             * Stream Out Enabled
+             * @description Whether or not to stream logs out to the API via websockets.
+             * @default false
+             */
+            stream_out_enabled: boolean;
+            /**
+             * Stream Publishing Enabled
+             * @description Whether or not to publish logs to the streaming system.
+             * @default false
+             */
+            stream_publishing_enabled: boolean;
+        };
+        /**
+         * ServerServicesCancellationCleanupSettings
+         * @description Settings for controlling the cancellation cleanup service
+         */
+        ServerServicesCancellationCleanupSettings: {
+            /**
+             * Enabled
+             * @description Whether or not to start the cancellation cleanup service in the server application.
+             * @default true
+             */
+            enabled: boolean;
+            /**
+             * Loop Seconds
+             * @description The cancellation cleanup service will look for non-terminal tasks and subflows this often. Defaults to `20`.
+             * @default 20
+             */
+            loop_seconds: number;
+            /**
+             * Cancelling Timeout Seconds
+             * @description The cancellation cleanup service will enqueue worker cleanup for flow runs that remain in CANCELLING longer than this many seconds. Defaults to `300`.
+             * @default 300
+             */
+            cancelling_timeout_seconds: number;
+        };
+        /**
+         * ServerServicesCleanupReconcilerSettings
+         * @description Settings for controlling the cleanup reconciler service.
+         */
+        ServerServicesCleanupReconcilerSettings: {
+            /**
+             * Enabled
+             * @description Whether or not to start the cleanup reconciler service in the server application.
+             * @default true
+             */
+            enabled: boolean;
+            /**
+             * Loop Seconds
+             * @description The cleanup reconciler service will look for expired cleanup message leases this often. Defaults to `5`.
+             * @default 5
+             */
+            loop_seconds: number;
+            /**
+             * Batch Size
+             * @description The maximum number of expired cleanup message leases to process per service loop. Defaults to `100`.
+             * @default 100
+             */
+            batch_size: number;
+        };
+        /**
+         * ServerServicesDBVacuumSettings
+         * @description Settings for controlling the database vacuum service
+         */
+        ServerServicesDBVacuumSettings: {
+            /**
+             * Enabled
+             * @description Comma-separated set of vacuum types to enable. Valid values: 'events', 'flow_runs', 'orphans'. Defaults to 'events'. Enabling 'flow_runs' also enables lower-frequency orphan cleanup; 'orphans' can enable that cleanup independently. For backward compatibility, 'true' maps to all vacuum types and 'false' maps to 'events'. Event vacuum also requires event_persister.enabled (the default).
+             * @default [
+             *       "events"
+             *     ]
+             */
+            enabled: string[] | boolean | null;
+            /**
+             * Loop Seconds
+             * @description The database vacuum service will run this often, in seconds. Defaults to `3600` (1 hour).
+             * @default 3600
+             */
+            loop_seconds: number;
+            /**
+             * Orphan Cleanup Loop Seconds
+             * @description The database vacuum service will scan for orphaned logs and artifacts this often, in seconds. Defaults to `86400` (24 hours).
+             * @default 86400
+             */
+            orphan_cleanup_loop_seconds: number;
+            /**
+             * Retention Period
+             * Format: duration
+             * @description How old a flow run must be (based on end_time) before it is eligible for deletion. Accepts seconds. Minimum 1 hour. Defaults to 90 days.
+             * @default P90D
+             */
+            retention_period: string;
+            /**
+             * Batch Size
+             * @description The number of records to delete per database transaction. Defaults to `200`.
+             * @default 200
+             */
+            batch_size: number;
+            /**
+             * Event Retention Overrides
+             * @description Per-event-type retention period overrides. Keys are event type strings (e.g. 'prefect.flow-run.heartbeat'), values are retention periods in seconds. Event types not listed fall back to server.events.retention_period. Each override is capped by the global events retention period.
+             * @default {
+             *       "prefect.flow-run.heartbeat": "P7D"
+             *     }
+             */
+            event_retention_overrides: {
+                [key: string]: string;
+            };
+        };
+        /**
+         * ServerServicesEventLoggerSettings
+         * @description Settings for controlling the event logger service
+         */
+        ServerServicesEventLoggerSettings: {
+            /**
+             * Enabled
+             * @description Whether or not to start the event logger service in the server application.
+             * @default false
+             */
+            enabled: boolean;
+        };
+        /**
+         * ServerServicesEventPersisterSettings
+         * @description Settings for controlling the event persister service
+         */
+        ServerServicesEventPersisterSettings: {
+            /**
+             * Enabled
+             * @description Whether or not to start the event persister service in the server application.
+             * @default true
+             */
+            enabled: boolean;
+            /**
+             * Batch Size
+             * @description The number of events the event persister will attempt to insert in one batch.
+             * @default 20
+             */
+            batch_size: number;
+            /**
+             * Read Batch Size
+             * @description The number of events the event persister will attempt to read from the message broker in one batch.
+             * @default 1
+             */
+            read_batch_size: number;
+            /**
+             * Flush Interval
+             * @description The maximum number of seconds between flushes of the event persister.
+             * @default 5
+             */
+            flush_interval: number;
+            /**
+             * Queue Max Size
+             * @description The maximum number of events that can be queued in memory for persistence. When the queue is full, new events will be dropped.
+             * @default 50000
+             */
+            queue_max_size: number;
+            /**
+             * Max Flush Retries
+             * @description The maximum number of consecutive flush failures before events are dropped instead of being re-queued.
+             * @default 5
+             */
+            max_flush_retries: number;
+        };
+        /**
+         * ServerServicesForemanSettings
+         * @description Settings for controlling the foreman service
+         */
+        ServerServicesForemanSettings: {
+            /**
+             * Enabled
+             * @description Whether or not to start the foreman service in the server application.
+             * @default true
+             */
+            enabled: boolean;
+            /**
+             * Loop Seconds
+             * @description The foreman service will check for offline workers this often. Defaults to `15`.
+             * @default 15
+             */
+            loop_seconds: number;
+            /**
+             * Inactivity Heartbeat Multiple
+             * @description The number of heartbeats that must be missed before a worker is marked as offline. Defaults to `3`.
+             * @default 3
+             */
+            inactivity_heartbeat_multiple: number;
+            /**
+             * Fallback Heartbeat Interval Seconds
+             * @description The number of seconds to use for online/offline evaluation if a worker's heartbeat
+             *             interval is not set. Defaults to `30`.
+             * @default 30
+             */
+            fallback_heartbeat_interval_seconds: number;
+            /**
+             * Deployment Last Polled Timeout Seconds
+             * @description The number of seconds before a deployment is marked as not ready if it has not been
+             *             polled. Defaults to `60`.
+             * @default 60
+             */
+            deployment_last_polled_timeout_seconds: number;
+            /**
+             * Work Queue Last Polled Timeout Seconds
+             * @description The number of seconds before a work queue is marked as not ready if it has not been
+             *             polled. Defaults to `60`.
+             * @default 60
+             */
+            work_queue_last_polled_timeout_seconds: number;
+        };
+        /**
+         * ServerServicesLateRunsSettings
+         * @description Settings for controlling the late runs service
+         */
+        ServerServicesLateRunsSettings: {
+            /**
+             * Enabled
+             * @description Whether or not to start the late runs service in the server application.
+             * @default true
+             */
+            enabled: boolean;
+            /**
+             * Loop Seconds
+             * @description The late runs service will look for runs to mark as late this often. Defaults to `5`.
+             * @default 5
+             */
+            loop_seconds: number;
+            /**
+             * After Seconds
+             * Format: duration
+             * @description The late runs service will mark runs as late after they have exceeded their scheduled start time by this many seconds. Defaults to `5` seconds.
+             * @default PT15S
+             */
+            after_seconds: string;
+        };
+        /**
+         * ServerServicesPauseExpirationsSettings
+         * @description Settings for controlling the pause expiration service
+         */
+        ServerServicesPauseExpirationsSettings: {
+            /**
+             * Enabled
+             * @description Whether or not to start the paused flow run expiration service in the server
+             *             application. If disabled, paused flows that have timed out will remain in a Paused state
+             *             until a resume attempt.
+             * @default true
+             */
+            enabled: boolean;
+            /**
+             * Loop Seconds
+             * @description The pause expiration service will look for runs to mark as failed this often. Defaults to `5`.
+             * @default 5
+             */
+            loop_seconds: number;
+        };
+        /**
+         * ServerServicesRepossessorSettings
+         * @description Settings for controlling the repossessor service
+         */
+        ServerServicesRepossessorSettings: {
+            /**
+             * Enabled
+             * @description Whether or not to start the repossessor service in the server application.
+             * @default true
+             */
+            enabled: boolean;
+            /**
+             * Loop Seconds
+             * @description The repossessor service will look for expired leases this often. Defaults to `15`.
+             * @default 15
+             */
+            loop_seconds: number;
+        };
+        /**
+         * ServerServicesSchedulerSettings
+         * @description Settings for controlling the scheduler service
+         */
+        ServerServicesSchedulerSettings: {
+            /**
+             * Enabled
+             * @description Whether or not to start the scheduler service in the server application.
+             * @default true
+             */
+            enabled: boolean;
+            /**
+             * Loop Seconds
+             * @description The scheduler loop interval, in seconds. This determines
+             *             how often the scheduler will attempt to schedule new flow runs, but has no
+             *             impact on how quickly either flow runs or task runs are actually executed.
+             *             Defaults to `60`.
+             * @default 60
+             */
+            loop_seconds: number;
+            /**
+             * Deployment Batch Size
+             * @description The number of deployments the scheduler will attempt to
+             *             schedule in a single batch. If there are more deployments than the batch
+             *             size, the scheduler immediately attempts to schedule the next batch; it
+             *             does not sleep for `scheduler_loop_seconds` until it has visited every
+             *             deployment once. Defaults to `100`.
+             * @default 100
+             */
+            deployment_batch_size: number;
+            /**
+             * Max Runs
+             * @description The scheduler will attempt to schedule up to this many
+             *             auto-scheduled runs in the future. Note that runs may have fewer than
+             *             this many scheduled runs, depending on the value of
+             *             `scheduler_max_scheduled_time`.  Defaults to `100`.
+             * @default 100
+             */
+            max_runs: number;
+            /**
+             * Min Runs
+             * @description The scheduler will attempt to schedule at least this many
+             *             auto-scheduled runs in the future. Note that runs may have more than
+             *             this many scheduled runs, depending on the value of
+             *             `scheduler_min_scheduled_time`.  Defaults to `3`.
+             * @default 3
+             */
+            min_runs: number;
+            /**
+             * Max Scheduled Time
+             * Format: duration
+             * @description The scheduler will create new runs up to this far in the
+             *             future. Note that this setting will take precedence over
+             *             `scheduler_max_runs`: if a flow runs once a month and
+             *             `scheduler_max_scheduled_time` is three months, then only three runs will be
+             *             scheduled. Defaults to 100 days (`8640000` seconds).
+             * @default P100D
+             */
+            max_scheduled_time: string;
+            /**
+             * Min Scheduled Time
+             * Format: duration
+             * @description The scheduler will create new runs at least this far in the
+             *             future. Note that this setting will take precedence over `scheduler_min_runs`:
+             *             if a flow runs every hour and `scheduler_min_scheduled_time` is three hours,
+             *             then three runs will be scheduled even if `scheduler_min_runs` is 1. Defaults to
+             * @default PT1H
+             */
+            min_scheduled_time: string;
+            /**
+             * Insert Batch Size
+             * @description The number of runs the scheduler will attempt to insert in a single batch.
+             *             Defaults to `500`.
+             * @default 500
+             */
+            insert_batch_size: number;
+            /**
+             * Recent Deployments Loop Seconds
+             * @description The number of seconds the recent deployments scheduler will wait between checking for recently updated deployments. Defaults to `5`.
+             * @default 5
+             */
+            recent_deployments_loop_seconds: number;
+        };
+        /**
+         * ServerServicesSettings
+         * @description Settings for controlling server services
+         */
+        ServerServicesSettings: {
+            cancellation_cleanup?: components["schemas"]["ServerServicesCancellationCleanupSettings"];
+            db_vacuum?: components["schemas"]["ServerServicesDBVacuumSettings"];
+            event_persister?: components["schemas"]["ServerServicesEventPersisterSettings"];
+            event_logger?: components["schemas"]["ServerServicesEventLoggerSettings"];
+            foreman?: components["schemas"]["ServerServicesForemanSettings"];
+            late_runs?: components["schemas"]["ServerServicesLateRunsSettings"];
+            scheduler?: components["schemas"]["ServerServicesSchedulerSettings"];
+            pause_expirations?: components["schemas"]["ServerServicesPauseExpirationsSettings"];
+            repossessor?: components["schemas"]["ServerServicesRepossessorSettings"];
+            /** @description Settings for controlling the cleanup reconciler service */
+            cleanup_reconciler?: components["schemas"]["ServerServicesCleanupReconcilerSettings"];
+            task_run_recorder?: components["schemas"]["ServerServicesTaskRunRecorderSettings"];
+            triggers?: components["schemas"]["ServerServicesTriggersSettings"];
+        };
+        /**
+         * ServerServicesTaskRunRecorderSettings
+         * @description Settings for controlling the task run recorder service
+         */
+        ServerServicesTaskRunRecorderSettings: {
+            /**
+             * Enabled
+             * @description Whether or not to start the task run recorder service in the server application.
+             * @default true
+             */
+            enabled: boolean;
+            /**
+             * Read Batch Size
+             * @description The number of task runs the task run recorder will attempt to read from the message broker in one batch.
+             * @default 1
+             */
+            read_batch_size: number;
+            /**
+             * Batch Size
+             * @description The number of task runs the task run recorder will attempt to insert in one batch.
+             * @default 1
+             */
+            batch_size: number;
+            /**
+             * Flush Interval
+             * @description The maximum number of seconds between flushes of the task run recorder.
+             * @default 5
+             */
+            flush_interval: number;
+        };
+        /**
+         * ServerServicesTriggersSettings
+         * @description Settings for controlling the triggers service
+         */
+        ServerServicesTriggersSettings: {
+            /**
+             * Enabled
+             * @description Whether or not to start the triggers service in the server application.
+             * @default true
+             */
+            enabled: boolean;
+            /**
+             * Read Batch Size
+             * @description The number of events the triggers service will attempt to read from the message broker in one batch.
+             * @default 1
+             */
+            read_batch_size: number;
+            /**
+             * Pg Notify Reconnect Interval Seconds
+             * @description The number of seconds to wait before reconnecting to the PostgreSQL NOTIFY/LISTEN
+             *             connection after an error. Only used when using PostgreSQL as the database.
+             *             Defaults to `10`.
+             * @default 10
+             */
+            pg_notify_reconnect_interval_seconds: number;
+            /**
+             * Pg Notify Heartbeat Interval Seconds
+             * @description The number of seconds between heartbeat checks for the PostgreSQL NOTIFY/LISTEN
+             *             connection to ensure it's still alive. Only used when using PostgreSQL as the database.
+             *             Defaults to `5`.
+             * @default 5
+             */
+            pg_notify_heartbeat_interval_seconds: number;
+        };
+        /**
+         * ServerSettings
+         * @description Settings for controlling server behavior
+         */
+        ServerSettings: {
+            /**
+             * Logging Level
+             * @description The default logging level for the Prefect API server.
+             * @default WARNING
+             * @enum {string}
+             */
+            logging_level: "DEBUG" | "INFO" | "WARNING" | "ERROR" | "CRITICAL";
+            /**
+             * Analytics Enabled
+             * @description When enabled, Prefect sends anonymous data (e.g. count of flow runs, package version)
+             *             on server startup to help us improve our product.
+             * @default true
+             */
+            analytics_enabled: boolean;
+            /**
+             * Metrics Enabled
+             * @description Whether or not to enable Prometheus metrics in the API.
+             * @default false
+             */
+            metrics_enabled: boolean;
+            /**
+             * Log Retryable Errors
+             * @description If `True`, log retryable errors in the API and it's services.
+             * @default false
+             */
+            log_retryable_errors: boolean;
+            /**
+             * Register Blocks On Start
+             * @description If set, any block types that have been imported will be registered with the backend on application startup. If not set, block types must be manually registered.
+             * @default true
+             */
+            register_blocks_on_start: boolean;
+            /**
+             * Memoize Block Auto Registration
+             * @description Controls whether or not block auto-registration on start
+             * @default true
+             */
+            memoize_block_auto_registration: boolean;
+            /**
+             * Memo Store Path
+             * Format: path
+             * @description Path to the memo store file. Defaults to $PREFECT_HOME/memo_store.toml
+             */
+            memo_store_path?: string;
+            /**
+             * Deployment Schedule Max Scheduled Runs
+             * @description The maximum number of scheduled runs to create for a deployment.
+             * @default 50
+             */
+            deployment_schedule_max_scheduled_runs: number;
+            api?: components["schemas"]["ServerAPISettings"];
+            /** @description Settings for controlling server-side concurrency limit handling */
+            concurrency?: components["schemas"]["ServerConcurrencySettings"];
+            database?: components["schemas"]["ServerDatabaseSettings"];
+            /** @description Settings for controlling server deployments behavior */
+            deployments?: components["schemas"]["ServerDeploymentsSettings"];
+            /** @description Settings for controlling server Docket behavior */
+            docket?: components["schemas"]["ServerDocketSettings"];
+            ephemeral?: components["schemas"]["ServerEphemeralSettings"];
+            /** @description Settings for controlling server events behavior */
+            events?: components["schemas"]["ServerEventsSettings"];
+            /** @description Settings for controlling flow run graph behavior */
+            flow_run_graph?: components["schemas"]["ServerFlowRunGraphSettings"];
+            /** @description Settings for controlling server logs behavior */
+            logs?: components["schemas"]["ServerLogsSettings"];
+            /** @description Settings for controlling server services behavior */
+            services?: components["schemas"]["ServerServicesSettings"];
+            /** @description Settings for controlling server tasks behavior */
+            tasks?: components["schemas"]["ServerTasksSettings"];
+            /** @description Settings for controlling server UI behavior */
+            ui?: components["schemas"]["ServerUISettings"];
+            /** @description Settings for controlling server worker channel behavior */
+            worker_channel?: components["schemas"]["ServerWorkerChannelSettings"];
+        };
+        /**
+         * ServerTasksSchedulingSettings
+         * @description Settings for controlling server-side behavior related to task scheduling
+         */
+        ServerTasksSchedulingSettings: {
+            /**
+             * Max Scheduled Queue Size
+             * @description The maximum number of scheduled tasks to queue for submission.
+             * @default 1000
+             */
+            max_scheduled_queue_size: number;
+            /**
+             * Max Retry Queue Size
+             * @description The maximum number of retries to queue for submission.
+             * @default 100
+             */
+            max_retry_queue_size: number;
+            /**
+             * Pending Task Timeout
+             * Format: duration
+             * @description How long before a PENDING task are made available to another task worker.
+             * @default PT0S
+             */
+            pending_task_timeout: string;
+        };
+        /**
+         * ServerTasksSettings
+         * @description Settings for controlling server-side behavior related to tasks
+         */
+        ServerTasksSettings: {
+            /**
+             * Tag Concurrency Slot Wait Seconds
+             * @description The number of seconds to wait before retrying when a task run cannot secure a concurrency slot from the server.
+             * @default 10
+             */
+            tag_concurrency_slot_wait_seconds: number;
+            /**
+             * Max Cache Key Length
+             * @description The maximum number of characters allowed for a task run cache key.
+             * @default 2000
+             */
+            max_cache_key_length: number;
+            scheduling?: components["schemas"]["ServerTasksSchedulingSettings"];
+        };
+        /** ServerUISettings */
+        ServerUISettings: {
+            /**
+             * Enabled
+             * @description Whether or not to serve the Prefect UI.
+             * @default true
+             */
+            enabled: boolean;
+            /**
+             * V2 Enabled
+             * @description Whether neutral UI entry points should default to the V2 UI instead of V1 when the browser has no saved UI preference. Set to false to restore V1 as the default for browsers without a saved preference. Deprecated: the V1 UI will be removed in Prefect 3.10, after which this setting will have no effect.
+             * @default true
+             */
+            v2_enabled: boolean;
+            /**
+             * Api Url
+             * @description The connection url for communication from the UI to the API. Defaults to `PREFECT_API_URL` if set. Otherwise, the default URL is generated from `PREFECT_SERVER_API_HOST` and `PREFECT_SERVER_API_PORT`.
+             */
+            api_url?: string | null;
+            /**
+             * Serve Base
+             * @description The base URL path to serve the Prefect UI from.
+             * @default /
+             */
+            serve_base: string;
+            /**
+             * Static Directory
+             * @description The directory to serve static files from. This should be used when running into permissions issues when attempting to serve the UI from the default directory (for example when running in a Docker container).
+             */
+            static_directory?: string | null;
+            /**
+             * Show Promotional Content
+             * @description Whether or not to display promotional content in the UI, including upgrade prompts and marketing banners.
+             * @default true
+             */
+            show_promotional_content: boolean;
+        };
+        /**
+         * ServerWorkerChannelSettings
+         * @description Settings for server-side worker channel storage and delivery policy.
+         */
+        ServerWorkerChannelSettings: {
+            /**
+             * Cleanup Queue Storage
+             * @description The module to use for storing worker cleanup delivery messages. The default in-memory backend stores messages, leases, wakeups, and dead-letter entries only in the current server process; use an external storage module for high availability or restart-safe cleanup delivery.
+             * @default prefect.server.worker_communication.cleanup_queue.memory
+             */
+            cleanup_queue_storage: string;
+            /**
+             * Cleanup Lease Seconds
+             * @description The default cleanup message reservation lease duration in seconds.
+             * @default 30
+             */
+            cleanup_lease_seconds: number;
+            /**
+             * Cleanup Max Delivery Attempts
+             * @description The maximum number of committed cleanup reservations before a message is moved to the dead-letter queue.
+             * @default 3
+             */
+            cleanup_max_delivery_attempts: number;
+            /**
+             * Cleanup Completed Idempotency Retention Seconds
+             * @description How long completed cleanup idempotency records are retained after acknowledgement. None keeps them for the lifetime of the current server process. The in-memory backend does not survive restart; use external storage for high availability or restart-safe cleanup idempotency.
+             */
+            cleanup_completed_idempotency_retention_seconds?: number | null;
         };
         /**
          * SetStateStatus
@@ -8460,7 +10922,71 @@ export interface components {
          * @enum {string}
          */
         SetStateStatus: "ACCEPT" | "REJECT" | "ABORT" | "WAIT";
-        Settings: unknown;
+        /**
+         * Settings
+         * @description Settings for Prefect using Pydantic settings.
+         *
+         *     See https://docs.pydantic.dev/latest/concepts/pydantic_settings
+         */
+        Settings: {
+            /**
+             * Home
+             * Format: path
+             * @description The path to the Prefect home directory. Defaults to ~/.prefect
+             * @default ~/.prefect
+             */
+            home: string;
+            /**
+             * Profiles Path
+             * Format: path
+             * @description The path to a profiles configuration file. Supports \$PREFECT_HOME templating. Defaults to \$PREFECT_HOME/profiles.toml.
+             */
+            profiles_path?: string;
+            /**
+             * Debug Mode
+             * @description If True, enables debug mode which may provide additional logging and debugging features.
+             * @default false
+             */
+            debug_mode: boolean;
+            api?: components["schemas"]["APISettings"];
+            cli?: components["schemas"]["CLISettings"];
+            client?: components["schemas"]["ClientSettings"];
+            cloud?: components["schemas"]["CloudSettings"];
+            deployments?: components["schemas"]["DeploymentsSettings"];
+            events?: components["schemas"]["EventsSettings"];
+            /** @description Settings for controlling experimental features */
+            experiments?: components["schemas"]["ExperimentsSettings"];
+            flows?: components["schemas"]["FlowsSettings"];
+            /** @description Settings for internal Prefect machinery */
+            internal?: components["schemas"]["InternalSettings"];
+            logging?: components["schemas"]["LoggingSettings"];
+            /** @description Settings for the plugin system. */
+            plugins?: components["schemas"]["PluginsSettings"];
+            results?: components["schemas"]["ResultsSettings"];
+            runner?: components["schemas"]["RunnerSettings"];
+            server?: components["schemas"]["ServerSettings"];
+            /** @description Settings for controlling task behavior */
+            tasks?: components["schemas"]["TasksSettings"];
+            /** @description Settings for configuring telemetry collection */
+            telemetry?: components["schemas"]["TelemetrySettings"];
+            /** @description Settings used during testing */
+            testing?: components["schemas"]["TestingSettings"];
+            /** @description Settings for controlling worker behavior */
+            worker?: components["schemas"]["WorkerSettings"];
+            /**
+             * Ui Url
+             * @description The URL of the Prefect UI. If not set, the client will attempt to infer it.
+             */
+            ui_url?: string | null;
+            /**
+             * Silence Api Url Misconfiguration
+             * @description If `True`, disable the warning when a user accidentally misconfigure its `PREFECT_API_URL`
+             *             Sometimes when a user manually set `PREFECT_API_URL` to a custom url,reverse-proxy for example,
+             *             we would like to silence this warning so we will set it to `FALSE`.
+             * @default false
+             */
+            silence_api_url_misconfiguration: boolean;
+        };
         /** SimpleFlowRun */
         SimpleFlowRun: {
             /**
@@ -8539,7 +11065,10 @@ export interface components {
              * Format: date-time
              */
             timestamp?: string;
-            /** Message */
+            /**
+             * Message
+             * @example Run started
+             */
             message?: string | null;
             /**
              * Data
@@ -8727,7 +11256,10 @@ export interface components {
             created: string | null;
             /** Updated */
             updated: string | null;
-            /** Name */
+            /**
+             * Name
+             * @example my-task-run
+             */
             name?: string;
             /**
              * Flow Run Id
@@ -8763,11 +11295,19 @@ export interface components {
             /**
              * Tags
              * @description A list of tags for the task run.
+             * @example [
+             *       "tag-1",
+             *       "tag-2"
+             *     ]
              */
             tags?: string[];
             /**
              * Labels
              * @description A dictionary of key-value labels. Values can be strings, numbers, or booleans.
+             * @example {
+             *       "key": "value1",
+             *       "key2": 42
+             *     }
              */
             labels?: {
                 [key: string]: boolean | number | string;
@@ -8859,7 +11399,10 @@ export interface components {
             id?: string | null;
             /** @description The state of the task run to create */
             state?: components["schemas"]["StateCreate"] | null;
-            /** Name */
+            /**
+             * Name
+             * @example my-task-run
+             */
             name?: string;
             /**
              * Flow Run Id
@@ -8895,11 +11438,19 @@ export interface components {
             /**
              * Tags
              * @description A list of tags for the task run.
+             * @example [
+             *       "tag-1",
+             *       "tag-2"
+             *     ]
              */
             tags?: string[];
             /**
              * Labels
              * @description A dictionary of key-value labels. Values can be strings, numbers, or booleans.
+             * @example {
+             *       "key": "value1",
+             *       "key2": 42
+             *     }
              */
             labels?: {
                 [key: string]: boolean | number | string;
@@ -8932,12 +11483,35 @@ export interface components {
             state?: components["schemas"]["TaskRunFilterState"] | null;
             /** @description Filter criteria for `TaskRun.start_time` */
             start_time?: components["schemas"]["TaskRunFilterStartTime"] | null;
+            /** @description Filter criteria for `TaskRun.end_time` */
+            end_time?: components["schemas"]["TaskRunFilterEndTime"] | null;
             /** @description Filter criteria for `TaskRun.expected_start_time` */
             expected_start_time?: components["schemas"]["TaskRunFilterExpectedStartTime"] | null;
             /** @description Filter criteria for `TaskRun.subflow_run` */
             subflow_runs?: components["schemas"]["TaskRunFilterSubFlowRuns"] | null;
             /** @description Filter criteria for `TaskRun.flow_run_id` */
             flow_run_id?: components["schemas"]["TaskRunFilterFlowRunId"] | null;
+        };
+        /**
+         * TaskRunFilterEndTime
+         * @description Filter by `TaskRun.end_time`.
+         */
+        TaskRunFilterEndTime: {
+            /**
+             * Before
+             * @description Only include task runs ending at or before this time
+             */
+            before_?: string | null;
+            /**
+             * After
+             * @description Only include task runs ending at or after this time
+             */
+            after_?: string | null;
+            /**
+             * Is Null
+             * @description If true, only return task runs without an end time
+             */
+            is_null_?: boolean | null;
         };
         /**
          * TaskRunFilterExpectedStartTime
@@ -8996,11 +11570,16 @@ export interface components {
             /**
              * Any
              * @description A list of task run names to include
+             * @example [
+             *       "my-task-run-1",
+             *       "my-task-run-2"
+             *     ]
              */
             any_?: string[] | null;
             /**
              * Like
              * @description A case-insensitive partial match. For example,  passing 'marvin' will match 'marvin', 'sad-Marvin', and 'marvin-robot'.
+             * @example marvin
              */
             like_?: string | null;
         };
@@ -9086,6 +11665,10 @@ export interface components {
             /**
              * All
              * @description A list of tags. Task runs will be returned only if their tags are a superset of the list
+             * @example [
+             *       "tag-1",
+             *       "tag-2"
+             *     ]
              */
             all_?: string[] | null;
             /**
@@ -9156,6 +11739,7 @@ export interface components {
             /**
              * Name
              * @description The name of the task run. Defaults to a random slug if not specified.
+             * @example my-task-run
              */
             name?: string;
             /**
@@ -9178,15 +11762,9 @@ export interface components {
             /**
              * Task Version
              * @description The version of the task executed in this task run.
+             * @example 1.0
              */
             task_version?: string | null;
-            /**
-             * Parameters
-             * @description Parameters for the task run.
-             */
-            parameters?: {
-                [key: string]: unknown;
-            };
             /**
              * Task Inputs
              * @description Inputs provided to the task run.
@@ -9194,20 +11772,45 @@ export interface components {
             task_inputs?: {
                 [key: string]: (components["schemas"]["TaskRunResult"] | components["schemas"]["FlowRunResult"] | components["schemas"]["Parameter"] | components["schemas"]["Constant"])[];
             };
-            /**
-             * Context
-             * @description Additional context for the task run.
-             */
-            context?: {
-                [key: string]: unknown;
-            };
             /** @description The task run's empirical retry policy. */
             empirical_policy?: components["schemas"]["TaskRunPolicy"];
             /**
              * Tags
              * @description A list of tags for the task run.
+             * @example [
+             *       "tag-1",
+             *       "tag-2"
+             *     ]
              */
             tags?: string[];
+            /**
+             * Start Time
+             * @description The actual start time.
+             */
+            start_time?: string | null;
+            /**
+             * End Time
+             * @description The actual end time.
+             */
+            end_time?: string | null;
+            /**
+             * Total Run Time
+             * @description Total run time. If the task run was executed multiple times, the time of each run will be summed.
+             * @default 0
+             */
+            total_run_time: number;
+            /**
+             * Estimated Run Time
+             * @description A real-time estimate of the total run time.
+             * @default 0
+             */
+            estimated_run_time: number;
+            /**
+             * Estimated Start Time Delta
+             * @description The difference between actual and expected start time.
+             * @default 0
+             */
+            estimated_start_time_delta: number;
         };
         /**
          * TaskRunResult
@@ -9231,13 +11834,16 @@ export interface components {
          * @description Defines task run sorting options.
          * @enum {string}
          */
-        TaskRunSort: "ID_DESC" | "EXPECTED_START_TIME_ASC" | "EXPECTED_START_TIME_DESC" | "NAME_ASC" | "NAME_DESC" | "NEXT_SCHEDULED_START_TIME_ASC" | "END_TIME_DESC";
+        TaskRunSort: "ID_DESC" | "EXPECTED_START_TIME_ASC" | "EXPECTED_START_TIME_DESC" | "NAME_ASC" | "NAME_DESC" | "NEXT_SCHEDULED_START_TIME_ASC" | "END_TIME_DESC" | "DURATION_DESC" | "DURATION_ASC";
         /**
          * TaskRunUpdate
          * @description Data used by the Prefect REST API to update a task run
          */
         TaskRunUpdate: {
-            /** Name */
+            /**
+             * Name
+             * @example my-task-run
+             */
             name?: string;
         };
         /** TaskWorkerFilter */
@@ -9256,6 +11862,139 @@ export interface components {
              * Format: date-time
              */
             timestamp: string;
+        };
+        /** TasksRunnerSettings */
+        TasksRunnerSettings: {
+            /**
+             * Thread Pool Max Workers
+             * @description The maximum number of workers for ThreadPoolTaskRunner.
+             */
+            thread_pool_max_workers?: number | null;
+            /**
+             * Process Pool Max Workers
+             * @description The maximum number of workers for ProcessPoolTaskRunner.
+             */
+            process_pool_max_workers?: number | null;
+        };
+        /** TasksSchedulingSettings */
+        TasksSchedulingSettings: {
+            /**
+             * Default Storage Block
+             * @description The `block-type/block-document` slug of a block to use as the default storage for autonomous tasks.
+             */
+            default_storage_block?: string | null;
+            /**
+             * Delete Failed Submissions
+             * @description Whether or not to delete failed task submissions from the database.
+             * @default true
+             */
+            delete_failed_submissions: boolean;
+        };
+        /** TasksSettings */
+        TasksSettings: {
+            /**
+             * Refresh Cache
+             * @description If `True`, enables a refresh of cached results: re-executing the task will refresh the cached results.
+             * @default false
+             */
+            refresh_cache: boolean;
+            /**
+             * Default No Cache
+             * @description If `True`, sets the default cache policy on all tasks to `NO_CACHE`.
+             * @default false
+             */
+            default_no_cache: boolean;
+            /**
+             * Disable Caching
+             * @description If `True`, disables caching on all tasks regardless of cache policy.
+             * @default false
+             */
+            disable_caching: boolean;
+            /**
+             * Default Retries
+             * @description This value sets the default number of retries for all tasks.
+             * @default 0
+             */
+            default_retries: number;
+            /**
+             * Default Retry Delay Seconds
+             * @description This value sets the default retry delay seconds for all tasks.
+             * @default 0
+             */
+            default_retry_delay_seconds: string | number | number[] | null;
+            /**
+             * Default Persist Result
+             * @description If `True`, results will be persisted by default for all tasks. Set to `False` to disable persistence by default. Note that setting to `False` will override the behavior set by a parent flow or task.
+             */
+            default_persist_result?: boolean | null;
+            /** @description Settings for controlling task runner behavior */
+            runner?: components["schemas"]["TasksRunnerSettings"];
+            /** @description Settings for controlling client-side task scheduling behavior */
+            scheduling?: components["schemas"]["TasksSchedulingSettings"];
+        };
+        /**
+         * TelemetrySettings
+         * @description Settings for configuring Prefect telemetry
+         */
+        TelemetrySettings: {
+            /**
+             * Enable Resource Metrics
+             * @description Whether to enable OS-level resource metric collection in flow run subprocesses.
+             * @default true
+             */
+            enable_resource_metrics: boolean;
+            /**
+             * Resource Metrics Interval Seconds
+             * @description Interval in seconds between resource metric collections.
+             * @default 10
+             */
+            resource_metrics_interval_seconds: number;
+        };
+        /**
+         * TemplateValidationErrorDetail
+         * @description Where and why a template failed validation.
+         */
+        TemplateValidationErrorDetail: {
+            /** Line */
+            line: number;
+            /** Message */
+            message?: string | null;
+            /** Source */
+            source: string;
+        };
+        /**
+         * TemplateValidationErrorResponse
+         * @description The 422 body sent when a template fails validation.
+         */
+        TemplateValidationErrorResponse: {
+            error: components["schemas"]["TemplateValidationErrorDetail"];
+        };
+        /** TestingSettings */
+        TestingSettings: {
+            /**
+             * Test Mode
+             * @description If `True`, places the API in test mode. This may modify behavior to facilitate testing.
+             * @default false
+             */
+            test_mode: boolean;
+            /**
+             * Unit Test Mode
+             * @description This setting only exists to facilitate unit testing. If `True`, code is executing in a unit test context. Defaults to `False`.
+             * @default false
+             */
+            unit_test_mode: boolean;
+            /**
+             * Unit Test Loop Debug
+             * @description If `True` turns on debug mode for the unit testing event loop.
+             * @default true
+             */
+            unit_test_loop_debug: boolean;
+            /**
+             * Test Setting
+             * @description This setting only exists to facilitate unit testing. If in test mode, this setting will return its value. Otherwise, it returns `None`.
+             * @default FOO
+             */
+            test_setting: unknown | null;
         };
         /**
          * TimeUnit
@@ -9276,7 +12015,10 @@ export interface components {
             created: string | null;
             /** Updated */
             updated: string | null;
-            /** Name */
+            /**
+             * Name
+             * @example my-task-run
+             */
             name?: string;
             /**
              * Flow Run Id
@@ -9312,11 +12054,19 @@ export interface components {
             /**
              * Tags
              * @description A list of tags for the task run.
+             * @example [
+             *       "tag-1",
+             *       "tag-2"
+             *     ]
              */
             tags?: string[];
             /**
              * Labels
              * @description A dictionary of key-value labels. Values can be strings, numbers, or booleans.
+             * @example {
+             *       "key": "value1",
+             *       "key2": 42
+             *     }
              */
             labels?: {
                 [key: string]: boolean | number | string;
@@ -9413,15 +12163,6 @@ export interface components {
              */
             display_value?: string | null;
         };
-        /** ValidationError */
-        ValidationError: {
-            /** Location */
-            loc: (string | number)[];
-            /** Message */
-            msg: string;
-            /** Error Type */
-            type: string;
-        };
         /** Variable */
         Variable: {
             /**
@@ -9436,11 +12177,13 @@ export interface components {
             /**
              * Name
              * @description The name of the variable
+             * @example my-variable
              */
             name: string;
             /**
              * Value
              * @description The value of the variable
+             * @example my-value
              */
             value: string | number | boolean | {
                 [key: string]: unknown;
@@ -9448,6 +12191,10 @@ export interface components {
             /**
              * Tags
              * @description A list of variable tags
+             * @example [
+             *       "tag-1",
+             *       "tag-2"
+             *     ]
              */
             tags?: string[];
         };
@@ -9459,11 +12206,13 @@ export interface components {
             /**
              * Name
              * @description The name of the variable
+             * @example my_variable
              */
             name: string;
             /**
              * Value
              * @description The value of the variable
+             * @example my-value
              */
             value: string | number | boolean | {
                 [key: string]: unknown;
@@ -9471,6 +12220,10 @@ export interface components {
             /**
              * Tags
              * @description A list of variable tags
+             * @example [
+             *       "tag-1",
+             *       "tag-2"
+             *     ]
              */
             tags?: string[];
         };
@@ -9515,6 +12268,7 @@ export interface components {
             /**
              * Like
              * @description A string to match variable names against. This can include SQL wildcard characters like `%` and `_`.
+             * @example my_variable_%
              */
             like_?: string | null;
         };
@@ -9531,6 +12285,10 @@ export interface components {
             /**
              * All
              * @description A list of tags. Variables will be returned only if their tags are a superset of the list
+             * @example [
+             *       "tag-1",
+             *       "tag-2"
+             *     ]
              */
             all_?: string[] | null;
             /**
@@ -9555,6 +12313,7 @@ export interface components {
             /**
              * Value
              * @description The value of the variable
+             * @example my-value
              */
             value?: string | number | boolean | {
                 [key: string]: unknown;
@@ -9562,6 +12321,10 @@ export interface components {
             /**
              * Tags
              * @description A list of variable tags
+             * @example [
+             *       "tag-1",
+             *       "tag-2"
+             *     ]
              */
             tags?: string[] | null;
         };
@@ -9581,61 +12344,36 @@ export interface components {
             [key: string]: unknown;
         };
         /**
-         * WorkPool
-         * @description An ORM representation of a work pool
+         * WorkPoolConcurrencyStatus
+         * @description Paginated pool-level concurrency status with per-queue breakdown.
          */
-        WorkPool: {
-            /**
-             * Id
-             * Format: uuid
-             */
-            id: string;
-            /** Created */
-            created: string | null;
-            /** Updated */
-            updated: string | null;
-            /**
-             * Name
-             * @description The name of the work pool.
-             */
-            name: string;
-            /**
-             * Description
-             * @description A description of the work pool.
-             */
-            description?: string | null;
-            /**
-             * Type
-             * @description The work pool type.
-             */
-            type: string;
-            /**
-             * Base Job Template
-             * @description The work pool's base job template.
-             */
-            base_job_template?: {
-                [key: string]: unknown;
-            };
-            /**
-             * Is Paused
-             * @description Pausing the work pool stops the delivery of all work.
-             * @default false
-             */
-            is_paused: boolean;
-            /**
-             * Concurrency Limit
-             * @description A concurrency limit for the work pool.
-             */
+        WorkPoolConcurrencyStatus: {
+            /** Active Slots */
+            active_slots: number;
+            /** Concurrency Limit */
             concurrency_limit?: number | null;
-            /** @description The current status of the work pool. */
-            status?: components["schemas"]["WorkPoolStatus"] | null;
+            /** Queues */
+            queues?: components["schemas"]["WorkQueueConcurrencyStatusDetail"][];
             /**
-             * Default Queue Id
-             * @description The id of the pool's default queue.
+             * Count
+             * @description Total number of queues.
              */
-            default_queue_id?: string | null;
-            /** @description The storage configuration for the work pool. */
-            storage_configuration?: components["schemas"]["WorkPoolStorageConfiguration"];
+            count: number;
+            /**
+             * Limit
+             * @description Page size.
+             */
+            limit: number;
+            /**
+             * Pages
+             * @description Total number of pages.
+             */
+            pages: number;
+            /**
+             * Page
+             * @description Current page number (1-indexed).
+             */
+            page: number;
         };
         /**
          * WorkPoolCreate
@@ -9728,6 +12466,65 @@ export interface components {
              * @description A list of work pool types to include
              */
             any_?: string[] | null;
+        };
+        /** WorkPoolResponse */
+        WorkPoolResponse: {
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Created */
+            created: string | null;
+            /** Updated */
+            updated: string | null;
+            /**
+             * Name
+             * @description The name of the work pool.
+             */
+            name: string;
+            /**
+             * Description
+             * @description A description of the work pool.
+             */
+            description?: string | null;
+            /**
+             * Type
+             * @description The work pool type.
+             */
+            type: string;
+            /**
+             * Base Job Template
+             * @description The work pool's base job template.
+             */
+            base_job_template?: {
+                [key: string]: unknown;
+            };
+            /**
+             * Is Paused
+             * @description Pausing the work pool stops the delivery of all work.
+             * @default false
+             */
+            is_paused: boolean;
+            /**
+             * Concurrency Limit
+             * @description A concurrency limit for the work pool.
+             */
+            concurrency_limit?: number | null;
+            /** @description The current status of the work pool. */
+            status?: components["schemas"]["WorkPoolStatus"] | null;
+            /**
+             * Default Queue Id
+             * @description The id of the pool's default queue.
+             */
+            default_queue_id?: string | null;
+            /** @description The storage configuration for the work pool. */
+            storage_configuration?: components["schemas"]["WorkPoolStorageConfiguration"];
+            /**
+             * Active Slots
+             * @description The number of concurrency slots occupied by pending or running flow runs. None when concurrency_limit is not set.
+             */
+            active_slots?: number | null;
         };
         /**
          * WorkPoolStatus
@@ -9837,6 +12634,62 @@ export interface components {
             last_polled?: string | null;
         };
         /**
+         * WorkQueueConcurrencyStatus
+         * @description Paginated queue-level concurrency status with flow run details.
+         */
+        WorkQueueConcurrencyStatus: {
+            /** Active Slots */
+            active_slots: number;
+            /** Concurrency Limit */
+            concurrency_limit?: number | null;
+            /** Flow Runs */
+            flow_runs?: components["schemas"]["FlowRunSlotSummary"][];
+            /**
+             * Count
+             * @description Total number of slot-holding flow runs.
+             */
+            count: number;
+            /**
+             * Limit
+             * @description Page size.
+             */
+            limit: number;
+            /**
+             * Pages
+             * @description Total number of pages.
+             */
+            pages: number;
+            /**
+             * Page
+             * @description Current page number (1-indexed).
+             */
+            page: number;
+        };
+        /**
+         * WorkQueueConcurrencyStatusDetail
+         * @description Per-queue concurrency status with flow run details.
+         */
+        WorkQueueConcurrencyStatusDetail: {
+            /**
+             * Queue Id
+             * Format: uuid
+             */
+            queue_id: string;
+            /** Queue Name */
+            queue_name: string;
+            /** Active Slots */
+            active_slots: number;
+            /** Concurrency Limit */
+            concurrency_limit?: number | null;
+            /** Flow Runs */
+            flow_runs?: components["schemas"]["FlowRunSlotSummary"][];
+            /**
+             * Flow Run Count
+             * @description Total flow run count for this queue (may differ from len(flow_runs) when flow_run_limit is applied).
+             */
+            flow_run_count?: number | null;
+        };
+        /**
          * WorkQueueCreate
          * @description Data used by the Prefect REST API to create a work queue.
          */
@@ -9909,11 +12762,19 @@ export interface components {
             /**
              * Any
              * @description A list of work queue names to include
+             * @example [
+             *       "wq-1",
+             *       "wq-2"
+             *     ]
              */
             any_?: string[] | null;
             /**
              * Startswith
              * @description A list of case-insensitive starts-with matches. For example,  passing 'marvin' will match 'marvin', and 'Marvin-robot', but not 'sad-marvin'.
+             * @example [
+             *       "marvin",
+             *       "Marvin-robot"
+             *     ]
              */
             startswith_?: string[] | null;
         };
@@ -9993,6 +12854,11 @@ export interface components {
             work_pool_name?: string | null;
             /** @description The queue status. */
             status?: components["schemas"]["WorkQueueStatus"] | null;
+            /**
+             * Active Slots
+             * @description The number of concurrency slots currently in use. None when concurrency_limit is not set.
+             */
+            active_slots?: number | null;
         };
         /**
          * WorkQueueStatus
@@ -10147,12 +13013,115 @@ export interface components {
              */
             status: components["schemas"]["WorkerStatus"];
         };
+        /** WorkerSettings */
+        WorkerSettings: {
+            /**
+             * Debug Mode
+             * @description If True, enables debug mode for the worker only. Unlike PREFECT_DEBUG_MODE, this setting does not propagate to flow runs executed by the worker.
+             * @default false
+             */
+            debug_mode: boolean;
+            /**
+             * Heartbeat Seconds
+             * @description Number of seconds a worker should wait between sending a heartbeat.
+             * @default 30
+             */
+            heartbeat_seconds: number;
+            /**
+             * Query Seconds
+             * @description Number of seconds a worker should wait between queries for scheduled work.
+             * @default 10
+             */
+            query_seconds: number;
+            /**
+             * Prefetch Seconds
+             * @description The number of seconds into the future a worker should query for scheduled work.
+             * @default 10
+             */
+            prefetch_seconds: number;
+            /**
+             * Enable Cancellation
+             * @description Enable worker-side flow run cancellation for pending flow runs. When enabled, the worker will terminate infrastructure for flow runs that are cancelled while still in PENDING state (before the runner starts).
+             * @default false
+             */
+            enable_cancellation: boolean;
+            /**
+             * Cancellation Poll Seconds
+             * @description Number of seconds between polls for cancelling flow runs. Used as a fallback when the WebSocket connection for real-time cancellation events is unavailable.
+             * @default 120
+             */
+            cancellation_poll_seconds: number;
+            /** @description Settings for a worker's webserver */
+            webserver?: components["schemas"]["WorkerWebserverSettings"];
+        };
         /**
          * WorkerStatus
          * @description Enumeration of worker statuses.
          * @enum {string}
          */
         WorkerStatus: "ONLINE" | "OFFLINE";
+        /** WorkerWebserverSettings */
+        WorkerWebserverSettings: {
+            /**
+             * Host
+             * @description The host address the worker's webserver should bind to.
+             * @default 0.0.0.0
+             */
+            host: string;
+            /**
+             * Port
+             * @description The port the worker's webserver should bind to.
+             * @default 8080
+             */
+            port: number;
+        };
+        /**
+         * UISettings
+         * @description Runtime UI configuration returned by /ui-settings endpoint.
+         */
+        UISettings: {
+            /**
+             * Api Url
+             * @description The base URL for API requests.
+             */
+            api_url: string;
+            /**
+             * Csrf Enabled
+             * @description Whether CSRF protection is enabled.
+             */
+            csrf_enabled: boolean;
+            /**
+             * Auth
+             * @description Authentication method (e.g., 'BASIC') or null if disabled.
+             */
+            auth: string | null;
+            /**
+             * Flags
+             * @description List of enabled feature flags.
+             */
+            flags?: string[];
+            /**
+             * Default Ui
+             * @description The default UI used for neutral entry points when the browser has no saved UI preference.
+             * @enum {string}
+             */
+            default_ui: "v1" | "v2";
+            /**
+             * Available Uis
+             * @description List of UI bundles currently available to this server.
+             */
+            available_uis?: ("v1" | "v2")[];
+            /**
+             * V1 Base Url
+             * @description The base URL for the legacy V1 UI, or null when unavailable.
+             */
+            v1_base_url?: string | null;
+            /**
+             * V2 Base Url
+             * @description The base URL for the V2 UI, or null when unavailable.
+             */
+            v2_base_url?: string | null;
+        };
     };
     responses: never;
     parameters: never;
@@ -10162,7 +13131,7 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
-    health_check_health_get: {
+    health_check: {
         parameters: {
             query?: never;
             header?: never;
@@ -10180,9 +13149,18 @@ export interface operations {
                     "application/json": boolean;
                 };
             };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
+                };
+            };
         };
     };
-    server_version_version_get: {
+    server_version: {
         parameters: {
             query?: never;
             header?: never;
@@ -10200,9 +13178,18 @@ export interface operations {
                     "application/json": string;
                 };
             };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
+                };
+            };
         };
     };
-    create_flow_flows__post: {
+    create_flow: {
         parameters: {
             query?: never;
             header?: {
@@ -10232,12 +13219,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_flow_flows__id__get: {
+    read_flow: {
         parameters: {
             query?: never;
             header?: {
@@ -10266,12 +13253,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    delete_flow_flows__id__delete: {
+    delete_flow: {
         parameters: {
             query?: never;
             header?: {
@@ -10298,12 +13285,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    update_flow_flows__id__patch: {
+    update_flow: {
         parameters: {
             query?: never;
             header?: {
@@ -10334,12 +13321,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    count_flows_flows_count_post: {
+    count_flows: {
         parameters: {
             query?: never;
             header?: {
@@ -10350,7 +13337,7 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": components["schemas"]["Body_count_flows_flows_count_post"];
+                "application/json": components["schemas"]["Body_count_flows"];
             };
         };
         responses: {
@@ -10369,12 +13356,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_flow_by_name_flows_name__name__get: {
+    read_flow_by_name: {
         parameters: {
             query?: never;
             header?: {
@@ -10403,12 +13390,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_flows_flows_filter_post: {
+    read_flows: {
         parameters: {
             query?: never;
             header?: {
@@ -10419,7 +13406,7 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": components["schemas"]["Body_read_flows_flows_filter_post"];
+                "application/json": components["schemas"]["Body_read_flows"];
             };
         };
         responses: {
@@ -10438,12 +13425,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    paginate_flows_flows_paginate_post: {
+    bulk_delete_flows: {
         parameters: {
             query?: never;
             header?: {
@@ -10454,7 +13441,42 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": components["schemas"]["Body_paginate_flows_flows_paginate_post"];
+                "application/json": components["schemas"]["Body_bulk_delete_flows"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FlowBulkDeleteResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
+                };
+            };
+        };
+    };
+    paginate_flows: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-prefect-api-version"?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["Body_paginate_flows"];
             };
         };
         responses: {
@@ -10473,12 +13495,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    create_flow_run_flow_runs__post: {
+    create_flow_run: {
         parameters: {
             query?: never;
             header?: {
@@ -10508,12 +13530,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_flow_run_flow_runs__id__get: {
+    read_flow_run: {
         parameters: {
             query?: never;
             header?: {
@@ -10542,12 +13564,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    delete_flow_run_flow_runs__id__delete: {
+    delete_flow_run: {
         parameters: {
             query?: never;
             header?: {
@@ -10574,12 +13596,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    update_flow_run_flow_runs__id__patch: {
+    update_flow_run: {
         parameters: {
             query?: never;
             header?: {
@@ -10610,12 +13632,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    count_flow_runs_flow_runs_count_post: {
+    count_flow_runs: {
         parameters: {
             query?: never;
             header?: {
@@ -10626,7 +13648,7 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": components["schemas"]["Body_count_flow_runs_flow_runs_count_post"];
+                "application/json": components["schemas"]["Body_count_flow_runs"];
             };
         };
         responses: {
@@ -10645,12 +13667,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    average_flow_run_lateness_flow_runs_lateness_post: {
+    average_flow_run_lateness: {
         parameters: {
             query?: never;
             header?: {
@@ -10661,7 +13683,7 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": components["schemas"]["Body_average_flow_run_lateness_flow_runs_lateness_post"];
+                "application/json": components["schemas"]["Body_average_flow_run_lateness"];
             };
         };
         responses: {
@@ -10680,12 +13702,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    flow_run_history_flow_runs_history_post: {
+    flow_run_history: {
         parameters: {
             query?: never;
             header?: {
@@ -10696,7 +13718,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["Body_flow_run_history_flow_runs_history_post"];
+                "application/json": components["schemas"]["Body_flow_run_history"];
             };
         };
         responses: {
@@ -10715,12 +13737,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_flow_run_graph_v1_flow_runs__id__graph_get: {
+    read_flow_run_graph_v1: {
         parameters: {
             query?: never;
             header?: {
@@ -10749,12 +13771,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_flow_run_graph_v2_flow_runs__id__graph_v2_get: {
+    read_flow_run_graph_v2: {
         parameters: {
             query?: {
                 /** @description Only include runs that start or end after this time. */
@@ -10786,12 +13808,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    resume_flow_run_flow_runs__id__resume_post: {
+    resume_flow_run: {
         parameters: {
             query?: never;
             header?: {
@@ -10805,7 +13827,7 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": components["schemas"]["Body_resume_flow_run_flow_runs__id__resume_post"];
+                "application/json": components["schemas"]["Body_resume_flow_run"];
             };
         };
         responses: {
@@ -10824,12 +13846,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_flow_runs_flow_runs_filter_post: {
+    read_flow_runs: {
         parameters: {
             query?: never;
             header?: {
@@ -10840,7 +13862,7 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": components["schemas"]["Body_read_flow_runs_flow_runs_filter_post"];
+                "application/json": components["schemas"]["Body_read_flow_runs"];
             };
         };
         responses: {
@@ -10859,12 +13881,82 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    set_flow_run_state_flow_runs__id__set_state_post: {
+    bulk_delete_flow_runs: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-prefect-api-version"?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["Body_bulk_delete_flow_runs"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FlowRunBulkDeleteResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
+                };
+            };
+        };
+    };
+    bulk_set_flow_run_state: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-prefect-api-version"?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Body_bulk_set_flow_run_state"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FlowRunBulkSetStateResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
+                };
+            };
+        };
+    };
+    set_flow_run_state: {
         parameters: {
             query?: never;
             header?: {
@@ -10878,7 +13970,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["Body_set_flow_run_state_flow_runs__id__set_state_post"];
+                "application/json": components["schemas"]["Body_set_flow_run_state"];
             };
         };
         responses: {
@@ -10897,12 +13989,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    create_flow_run_input_flow_runs__id__input_post: {
+    create_flow_run_input: {
         parameters: {
             query?: never;
             header?: {
@@ -10916,7 +14008,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["Body_create_flow_run_input_flow_runs__id__input_post"];
+                "application/json": components["schemas"]["Body_create_flow_run_input"];
             };
         };
         responses: {
@@ -10935,12 +14027,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    filter_flow_run_input_flow_runs__id__input_filter_post: {
+    filter_flow_run_input: {
         parameters: {
             query?: never;
             header?: {
@@ -10954,7 +14046,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["Body_filter_flow_run_input_flow_runs__id__input_filter_post"];
+                "application/json": components["schemas"]["Body_filter_flow_run_input"];
             };
         };
         responses: {
@@ -10973,12 +14065,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_flow_run_input_flow_runs__id__input__key__get: {
+    read_flow_run_input: {
         parameters: {
             query?: never;
             header?: {
@@ -11009,12 +14101,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    delete_flow_run_input_flow_runs__id__input__key__delete: {
+    delete_flow_run_input: {
         parameters: {
             query?: never;
             header?: {
@@ -11043,12 +14135,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    paginate_flow_runs_flow_runs_paginate_post: {
+    paginate_flow_runs: {
         parameters: {
             query?: never;
             header?: {
@@ -11059,7 +14151,7 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": components["schemas"]["Body_paginate_flow_runs_flow_runs_paginate_post"];
+                "application/json": components["schemas"]["Body_paginate_flow_runs"];
             };
         };
         responses: {
@@ -11078,12 +14170,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    download_logs_flow_runs__id__logs_download_get: {
+    download_logs: {
         parameters: {
             query?: never;
             header?: {
@@ -11112,12 +14204,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    update_flow_run_labels_flow_runs__id__labels_patch: {
+    update_flow_run_labels: {
         parameters: {
             query?: never;
             header?: {
@@ -11150,12 +14242,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    create_task_run_task_runs__post: {
+    create_task_run: {
         parameters: {
             query?: never;
             header?: {
@@ -11185,12 +14277,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_task_run_task_runs__id__get: {
+    read_task_run: {
         parameters: {
             query?: never;
             header?: {
@@ -11219,12 +14311,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    delete_task_run_task_runs__id__delete: {
+    delete_task_run: {
         parameters: {
             query?: never;
             header?: {
@@ -11251,12 +14343,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    update_task_run_task_runs__id__patch: {
+    update_task_run: {
         parameters: {
             query?: never;
             header?: {
@@ -11287,12 +14379,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    count_task_runs_task_runs_count_post: {
+    count_task_runs: {
         parameters: {
             query?: never;
             header?: {
@@ -11303,7 +14395,7 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": components["schemas"]["Body_count_task_runs_task_runs_count_post"];
+                "application/json": components["schemas"]["Body_count_task_runs"];
             };
         };
         responses: {
@@ -11322,12 +14414,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    task_run_history_task_runs_history_post: {
+    task_run_history: {
         parameters: {
             query?: never;
             header?: {
@@ -11338,7 +14430,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["Body_task_run_history_task_runs_history_post"];
+                "application/json": components["schemas"]["Body_task_run_history"];
             };
         };
         responses: {
@@ -11357,12 +14449,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_task_runs_task_runs_filter_post: {
+    read_task_runs: {
         parameters: {
             query?: never;
             header?: {
@@ -11373,7 +14465,7 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": components["schemas"]["Body_read_task_runs_task_runs_filter_post"];
+                "application/json": components["schemas"]["Body_read_task_runs"];
             };
         };
         responses: {
@@ -11392,12 +14484,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    paginate_task_runs_task_runs_paginate_post: {
+    paginate_task_runs: {
         parameters: {
             query?: never;
             header?: {
@@ -11408,7 +14500,7 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": components["schemas"]["Body_paginate_task_runs_task_runs_paginate_post"];
+                "application/json": components["schemas"]["Body_paginate_task_runs"];
             };
         };
         responses: {
@@ -11427,12 +14519,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    set_task_run_state_task_runs__id__set_state_post: {
+    set_task_run_state: {
         parameters: {
             query?: never;
             header?: {
@@ -11446,7 +14538,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["Body_set_task_run_state_task_runs__id__set_state_post"];
+                "application/json": components["schemas"]["Body_set_task_run_state"];
             };
         };
         responses: {
@@ -11465,12 +14557,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_flow_run_state_flow_run_states__id__get: {
+    read_flow_run_state: {
         parameters: {
             query?: never;
             header?: {
@@ -11499,12 +14591,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_flow_run_states_flow_run_states__get: {
+    read_flow_run_states: {
         parameters: {
             query: {
                 flow_run_id: string;
@@ -11532,12 +14624,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_task_run_state_task_run_states__id__get: {
+    read_task_run_state: {
         parameters: {
             query?: never;
             header?: {
@@ -11566,12 +14658,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_task_run_states_task_run_states__get: {
+    read_task_run_states: {
         parameters: {
             query: {
                 task_run_id: string;
@@ -11599,12 +14691,47 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    create_deployment_deployments__post: {
+    read_observed_states: {
+        parameters: {
+            query?: {
+                query?: string | null;
+                order_by?: components["schemas"]["ObservedStateSort"];
+                limit?: number;
+            };
+            header?: {
+                "x-prefect-api-version"?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ObservedState"][];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
+                };
+            };
+        };
+    };
+    create_deployment: {
         parameters: {
             query?: never;
             header?: {
@@ -11634,12 +14761,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_deployment_deployments__id__get: {
+    read_deployment: {
         parameters: {
             query?: never;
             header?: {
@@ -11668,12 +14795,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    delete_deployment_deployments__id__delete: {
+    delete_deployment: {
         parameters: {
             query?: never;
             header?: {
@@ -11700,12 +14827,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    update_deployment_deployments__id__patch: {
+    update_deployment: {
         parameters: {
             query?: never;
             header?: {
@@ -11730,18 +14857,39 @@ export interface operations {
                 };
                 content?: never;
             };
+            /** @description The deployment parameters could not be hydrated. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The deployment or concurrency limit was not found. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The job variables are not valid for the work pool, or parameter schema enforcement is enabled and the parameters do not match the deployment's parameter schema, or the deployment does not have a valid parameter schema. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Validation Error */
             422: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_deployment_by_name_deployments_name__flow_name___deployment_name__get: {
+    read_deployment_by_name: {
         parameters: {
             query?: never;
             header?: {
@@ -11772,12 +14920,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_deployments_deployments_filter_post: {
+    read_deployments: {
         parameters: {
             query?: never;
             header?: {
@@ -11788,7 +14936,7 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": components["schemas"]["Body_read_deployments_deployments_filter_post"];
+                "application/json": components["schemas"]["Body_read_deployments"];
             };
         };
         responses: {
@@ -11807,12 +14955,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    paginate_deployments_deployments_paginate_post: {
+    paginate_deployments: {
         parameters: {
             query?: never;
             header?: {
@@ -11823,7 +14971,7 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": components["schemas"]["Body_paginate_deployments_deployments_paginate_post"];
+                "application/json": components["schemas"]["Body_paginate_deployments"];
             };
         };
         responses: {
@@ -11842,12 +14990,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    get_scheduled_flow_runs_for_deployments_deployments_get_scheduled_flow_runs_post: {
+    get_scheduled_flow_runs_for_deployments: {
         parameters: {
             query?: never;
             header?: {
@@ -11858,7 +15006,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["Body_get_scheduled_flow_runs_for_deployments_deployments_get_scheduled_flow_runs_post"];
+                "application/json": components["schemas"]["Body_get_scheduled_flow_runs_for_deployments"];
             };
         };
         responses: {
@@ -11877,12 +15025,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    count_deployments_deployments_count_post: {
+    count_deployments: {
         parameters: {
             query?: never;
             header?: {
@@ -11893,7 +15041,7 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": components["schemas"]["Body_count_deployments_deployments_count_post"];
+                "application/json": components["schemas"]["Body_count_deployments"];
             };
         };
         responses: {
@@ -11912,12 +15060,47 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    schedule_deployment_deployments__id__schedule_post: {
+    bulk_delete_deployments: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-prefect-api-version"?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["Body_bulk_delete_deployments"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeploymentBulkDeleteResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
+                };
+            };
+        };
+    };
+    schedule_deployment: {
         parameters: {
             query?: never;
             header?: {
@@ -11931,7 +15114,7 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": components["schemas"]["Body_schedule_deployment_deployments__id__schedule_post"];
+                "application/json": components["schemas"]["Body_schedule_deployment"];
             };
         };
         responses: {
@@ -11950,12 +15133,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    resume_deployment_deployments__id__resume_deployment_post: {
+    resume_deployment: {
         parameters: {
             query?: never;
             header?: {
@@ -11984,12 +15167,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    pause_deployment_deployments__id__pause_deployment_post: {
+    pause_deployment: {
         parameters: {
             query?: never;
             header?: {
@@ -12018,12 +15201,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    create_flow_run_from_deployment_deployments__id__create_flow_run_post: {
+    create_flow_run_from_deployment: {
         parameters: {
             query?: never;
             header?: {
@@ -12041,7 +15224,7 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Successful Response */
+            /** @description An existing flow run with the same idempotency key was returned. */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -12050,18 +15233,86 @@ export interface operations {
                     "application/json": components["schemas"]["FlowRunResponse"];
                 };
             };
+            /** @description A new flow run was created. */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FlowRunResponse"];
+                };
+            };
+            /** @description The flow run parameters could not be hydrated, or a work queue was given for a deployment that has no work pool. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description The deployment was not found. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Parameter schema enforcement is enabled and the parameters do not match the deployment's parameter schema, or the deployment does not have a valid parameter schema. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Validation Error */
             422: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    work_queue_check_for_deployment_deployments__id__work_queue_check_get: {
+    bulk_create_flow_runs_from_deployment: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-prefect-api-version"?: string;
+            };
+            path: {
+                /** @description The deployment id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DeploymentFlowRunCreate"][];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FlowRunBulkCreateResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
+                };
+            };
+        };
+    };
+    work_queue_check_for_deployment: {
         parameters: {
             query?: never;
             header?: {
@@ -12090,12 +15341,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_deployment_schedules_deployments__id__schedules_get: {
+    read_deployment_schedules: {
         parameters: {
             query?: never;
             header?: {
@@ -12124,12 +15375,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    create_deployment_schedules_deployments__id__schedules_post: {
+    create_deployment_schedules: {
         parameters: {
             query?: never;
             header?: {
@@ -12162,12 +15413,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    delete_deployment_schedule_deployments__id__schedules__schedule_id__delete: {
+    delete_deployment_schedule: {
         parameters: {
             query?: never;
             header?: {
@@ -12196,12 +15447,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    update_deployment_schedule_deployments__id__schedules__schedule_id__patch: {
+    update_deployment_schedule: {
         parameters: {
             query?: never;
             header?: {
@@ -12234,12 +15485,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    create_saved_search_saved_searches__put: {
+    create_saved_search: {
         parameters: {
             query?: never;
             header?: {
@@ -12269,12 +15520,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_saved_search_saved_searches__id__get: {
+    read_saved_search: {
         parameters: {
             query?: never;
             header?: {
@@ -12303,12 +15554,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    delete_saved_search_saved_searches__id__delete: {
+    delete_saved_search: {
         parameters: {
             query?: never;
             header?: {
@@ -12335,12 +15586,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_saved_searches_saved_searches_filter_post: {
+    read_saved_searches: {
         parameters: {
             query?: never;
             header?: {
@@ -12351,7 +15602,7 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": components["schemas"]["Body_read_saved_searches_saved_searches_filter_post"];
+                "application/json": components["schemas"]["Body_read_saved_searches"];
             };
         };
         responses: {
@@ -12370,12 +15621,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    create_logs_logs__post: {
+    create_logs: {
         parameters: {
             query?: never;
             header?: {
@@ -12405,12 +15656,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_logs_logs_filter_post: {
+    read_logs: {
         parameters: {
             query?: never;
             header?: {
@@ -12421,7 +15672,7 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": components["schemas"]["Body_read_logs_logs_filter_post"];
+                "application/json": components["schemas"]["Body_read_logs"];
             };
         };
         responses: {
@@ -12440,12 +15691,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    create_concurrency_limit_concurrency_limits__post: {
+    create_concurrency_limit: {
         parameters: {
             query?: never;
             header?: {
@@ -12475,12 +15726,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_concurrency_limit_concurrency_limits__id__get: {
+    read_concurrency_limit: {
         parameters: {
             query?: never;
             header?: {
@@ -12509,12 +15760,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    delete_concurrency_limit_concurrency_limits__id__delete: {
+    delete_concurrency_limit: {
         parameters: {
             query?: never;
             header?: {
@@ -12534,7 +15785,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": null;
+                    "application/json": unknown;
                 };
             };
             /** @description Validation Error */
@@ -12543,12 +15794,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_concurrency_limit_by_tag_concurrency_limits_tag__tag__get: {
+    read_concurrency_limit_by_tag: {
         parameters: {
             query?: never;
             header?: {
@@ -12577,12 +15828,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    delete_concurrency_limit_by_tag_concurrency_limits_tag__tag__delete: {
+    delete_concurrency_limit_by_tag: {
         parameters: {
             query?: never;
             header?: {
@@ -12602,7 +15853,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": null;
+                    "application/json": unknown;
                 };
             };
             /** @description Validation Error */
@@ -12611,12 +15862,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_concurrency_limits_concurrency_limits_filter_post: {
+    read_concurrency_limits: {
         parameters: {
             query?: never;
             header?: {
@@ -12627,7 +15878,7 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": components["schemas"]["Body_read_concurrency_limits_concurrency_limits_filter_post"];
+                "application/json": components["schemas"]["Body_read_concurrency_limits"];
             };
         };
         responses: {
@@ -12646,12 +15897,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    reset_concurrency_limit_by_tag_concurrency_limits_tag__tag__reset_post: {
+    reset_concurrency_limit_by_tag: {
         parameters: {
             query?: never;
             header?: {
@@ -12665,7 +15916,7 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": components["schemas"]["Body_reset_concurrency_limit_by_tag_concurrency_limits_tag__tag__reset_post"];
+                "application/json": components["schemas"]["Body_reset_concurrency_limit_by_tag"];
             };
         };
         responses: {
@@ -12675,7 +15926,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": null;
+                    "application/json": unknown;
                 };
             };
             /** @description Validation Error */
@@ -12684,12 +15935,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    increment_concurrency_limits_v1_concurrency_limits_increment_post: {
+    increment_concurrency_limits_v1: {
         parameters: {
             query?: never;
             header?: {
@@ -12700,7 +15951,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["Body_increment_concurrency_limits_v1_concurrency_limits_increment_post"];
+                "application/json": components["schemas"]["Body_increment_concurrency_limits_v1"];
             };
         };
         responses: {
@@ -12719,12 +15970,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    decrement_concurrency_limits_v1_concurrency_limits_decrement_post: {
+    decrement_concurrency_limits_v1: {
         parameters: {
             query?: never;
             header?: {
@@ -12735,7 +15986,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["Body_decrement_concurrency_limits_v1_concurrency_limits_decrement_post"];
+                "application/json": components["schemas"]["Body_decrement_concurrency_limits_v1"];
             };
         };
         responses: {
@@ -12754,12 +16005,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    create_concurrency_limit_v2_v2_concurrency_limits__post: {
+    create_concurrency_limit_v2: {
         parameters: {
             query?: never;
             header?: {
@@ -12789,12 +16040,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_concurrency_limit_v2_v2_concurrency_limits__id_or_name__get: {
+    read_concurrency_limit_v2: {
         parameters: {
             query?: never;
             header?: {
@@ -12823,12 +16074,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    delete_concurrency_limit_v2_v2_concurrency_limits__id_or_name__delete: {
+    delete_concurrency_limit_v2: {
         parameters: {
             query?: never;
             header?: {
@@ -12855,12 +16106,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    update_concurrency_limit_v2_v2_concurrency_limits__id_or_name__patch: {
+    update_concurrency_limit_v2: {
         parameters: {
             query?: never;
             header?: {
@@ -12891,12 +16142,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_all_concurrency_limits_v2_v2_concurrency_limits_filter_post: {
+    read_all_concurrency_limits_v2: {
         parameters: {
             query?: never;
             header?: {
@@ -12907,7 +16158,7 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": components["schemas"]["Body_read_all_concurrency_limits_v2_v2_concurrency_limits_filter_post"];
+                "application/json": components["schemas"]["Body_read_all_concurrency_limits_v2"];
             };
         };
         responses: {
@@ -12926,12 +16177,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    bulk_increment_active_slots_v2_concurrency_limits_increment_post: {
+    bulk_increment_active_slots: {
         parameters: {
             query?: never;
             header?: {
@@ -12942,7 +16193,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["Body_bulk_increment_active_slots_v2_concurrency_limits_increment_post"];
+                "application/json": components["schemas"]["Body_bulk_increment_active_slots"];
             };
         };
         responses: {
@@ -12961,12 +16212,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    bulk_increment_active_slots_with_lease_v2_concurrency_limits_increment_with_lease_post: {
+    bulk_increment_active_slots_with_lease: {
         parameters: {
             query?: never;
             header?: {
@@ -12977,7 +16228,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["Body_bulk_increment_active_slots_with_lease_v2_concurrency_limits_increment_with_lease_post"];
+                "application/json": components["schemas"]["Body_bulk_increment_active_slots_with_lease"];
             };
         };
         responses: {
@@ -12996,12 +16247,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    bulk_decrement_active_slots_v2_concurrency_limits_decrement_post: {
+    bulk_decrement_active_slots: {
         parameters: {
             query?: never;
             header?: {
@@ -13012,7 +16263,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["Body_bulk_decrement_active_slots_v2_concurrency_limits_decrement_post"];
+                "application/json": components["schemas"]["Body_bulk_decrement_active_slots"];
             };
         };
         responses: {
@@ -13031,12 +16282,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    bulk_decrement_active_slots_with_lease_v2_concurrency_limits_decrement_with_lease_post: {
+    bulk_decrement_active_slots_with_lease: {
         parameters: {
             query?: never;
             header?: {
@@ -13047,7 +16298,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["Body_bulk_decrement_active_slots_with_lease_v2_concurrency_limits_decrement_with_lease_post"];
+                "application/json": components["schemas"]["Body_bulk_decrement_active_slots_with_lease"];
             };
         };
         responses: {
@@ -13064,12 +16315,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    renew_concurrency_lease_v2_concurrency_limits_leases__lease_id__renew_post: {
+    renew_concurrency_lease: {
         parameters: {
             query?: never;
             header?: {
@@ -13083,7 +16334,7 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": components["schemas"]["Body_renew_concurrency_lease_v2_concurrency_limits_leases__lease_id__renew_post"];
+                "application/json": components["schemas"]["Body_renew_concurrency_lease"];
             };
         };
         responses: {
@@ -13100,12 +16351,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    create_block_type_block_types__post: {
+    create_block_type: {
         parameters: {
             query?: never;
             header?: {
@@ -13135,12 +16386,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_block_type_by_id_block_types__id__get: {
+    read_block_type_by_id: {
         parameters: {
             query?: never;
             header?: {
@@ -13169,12 +16420,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    delete_block_type_block_types__id__delete: {
+    delete_block_type: {
         parameters: {
             query?: never;
             header?: {
@@ -13201,12 +16452,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    update_block_type_block_types__id__patch: {
+    update_block_type: {
         parameters: {
             query?: never;
             header?: {
@@ -13237,12 +16488,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_block_type_by_slug_block_types_slug__slug__get: {
+    read_block_type_by_slug: {
         parameters: {
             query?: never;
             header?: {
@@ -13271,12 +16522,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_block_types_block_types_filter_post: {
+    read_block_types: {
         parameters: {
             query?: never;
             header?: {
@@ -13287,7 +16538,7 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": components["schemas"]["Body_read_block_types_block_types_filter_post"];
+                "application/json": components["schemas"]["Body_read_block_types"];
             };
         };
         responses: {
@@ -13306,12 +16557,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_block_documents_for_block_type_block_types_slug__slug__block_documents_get: {
+    read_block_documents_for_block_type: {
         parameters: {
             query?: {
                 /** @description Whether to include sensitive values in the block document. */
@@ -13343,12 +16594,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_block_document_by_name_for_block_type_block_types_slug__slug__block_documents_name__block_document_name__get: {
+    read_block_document_by_name_for_block_type: {
         parameters: {
             query?: {
                 /** @description Whether to include sensitive values in the block document. */
@@ -13382,12 +16633,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    install_system_block_types_block_types_install_system_block_types_post: {
+    install_system_block_types: {
         parameters: {
             query?: never;
             header?: {
@@ -13413,12 +16664,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    create_block_document_block_documents__post: {
+    create_block_document: {
         parameters: {
             query?: never;
             header?: {
@@ -13448,12 +16699,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_block_documents_block_documents_filter_post: {
+    read_block_documents: {
         parameters: {
             query?: never;
             header?: {
@@ -13464,7 +16715,7 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": components["schemas"]["Body_read_block_documents_block_documents_filter_post"];
+                "application/json": components["schemas"]["Body_read_block_documents"];
             };
         };
         responses: {
@@ -13483,12 +16734,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    count_block_documents_block_documents_count_post: {
+    count_block_documents: {
         parameters: {
             query?: never;
             header?: {
@@ -13499,7 +16750,7 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": components["schemas"]["Body_count_block_documents_block_documents_count_post"];
+                "application/json": components["schemas"]["Body_count_block_documents"];
             };
         };
         responses: {
@@ -13518,12 +16769,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_block_document_by_id_block_documents__id__get: {
+    read_block_document_by_id: {
         parameters: {
             query?: {
                 /** @description Whether to include sensitive values in the block document. */
@@ -13555,12 +16806,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    delete_block_document_block_documents__id__delete: {
+    delete_block_document: {
         parameters: {
             query?: never;
             header?: {
@@ -13587,12 +16838,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    update_block_document_data_block_documents__id__patch: {
+    update_block_document_data: {
         parameters: {
             query?: never;
             header?: {
@@ -13623,12 +16874,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    create_work_pool_work_pools__post: {
+    create_work_pool: {
         parameters: {
             query?: never;
             header?: {
@@ -13649,7 +16900,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["WorkPool"];
+                    "application/json": components["schemas"]["WorkPoolResponse"];
                 };
             };
             /** @description Validation Error */
@@ -13658,12 +16909,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_work_pool_work_pools__name__get: {
+    read_work_pool: {
         parameters: {
             query?: never;
             header?: {
@@ -13683,7 +16934,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["WorkPool"];
+                    "application/json": components["schemas"]["WorkPoolResponse"];
                 };
             };
             /** @description Validation Error */
@@ -13692,12 +16943,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    delete_work_pool_work_pools__name__delete: {
+    delete_work_pool: {
         parameters: {
             query?: never;
             header?: {
@@ -13724,12 +16975,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    update_work_pool_work_pools__name__patch: {
+    update_work_pool: {
         parameters: {
             query?: never;
             header?: {
@@ -13760,12 +17011,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_work_pools_work_pools_filter_post: {
+    read_work_pools: {
         parameters: {
             query?: never;
             header?: {
@@ -13776,7 +17027,7 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": components["schemas"]["Body_read_work_pools_work_pools_filter_post"];
+                "application/json": components["schemas"]["Body_read_work_pools"];
             };
         };
         responses: {
@@ -13786,7 +17037,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["WorkPool"][];
+                    "application/json": components["schemas"]["WorkPoolResponse"][];
                 };
             };
             /** @description Validation Error */
@@ -13795,12 +17046,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    count_work_pools_work_pools_count_post: {
+    count_work_pools: {
         parameters: {
             query?: never;
             header?: {
@@ -13811,7 +17062,7 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": components["schemas"]["Body_count_work_pools_work_pools_count_post"];
+                "application/json": components["schemas"]["Body_count_work_pools"];
             };
         };
         responses: {
@@ -13830,12 +17081,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    get_scheduled_flow_runs_work_pools__name__get_scheduled_flow_runs_post: {
+    read_work_pool_concurrency_status: {
         parameters: {
             query?: never;
             header?: {
@@ -13849,7 +17100,45 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": components["schemas"]["Body_get_scheduled_flow_runs_work_pools__name__get_scheduled_flow_runs_post"];
+                "application/json": components["schemas"]["Body_read_work_pool_concurrency_status"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkPoolConcurrencyStatus"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
+                };
+            };
+        };
+    };
+    get_scheduled_flow_runs: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-prefect-api-version"?: string;
+            };
+            path: {
+                /** @description The work pool name */
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["Body_get_scheduled_flow_runs"];
             };
         };
         responses: {
@@ -13868,12 +17157,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    create_work_queue_work_pools__work_pool_name__queues_post: {
+    create_work_pool_queue: {
         parameters: {
             query?: never;
             header?: {
@@ -13906,12 +17195,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_work_queue_work_pools__work_pool_name__queues__name__get: {
+    read_work_pool_queue: {
         parameters: {
             query?: never;
             header?: {
@@ -13942,12 +17231,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    delete_work_queue_work_pools__work_pool_name__queues__name__delete: {
+    delete_work_pool_queue: {
         parameters: {
             query?: never;
             header?: {
@@ -13976,12 +17265,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    update_work_queue_work_pools__work_pool_name__queues__name__patch: {
+    update_work_pool_queue: {
         parameters: {
             query?: never;
             header?: {
@@ -14014,12 +17303,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_work_queues_work_pools__work_pool_name__queues_filter_post: {
+    read_work_pool_queues: {
         parameters: {
             query?: never;
             header?: {
@@ -14033,7 +17322,7 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": components["schemas"]["Body_read_work_queues_work_pools__work_pool_name__queues_filter_post"];
+                "application/json": components["schemas"]["Body_read_work_pool_queues"];
             };
         };
         responses: {
@@ -14052,12 +17341,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    worker_heartbeat_work_pools__work_pool_name__workers_heartbeat_post: {
+    worker_heartbeat: {
         parameters: {
             query?: never;
             header?: {
@@ -14071,10 +17360,19 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["Body_worker_heartbeat_work_pools__work_pool_name__workers_heartbeat_post"];
+                "application/json": components["schemas"]["Body_worker_heartbeat"];
             };
         };
         responses: {
+            /** @description The worker ID when requested. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain": string;
+                };
+            };
             /** @description Successful Response */
             204: {
                 headers: {
@@ -14088,12 +17386,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_workers_work_pools__work_pool_name__workers_filter_post: {
+    read_workers: {
         parameters: {
             query?: never;
             header?: {
@@ -14107,7 +17405,7 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": components["schemas"]["Body_read_workers_work_pools__work_pool_name__workers_filter_post"];
+                "application/json": components["schemas"]["Body_read_workers"];
             };
         };
         responses: {
@@ -14126,12 +17424,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    delete_worker_work_pools__work_pool_name__workers__name__delete: {
+    delete_worker: {
         parameters: {
             query?: never;
             header?: {
@@ -14160,12 +17458,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_task_workers_task_workers_filter_post: {
+    read_task_workers: {
         parameters: {
             query?: never;
             header?: {
@@ -14176,7 +17474,7 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": components["schemas"]["Body_read_task_workers_task_workers_filter_post"];
+                "application/json": components["schemas"]["Body_read_task_workers"];
             };
         };
         responses: {
@@ -14195,12 +17493,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    create_work_queue_work_queues__post: {
+    create_work_queue: {
         parameters: {
             query?: never;
             header?: {
@@ -14230,12 +17528,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_work_queue_work_queues__id__get: {
+    read_work_queue: {
         parameters: {
             query?: never;
             header?: {
@@ -14264,12 +17562,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    delete_work_queue_work_queues__id__delete: {
+    delete_work_queue: {
         parameters: {
             query?: never;
             header?: {
@@ -14296,12 +17594,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    update_work_queue_work_queues__id__patch: {
+    update_work_queue: {
         parameters: {
             query?: never;
             header?: {
@@ -14332,12 +17630,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_work_queue_by_name_work_queues_name__name__get: {
+    read_work_queue_by_name: {
         parameters: {
             query?: never;
             header?: {
@@ -14366,12 +17664,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_work_queue_runs_work_queues__id__get_runs_post: {
+    read_work_queue_runs: {
         parameters: {
             query?: never;
             header?: {
@@ -14387,7 +17685,7 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": components["schemas"]["Body_read_work_queue_runs_work_queues__id__get_runs_post"];
+                "application/json": components["schemas"]["Body_read_work_queue_runs"];
             };
         };
         responses: {
@@ -14406,12 +17704,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_work_queues_work_queues_filter_post: {
+    read_work_queues: {
         parameters: {
             query?: never;
             header?: {
@@ -14422,7 +17720,7 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": components["schemas"]["Body_read_work_queues_work_queues_filter_post"];
+                "application/json": components["schemas"]["Body_read_work_queues"];
             };
         };
         responses: {
@@ -14441,12 +17739,50 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_work_queue_status_work_queues__id__status_get: {
+    read_work_queue_concurrency_status: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-prefect-api-version"?: string;
+            };
+            path: {
+                /** @description The work queue id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["Body_read_work_queue_concurrency_status"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkQueueConcurrencyStatus"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
+                };
+            };
+        };
+    };
+    read_work_queue_status: {
         parameters: {
             query?: never;
             header?: {
@@ -14475,12 +17811,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    create_artifact_artifacts__post: {
+    create_artifact: {
         parameters: {
             query?: never;
             header?: {
@@ -14510,12 +17846,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_artifact_artifacts__id__get: {
+    read_artifact: {
         parameters: {
             query?: never;
             header?: {
@@ -14544,12 +17880,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    delete_artifact_artifacts__id__delete: {
+    delete_artifact: {
         parameters: {
             query?: never;
             header?: {
@@ -14576,12 +17912,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    update_artifact_artifacts__id__patch: {
+    update_artifact: {
         parameters: {
             query?: never;
             header?: {
@@ -14612,12 +17948,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_latest_artifact_artifacts__key__latest_get: {
+    read_latest_artifact: {
         parameters: {
             query?: never;
             header?: {
@@ -14646,12 +17982,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_artifacts_artifacts_filter_post: {
+    read_artifacts: {
         parameters: {
             query?: never;
             header?: {
@@ -14662,7 +17998,7 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": components["schemas"]["Body_read_artifacts_artifacts_filter_post"];
+                "application/json": components["schemas"]["Body_read_artifacts"];
             };
         };
         responses: {
@@ -14681,12 +18017,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_latest_artifacts_artifacts_latest_filter_post: {
+    read_latest_artifacts: {
         parameters: {
             query?: never;
             header?: {
@@ -14697,7 +18033,7 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": components["schemas"]["Body_read_latest_artifacts_artifacts_latest_filter_post"];
+                "application/json": components["schemas"]["Body_read_latest_artifacts"];
             };
         };
         responses: {
@@ -14716,12 +18052,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    count_artifacts_artifacts_count_post: {
+    count_artifacts: {
         parameters: {
             query?: never;
             header?: {
@@ -14732,7 +18068,7 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": components["schemas"]["Body_count_artifacts_artifacts_count_post"];
+                "application/json": components["schemas"]["Body_count_artifacts"];
             };
         };
         responses: {
@@ -14751,12 +18087,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    count_latest_artifacts_artifacts_latest_count_post: {
+    count_latest_artifacts: {
         parameters: {
             query?: never;
             header?: {
@@ -14767,7 +18103,7 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": components["schemas"]["Body_count_latest_artifacts_artifacts_latest_count_post"];
+                "application/json": components["schemas"]["Body_count_latest_artifacts"];
             };
         };
         responses: {
@@ -14786,12 +18122,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    create_block_schema_block_schemas__post: {
+    create_block_schema: {
         parameters: {
             query?: never;
             header?: {
@@ -14821,12 +18157,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_block_schema_by_id_block_schemas__id__get: {
+    read_block_schema_by_id: {
         parameters: {
             query?: never;
             header?: {
@@ -14855,12 +18191,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    delete_block_schema_block_schemas__id__delete: {
+    delete_block_schema: {
         parameters: {
             query?: never;
             header?: {
@@ -14887,12 +18223,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_block_schemas_block_schemas_filter_post: {
+    read_block_schemas: {
         parameters: {
             query?: never;
             header?: {
@@ -14903,7 +18239,7 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": components["schemas"]["Body_read_block_schemas_block_schemas_filter_post"];
+                "application/json": components["schemas"]["Body_read_block_schemas"];
             };
         };
         responses: {
@@ -14922,12 +18258,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_block_schema_by_checksum_block_schemas_checksum__checksum__get: {
+    read_block_schema_by_checksum: {
         parameters: {
             query?: {
                 /** @description Version of block schema. If not provided the most recently created block schema with the matching checksum will be returned. */
@@ -14959,12 +18295,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_available_block_capabilities_block_capabilities__get: {
+    read_available_block_capabilities: {
         parameters: {
             query?: never;
             header?: {
@@ -14990,12 +18326,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_view_content_collections_views__view__get: {
+    read_view_content: {
         parameters: {
             query?: never;
             header?: {
@@ -15025,12 +18361,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    create_variable_variables__post: {
+    create_variable: {
         parameters: {
             query?: never;
             header?: {
@@ -15060,12 +18396,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_variable_variables__id__get: {
+    read_variable: {
         parameters: {
             query?: never;
             header?: {
@@ -15093,12 +18429,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    delete_variable_variables__id__delete: {
+    delete_variable: {
         parameters: {
             query?: never;
             header?: {
@@ -15124,12 +18460,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    update_variable_variables__id__patch: {
+    update_variable: {
         parameters: {
             query?: never;
             header?: {
@@ -15159,12 +18495,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_variable_by_name_variables_name__name__get: {
+    read_variable_by_name: {
         parameters: {
             query?: never;
             header?: {
@@ -15192,12 +18528,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    delete_variable_by_name_variables_name__name__delete: {
+    delete_variable_by_name: {
         parameters: {
             query?: never;
             header?: {
@@ -15223,12 +18559,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    update_variable_by_name_variables_name__name__patch: {
+    update_variable_by_name: {
         parameters: {
             query?: never;
             header?: {
@@ -15258,12 +18594,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_variables_variables_filter_post: {
+    read_variables: {
         parameters: {
             query?: never;
             header?: {
@@ -15274,7 +18610,7 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": components["schemas"]["Body_read_variables_variables_filter_post"];
+                "application/json": components["schemas"]["Body_read_variables"];
             };
         };
         responses: {
@@ -15293,12 +18629,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    count_variables_variables_count_post: {
+    count_variables: {
         parameters: {
             query?: never;
             header?: {
@@ -15309,7 +18645,7 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": components["schemas"]["Body_count_variables_variables_count_post"];
+                "application/json": components["schemas"]["Body_count_variables"];
             };
         };
         responses: {
@@ -15328,12 +18664,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    create_csrf_token_csrf_token_get: {
+    create_csrf_token: {
         parameters: {
             query: {
                 /** @description The client to create a CSRF token for */
@@ -15362,12 +18698,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    create_events_events_post: {
+    create_events: {
         parameters: {
             query?: never;
             header?: {
@@ -15395,12 +18731,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_events_events_filter_post: {
+    read_events: {
         parameters: {
             query?: never;
             header?: {
@@ -15411,7 +18747,7 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": components["schemas"]["Body_read_events_events_filter_post"];
+                "application/json": components["schemas"]["Body_read_events"];
             };
         };
         responses: {
@@ -15430,12 +18766,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_account_events_page_events_filter_next_get: {
+    read_account_events_page: {
         parameters: {
             query: {
                 "page-token": string;
@@ -15463,12 +18799,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    count_account_events_events_count_by__countable__post: {
+    count_account_events: {
         parameters: {
             query?: never;
             header?: {
@@ -15481,7 +18817,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["Body_count_account_events_events_count_by__countable__post"];
+                "application/json": components["schemas"]["Body_count_account_events"];
             };
         };
         responses: {
@@ -15500,12 +18836,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    create_automation_automations__post: {
+    create_automation: {
         parameters: {
             query?: never;
             header?: {
@@ -15535,12 +18871,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_automation_automations__id__get: {
+    read_automation: {
         parameters: {
             query?: never;
             header?: {
@@ -15568,12 +18904,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    update_automation_automations__id__put: {
+    update_automation: {
         parameters: {
             query?: never;
             header?: {
@@ -15603,12 +18939,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    delete_automation_automations__id__delete: {
+    delete_automation: {
         parameters: {
             query?: never;
             header?: {
@@ -15634,12 +18970,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    patch_automation_automations__id__patch: {
+    patch_automation: {
         parameters: {
             query?: never;
             header?: {
@@ -15669,12 +19005,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_automations_automations_filter_post: {
+    read_automations: {
         parameters: {
             query?: never;
             header?: {
@@ -15685,7 +19021,7 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": components["schemas"]["Body_read_automations_automations_filter_post"];
+                "application/json": components["schemas"]["Body_read_automations"];
             };
         };
         responses: {
@@ -15704,12 +19040,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    count_automations_automations_count_post: {
+    count_automations: {
         parameters: {
             query?: never;
             header?: {
@@ -15718,7 +19054,11 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["Body_count_automations"];
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
@@ -15735,12 +19075,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_automations_related_to_resource_automations_related_to__resource_id__get: {
+    read_automations_related_to_resource: {
         parameters: {
             query?: never;
             header?: {
@@ -15768,12 +19108,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    delete_automations_owned_by_resource_automations_owned_by__resource_id__delete: {
+    delete_automations_owned_by_resource: {
         parameters: {
             query?: never;
             header?: {
@@ -15801,12 +19141,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    validate_template_templates_validate_post: {
+    validate_template: {
         parameters: {
             query?: never;
             header?: {
@@ -15834,12 +19174,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["TemplateValidationErrorResponse"] | components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    validate_template_automations_templates_validate_post: {
+    validate_automation_template: {
         parameters: {
             query?: never;
             header?: {
@@ -15867,12 +19207,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["TemplateValidationErrorResponse"] | components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    count_deployments_by_flow_ui_flows_count_deployments_post: {
+    count_deployments_by_flow: {
         parameters: {
             query?: never;
             header?: {
@@ -15883,7 +19223,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["Body_count_deployments_by_flow_ui_flows_count_deployments_post"];
+                "application/json": components["schemas"]["Body_count_deployments_by_flow"];
             };
         };
         responses: {
@@ -15904,12 +19244,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    next_runs_by_flow_ui_flows_next_runs_post: {
+    next_runs_by_flow: {
         parameters: {
             query?: never;
             header?: {
@@ -15920,7 +19260,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["Body_next_runs_by_flow_ui_flows_next_runs_post"];
+                "application/json": components["schemas"]["Body_next_runs_by_flow"];
             };
         };
         responses: {
@@ -15941,12 +19281,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_flow_run_history_ui_flow_runs_history_post: {
+    read_flow_run_history: {
         parameters: {
             query?: never;
             header?: {
@@ -15957,7 +19297,7 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": components["schemas"]["Body_read_flow_run_history_ui_flow_runs_history_post"];
+                "application/json": components["schemas"]["Body_read_flow_run_history"];
             };
         };
         responses: {
@@ -15976,12 +19316,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    count_task_runs_by_flow_run_ui_flow_runs_count_task_runs_post: {
+    count_task_runs_by_flow_run: {
         parameters: {
             query?: never;
             header?: {
@@ -15992,7 +19332,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["Body_count_task_runs_by_flow_run_ui_flow_runs_count_task_runs_post"];
+                "application/json": components["schemas"]["Body_count_task_runs_by_flow_run"];
             };
         };
         responses: {
@@ -16013,12 +19353,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    validate_obj_ui_schemas_validate_post: {
+    validate_obj: {
         parameters: {
             query?: never;
             header?: {
@@ -16029,7 +19369,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["Body_validate_obj_ui_schemas_validate_post"];
+                "application/json": components["schemas"]["Body_validate_obj"];
             };
         };
         responses: {
@@ -16048,12 +19388,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_dashboard_task_run_counts_ui_task_runs_dashboard_counts_post: {
+    read_dashboard_task_run_counts: {
         parameters: {
             query?: never;
             header?: {
@@ -16064,7 +19404,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["Body_read_dashboard_task_run_counts_ui_task_runs_dashboard_counts_post"];
+                "application/json": components["schemas"]["Body_read_dashboard_task_run_counts"];
             };
         };
         responses: {
@@ -16083,12 +19423,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_task_run_counts_by_state_ui_task_runs_count_post: {
+    read_task_run_counts_by_state: {
         parameters: {
             query?: never;
             header?: {
@@ -16099,7 +19439,7 @@ export interface operations {
         };
         requestBody?: {
             content: {
-                "application/json": components["schemas"]["Body_read_task_run_counts_by_state_ui_task_runs_count_post"];
+                "application/json": components["schemas"]["Body_read_task_run_counts_by_state"];
             };
         };
         responses: {
@@ -16118,12 +19458,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_task_run_with_flow_run_name_ui_task_runs__id__get: {
+    read_task_run_with_flow_run_name: {
         parameters: {
             query?: never;
             header?: {
@@ -16152,12 +19492,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_settings_admin_settings_get: {
+    read_settings: {
         parameters: {
             query?: never;
             header?: {
@@ -16183,12 +19523,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    read_version_admin_version_get: {
+    read_version: {
         parameters: {
             query?: never;
             header?: {
@@ -16214,12 +19554,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    clear_database_admin_database_clear_post: {
+    read_server_default_result_storage: {
         parameters: {
             query?: never;
             header?: {
@@ -16228,11 +19568,73 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
-        requestBody?: {
-            content: {
-                "application/json": components["schemas"]["Body_clear_database_admin_database_clear_post"];
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServerDefaultResultStorage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
+                };
             };
         };
+    };
+    update_server_default_result_storage: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-prefect-api-version"?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ServerDefaultResultStorageUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServerDefaultResultStorage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
+                };
+            };
+        };
+    };
+    clear_server_default_result_storage: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-prefect-api-version"?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
         responses: {
             /** @description Successful Response */
             204: {
@@ -16247,78 +19649,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    drop_database_admin_database_drop_post: {
-        parameters: {
-            query?: never;
-            header?: {
-                "x-prefect-api-version"?: string;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: {
-            content: {
-                "application/json": components["schemas"]["Body_drop_database_admin_database_drop_post"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            204: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    create_database_admin_database_create_post: {
-        parameters: {
-            query?: never;
-            header?: {
-                "x-prefect-api-version"?: string;
-            };
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: {
-            content: {
-                "application/json": components["schemas"]["Body_create_database_admin_database_create_post"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            204: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    hello_hello_get: {
+    hello: {
         parameters: {
             query?: never;
             header?: {
@@ -16344,12 +19680,12 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
                 };
             };
         };
     };
-    perform_readiness_check_ready_get: {
+    perform_readiness_check: {
         parameters: {
             query?: never;
             header?: {
@@ -16375,7 +19711,27 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
+                    "application/json": components["schemas"]["InvalidRequestResponse"] | components["schemas"]["HTTPErrorResponse"];
+                };
+            };
+        };
+    };
+    ui_settings_ui_settings_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UISettings"];
                 };
             };
         };

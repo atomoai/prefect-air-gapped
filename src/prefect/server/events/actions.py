@@ -7,9 +7,10 @@ from __future__ import annotations
 
 import abc
 import asyncio
+import contextvars
 import copy
 from base64 import b64encode
-from contextlib import asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from typing import (
     TYPE_CHECKING,
@@ -26,6 +27,7 @@ from typing import (
     Optional,
     Tuple,
     Type,
+    TypeVar,
     Union,
     cast,
 )
@@ -75,6 +77,7 @@ from prefect.server.utilities.http import should_redact_header
 from prefect.server.utilities.messaging import Message, MessageHandler
 from prefect.server.utilities.schemas import PrefectBaseModel
 from prefect.server.utilities.user_templates import (
+    TemplateRenderError,
     TemplateSecurityError,
     matching_types_in_templates,
     maybe_template,
@@ -82,6 +85,7 @@ from prefect.server.utilities.user_templates import (
     render_user_template,
     validate_user_template,
 )
+from prefect.settings import get_current_settings
 from prefect.types import DateTime, NonNegativeTimeDelta, StrictVariableValue
 from prefect.types._datetime import now, parse_datetime
 from prefect.utilities.schema_tools.hydration import (
@@ -158,14 +162,51 @@ class Action(PrefectBaseModel, abc.ABC):
 
         async with PrefectServerEventsClient() as events:
             triggered_event_id = uuid7()
+            # Link to the triggering event if available and recent to establish causal chain.
+            # Only set follows if timing is tight (within 5 minutes) to avoid unnecessary
+            # waiting at CausalOrdering when events arrive >15 min after their follows event.
+            follows_id = None
+            if (
+                triggered_action.triggering_event
+                and triggered_action.triggering_event.occurred
+            ):
+                time_since_trigger = (
+                    triggered_action.triggered
+                    - triggered_action.triggering_event.occurred
+                )
+                TIGHT_TIMING = timedelta(minutes=5)
+                if abs(time_since_trigger) < TIGHT_TIMING:
+                    follows_id = triggered_action.triggering_event.id
+
+            # Build related resources including automation.triggered and triggering event
+            related_resources = list(self._resulting_related_resources)
+            if triggered_action.automation_triggered_event_id:
+                related_resources.append(
+                    RelatedResource(
+                        {
+                            "prefect.resource.id": f"prefect.event.{triggered_action.automation_triggered_event_id}",
+                            "prefect.resource.role": "automation-triggered-event",
+                        }
+                    )
+                )
+            if triggered_action.triggering_event:
+                related_resources.append(
+                    RelatedResource(
+                        {
+                            "prefect.resource.id": f"prefect.event.{triggered_action.triggering_event.id}",
+                            "prefect.resource.role": "triggering-event",
+                        }
+                    )
+                )
             await events.emit(
                 Event(
                     occurred=triggered_action.triggered,
                     event="prefect.automation.action.triggered",
                     resource=resource,
-                    related=self._resulting_related_resources,
+                    related=related_resources,
                     payload=action_details,
                     id=triggered_event_id,
+                    follows=follows_id,
                 )
             )
             await events.emit(
@@ -173,7 +214,7 @@ class Action(PrefectBaseModel, abc.ABC):
                     occurred=now("UTC"),
                     event="prefect.automation.action.failed",
                     resource=resource,
-                    related=self._resulting_related_resources,
+                    related=related_resources,
                     payload={
                         **action_details,
                         "reason": reason,
@@ -210,34 +251,59 @@ class Action(PrefectBaseModel, abc.ABC):
 
         async with PrefectServerEventsClient() as events:
             triggered_event_id = uuid7()
+            # Link to the triggering event if available and recent to establish causal chain.
+            # Only set follows if timing is tight (within 5 minutes) to avoid unnecessary
+            # waiting at CausalOrdering when events arrive >15 min after their follows event.
+            follows_id = None
+            if (
+                triggered_action.triggering_event
+                and triggered_action.triggering_event.occurred
+            ):
+                time_since_trigger = (
+                    triggered_action.triggered
+                    - triggered_action.triggering_event.occurred
+                )
+                TIGHT_TIMING = timedelta(minutes=5)
+                if abs(time_since_trigger) < TIGHT_TIMING:
+                    follows_id = triggered_action.triggering_event.id
+
+            # Build related resources including automation.triggered and triggering event
+            related_resources = list(self._resulting_related_resources)
+            if triggered_action.automation_triggered_event_id:
+                related_resources.append(
+                    RelatedResource(
+                        {
+                            "prefect.resource.id": f"prefect.event.{triggered_action.automation_triggered_event_id}",
+                            "prefect.resource.role": "automation-triggered-event",
+                        }
+                    )
+                )
+            if triggered_action.triggering_event:
+                related_resources.append(
+                    RelatedResource(
+                        {
+                            "prefect.resource.id": f"prefect.event.{triggered_action.triggering_event.id}",
+                            "prefect.resource.role": "triggering-event",
+                        }
+                    )
+                )
             await events.emit(
                 Event(
                     occurred=triggered_action.triggered,
                     event="prefect.automation.action.triggered",
-                    resource=Resource(
-                        {
-                            "prefect.resource.id": automation_resource_id,
-                            "prefect.resource.name": automation.name,
-                            "prefect.trigger-type": automation.trigger.type,
-                        }
-                    ),
-                    related=self._resulting_related_resources,
+                    resource=resource,
+                    related=related_resources,
                     payload=action_details,
                     id=triggered_event_id,
+                    follows=follows_id,
                 )
             )
             await events.emit(
                 Event(
                     occurred=now("UTC"),
                     event="prefect.automation.action.executed",
-                    resource=Resource(
-                        {
-                            "prefect.resource.id": automation_resource_id,
-                            "prefect.resource.name": automation.name,
-                            "prefect.trigger-type": automation.trigger.type,
-                        }
-                    ),
-                    related=self._resulting_related_resources,
+                    resource=resource,
+                    related=related_resources,
                     payload={
                         **action_details,
                         **self._result_details,
@@ -290,34 +356,66 @@ class EmitEventAction(Action):
         """Create an event from the TriggeredAction"""
 
 
+_ScopedClient = TypeVar("_ScopedClient")
+
+_consumer_orchestration_client: contextvars.ContextVar[
+    Optional["OrchestrationClient"]
+] = contextvars.ContextVar("_consumer_orchestration_client", default=None)
+_consumer_events_api_client: contextvars.ContextVar[
+    Optional["PrefectServerEventsAPIClient"]
+] = contextvars.ContextVar("_consumer_events_api_client", default=None)
+
+
+@asynccontextmanager
+async def _scoped_client(
+    shared: Optional[_ScopedClient],
+    build: Callable[[], AbstractAsyncContextManager[_ScopedClient]],
+    headers: Dict[str, str],
+) -> AsyncGenerator[_ScopedClient, None]:
+    """Yield `shared`, or a short-lived client from `build`, sending `headers`."""
+    from prefect.server.api.clients import scoped_headers
+
+    if shared is not None:
+        async with scoped_headers(headers):
+            yield shared
+    else:
+        async with build() as client, scoped_headers(headers):
+            yield client
+
+
 class ExternalDataAction(Action):
     """Base class for Actions that require data from an external source such as
     the Orchestration API"""
 
+    @staticmethod
+    def _automation_request_headers(
+        triggered_action: "TriggeredAction",
+    ) -> Dict[str, str]:
+        return {
+            "Prefect-Automation-ID": str(triggered_action.automation.id),
+            "Prefect-Automation-Name": (
+                b64encode(triggered_action.automation.name.encode()).decode()
+            ),
+        }
+
     async def orchestration_client(
         self, triggered_action: "TriggeredAction"
-    ) -> "OrchestrationClient":
+    ) -> AbstractAsyncContextManager["OrchestrationClient"]:
         from prefect.server.api.clients import OrchestrationClient
 
-        return OrchestrationClient(
-            additional_headers={
-                "Prefect-Automation-ID": str(triggered_action.automation.id),
-                "Prefect-Automation-Name": (
-                    b64encode(triggered_action.automation.name.encode()).decode()
-                ),
-            },
+        return _scoped_client(
+            _consumer_orchestration_client.get(),
+            OrchestrationClient,
+            self._automation_request_headers(triggered_action),
         )
 
     async def events_api_client(
         self, triggered_action: "TriggeredAction"
-    ) -> PrefectServerEventsAPIClient:
-        return PrefectServerEventsAPIClient(
-            additional_headers={
-                "Prefect-Automation-ID": str(triggered_action.automation.id),
-                "Prefect-Automation-Name": (
-                    b64encode(triggered_action.automation.name.encode()).decode()
-                ),
-            },
+    ) -> AbstractAsyncContextManager[PrefectServerEventsAPIClient]:
+        return _scoped_client(
+            _consumer_events_api_client.get(),
+            PrefectServerEventsAPIClient,
+            self._automation_request_headers(triggered_action),
         )
 
     def reason_from_response(self, response: Response) -> str:
@@ -624,9 +722,14 @@ class JinjaTemplateAction(ExternalDataAction):
 
         context = await self._template_context(templates, triggered_action)
 
-        return await asyncio.gather(
-            *[render_user_template(template, context) for template in templates]
-        )
+        try:
+            return await asyncio.gather(
+                *[render_user_template(template, context) for template in templates]
+            )
+        except TemplateRenderError as e:
+            self._result_details["template_error"] = str(e)
+            self._result_details["template_source"] = e.template
+            raise ActionFailed(f"Template rendering failed: {e.error!r}") from e
 
 
 class DeploymentAction(Action):
@@ -774,6 +877,11 @@ class RunDeployment(JinjaTemplateAction, DeploymentCommandAction):
 
         response = await orchestration.create_flow_run(deployment_id, flow_run_create)
 
+        if response.status_code >= 500:
+            # Raise an unexpected error so the message is redelivered; the
+            # idempotency key keeps a redelivery from creating a second run
+            response.raise_for_status()
+
         if response.status_code < 300:
             flow_run = FlowRunResponse.model_validate(response.json())
 
@@ -911,6 +1019,32 @@ class RunDeployment(JinjaTemplateAction, DeploymentCommandAction):
 
         return parameters
 
+    @staticmethod
+    def _wrap_v1_template(template: str) -> Dict[str, Any]:
+        """Wraps a v1-style Jinja template string in the appropriate __prefect_kind
+        structure.  Single-expression templates (e.g. '{{ value }}') are wrapped
+        in a json + jinja structure with '| tojson' so that the rendered value
+        preserves its original type through JSON round-tripping.  Templates that
+        contain literal text outside expressions (e.g. 'Hello {{ name }}') are
+        wrapped in a plain jinja kind since their output is inherently a string."""
+        stripped = template.strip()
+        if (
+            stripped.startswith("{{")
+            and stripped.endswith("}}")
+            and stripped.count("{{") == 1
+        ):
+            # Single expression — wrap in json+jinja with | tojson to preserve
+            # the original value type (int, float, bool, None, list, dict, str).
+            inner_expr = stripped[2:-2].strip()
+            return {
+                "__prefect_kind": "json",
+                "value": {
+                    "__prefect_kind": "jinja",
+                    "template": "{{ " + inner_expr + " | tojson }}",
+                },
+            }
+        return {"__prefect_kind": "jinja", "template": template}
+
     @classmethod
     def _upgrade_v1_templates(cls, parameters: Parameters):
         """
@@ -929,9 +1063,9 @@ class RunDeployment(JinjaTemplateAction, DeploymentCommandAction):
                     if isinstance(item, dict):
                         cls._upgrade_v1_templates(item)
                     elif isinstance(item, str) and maybe_template(item):
-                        value[i] = {"__prefect_kind": "jinja", "template": item}
+                        value[i] = cls._wrap_v1_template(item)
             elif isinstance(value, str) and maybe_template(value):  # pyright: ignore[reportUnnecessaryIsInstance]
-                parameters[key] = {"__prefect_kind": "jinja", "template": value}
+                parameters[key] = cls._wrap_v1_template(value)
 
     def _collect_placeholders(
         self, parameters: Parameters | Placeholder
@@ -1039,7 +1173,9 @@ class FlowRunStateChangeAction(FlowRunAction):
 
         async with await self.orchestration_client(triggered_action) as orchestration:
             response = await orchestration.set_flow_run_state(
-                flow_run_id, await self.new_state(triggered_action=triggered_action)
+                flow_run_id,
+                await self.new_state(triggered_action=triggered_action),
+                force=getattr(self, "force", False),
             )
 
             self._result_details["status_code"] = response.status_code
@@ -1056,7 +1192,7 @@ class ChangeFlowRunState(FlowRunStateChangeAction):
 
     type: Literal["change-flow-run-state"] = "change-flow-run-state"
 
-    name: Optional[str] = Field(
+    name: str | None = Field(
         None,
         description="The name of the state to change the flow run to",
     )
@@ -1064,9 +1200,13 @@ class ChangeFlowRunState(FlowRunStateChangeAction):
         ...,
         description="The type of the state to change the flow run to",
     )
-    message: Optional[str] = Field(
+    message: str | None = Field(
         None,
         description="An optional message to associate with the state change",
+    )
+    force: bool = Field(
+        False,
+        description="Force the state change even if the transition is not allowed",
     )
 
     async def new_state(self, triggered_action: "TriggeredAction") -> StateCreate:
@@ -1092,6 +1232,39 @@ class CancelFlowRun(FlowRunStateChangeAction):
             type=StateType.CANCELLING,
             message=f"Cancelled by Automation {triggered_action.automation.id}",
         )
+
+
+class DeleteFlowRun(FlowRunAction):
+    """Deletes a flow run associated with the trigger"""
+
+    type: Literal["delete-flow-run"] = "delete-flow-run"
+
+    async def act(self, triggered_action: "TriggeredAction") -> None:
+        flow_run_id = await self.flow_run(triggered_action)
+
+        self._resulting_related_resources.append(
+            RelatedResource.model_validate(
+                {
+                    "prefect.resource.id": f"prefect.flow-run.{flow_run_id}",
+                    "prefect.resource.role": "target",
+                }
+            )
+        )
+
+        logger.info(
+            "Deleting flow run",
+            extra={
+                "flow_run_id": str(flow_run_id),
+                **self.logging_context(triggered_action),
+            },
+        )
+
+        async with await self.orchestration_client(triggered_action) as orchestration:
+            response = await orchestration.delete_flow_run(flow_run_id)
+
+            self._result_details["status_code"] = response.status_code
+            if response.status_code >= 300:
+                raise ActionFailed(self.reason_from_response(response))
 
 
 class SuspendFlowRun(FlowRunStateChangeAction):
@@ -1693,6 +1866,7 @@ ServerActionTypes: TypeAlias = Union[
     PauseDeployment,
     ResumeDeployment,
     CancelFlowRun,
+    DeleteFlowRun,
     ChangeFlowRunState,
     PauseWorkQueue,
     ResumeWorkQueue,
@@ -1722,33 +1896,57 @@ async def action_has_already_happened(id: UUID) -> bool:
 
 @asynccontextmanager
 async def consumer() -> AsyncGenerator[MessageHandler, None]:
+    from prefect.server.api.clients import OrchestrationClient
     from prefect.server.events.schemas.automations import TriggeredAction
 
-    async def message_handler(message: Message):
-        if not message.data:
-            return
+    # Concurrent actions sharing one client would race on its CSRF token refreshes,
+    # so each action builds its own orchestration client when CSRF is enabled.
+    shared_orchestration_client: AbstractAsyncContextManager[
+        Optional[OrchestrationClient]
+    ] = (
+        nullcontext()
+        if get_current_settings().server.api.csrf_protection_enabled
+        else OrchestrationClient()
+    )
 
-        triggered_action = TriggeredAction.model_validate_json(message.data)
-        action = triggered_action.action
+    async with (
+        shared_orchestration_client as orchestration_client,
+        PrefectServerEventsAPIClient() as events_api_client,
+    ):
 
-        if await action_has_already_happened(triggered_action.id):
-            logger.info(
-                "Action %s has already been executed, skipping",
-                triggered_action.id,
+        async def message_handler(message: Message):
+            if not message.data:
+                return
+
+            triggered_action = TriggeredAction.model_validate_json(message.data)
+            action = triggered_action.action
+
+            if await action_has_already_happened(triggered_action.id):
+                logger.info(
+                    "Action %s has already been executed, skipping",
+                    triggered_action.id,
+                )
+                return
+
+            # Set per message: `ContextVar.reset` must run in the setting context.
+            orchestration_token = _consumer_orchestration_client.set(
+                orchestration_client
             )
-            return
+            events_token = _consumer_events_api_client.set(events_api_client)
+            try:
+                await action.act(triggered_action)
+            except ActionFailed as e:
+                # ActionFailed errors are expected errors and will not be retried
+                await action.fail(triggered_action, e.reason)
+            else:
+                await action.succeed(triggered_action)
+                await record_action_happening(triggered_action.id)
+            finally:
+                _consumer_events_api_client.reset(events_token)
+                _consumer_orchestration_client.reset(orchestration_token)
 
-        try:
-            await action.act(triggered_action)
-        except ActionFailed as e:
-            # ActionFailed errors are expected errors and will not be retried
-            await action.fail(triggered_action, e.reason)
-        else:
-            await action.succeed(triggered_action)
-            await record_action_happening(triggered_action.id)
-
-    logger.info("Starting action message handler")
-    yield message_handler
+        logger.info("Starting action message handler")
+        yield message_handler
 
 
 async def _load_block_from_block_document(

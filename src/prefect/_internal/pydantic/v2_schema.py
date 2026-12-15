@@ -5,6 +5,7 @@ import typing as t
 import pydantic
 from pydantic import BaseModel as V2BaseModel
 from pydantic import ConfigDict, PydanticUndefinedAnnotation, create_model
+from pydantic.errors import PydanticUserError
 from pydantic.fields import FieldInfo
 from pydantic.type_adapter import TypeAdapter
 
@@ -33,18 +34,21 @@ def is_v2_type(v: t.Any) -> bool:
         return False
 
 
-def has_v2_type_as_param(signature: inspect.Signature) -> bool:
-    parameters = signature.parameters.values()
-    for p in parameters:
-        # check if this parameter is a v2 model
-        if is_v2_type(p.annotation):
-            return True
+def _annotated_field_description(annotation: t.Any) -> str | None:
+    """
+    Return the description of the `Field`s in an `Annotated` type, if any.
 
-        # check if this parameter is a collection of types
-        for v in typing.get_args(p.annotation):
-            if is_v2_type(v):
-                return True
-    return False
+    The `Field`s are merged the way pydantic merges them, so a later `Field`
+    that sets `description=None` or `""` replaces an earlier description.
+    """
+    if typing.get_origin(annotation) is not typing.Annotated:
+        return None
+    try:
+        return FieldInfo.from_annotation(annotation).description
+    except TypeError:
+        # pydantic can't merge these `Field`s, e.g. `default` with
+        # `default_factory`; `generate_parameter_schema` falls back to `Any`
+        return None
 
 
 def process_v2_params(
@@ -71,10 +75,6 @@ def process_v2_params(
 
     existing_field = param.default if isinstance(param.default, FieldInfo) else None
     default_value = existing_field.default if existing_field else param.default
-    if existing_field and existing_field.description:
-        description = existing_field.description
-    else:
-        description = docstrings.get(param.name)
 
     extra: dict[str, typing.Any] = {}
     if existing_field and isinstance(existing_field.json_schema_extra, dict):
@@ -83,6 +83,21 @@ def process_v2_params(
 
     # still ensure 'position' is always set
     extra.setdefault("position", position)
+
+    # `*args` and `**kwargs` accept any number of values, including none
+    if param.kind is inspect.Parameter.VAR_POSITIONAL:
+        type_ = list[type_]
+        default_value = []
+    elif param.kind is inspect.Parameter.VAR_KEYWORD:
+        type_ = dict[str, type_]
+        default_value = {}
+
+    # after the `*args`/`**kwargs` wrapping, so a `Field` in their annotation
+    # keeps describing each value
+    if existing_field and existing_field.description:
+        description = existing_field.description
+    else:
+        description = _annotated_field_description(type_) or docstrings.get(param.name)
 
     field = pydantic.Field(
         default=... if default_value is param.empty else default_value,
@@ -115,11 +130,19 @@ def create_v2_schema(
         raise TypeError(exc.message)
 
     # root model references under #definitions
-    schema = adapter.json_schema(
-        by_alias=True,
-        ref_template="#/definitions/{model}",
-        schema_generator=GenerateEmptySchemaForUserClasses,
-    )
+    try:
+        schema = adapter.json_schema(
+            by_alias=True,
+            ref_template="#/definitions/{model}",
+            schema_generator=GenerateEmptySchemaForUserClasses,
+        )
+    except PydanticUserError as exc:
+        # In Pydantic >=2.13, unresolved forward references defer the error
+        # until the schema is built. Surface these as TypeError, matching the
+        # behavior parameter_schema expects for invalid parameter types.
+        if exc.code == "class-not-fully-defined":
+            raise TypeError(str(exc))
+        raise
     # ensure backwards compatibility by copying $defs into definitions
     if "$defs" in schema:
         schema["definitions"] = schema["$defs"]

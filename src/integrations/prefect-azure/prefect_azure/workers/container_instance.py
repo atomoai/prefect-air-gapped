@@ -70,6 +70,7 @@ to poll for flow runs.
 """  # noqa
 
 import datetime
+import logging
 import sys
 import time
 from enum import Enum
@@ -93,8 +94,10 @@ from pydantic import Field, SecretStr
 from slugify import slugify
 
 from prefect.client.orchestration import get_client
+from prefect.exceptions import InfrastructureNotFound
 from prefect.utilities.asyncutils import run_sync_in_worker_thread
 from prefect.utilities.dockerutils import get_prefect_image_name
+from prefect.utilities.processutils import command_from_string
 from prefect.workers.base import (
     BaseJobConfiguration,
     BaseVariables,
@@ -105,6 +108,8 @@ from prefect_azure.container_instance import ACRManagedIdentity
 from prefect_azure.credentials import AzureContainerInstanceCredentials
 
 if TYPE_CHECKING:
+    from uuid import UUID
+
     from prefect.client.schemas.objects import Flow, FlowRun, WorkPool
     from prefect.client.schemas.responses import DeploymentResponse
 
@@ -124,6 +129,12 @@ ENV_SECRETS = ["PREFECT_API_KEY", "PREFECT_API_AUTH_STRING"]
 # has gone wrong and we should raise an exception to inform the user they should
 # check their Azure account for orphaned container groups.
 CONTAINER_GROUP_DELETION_TIMEOUT_SECONDS = 30
+
+# Retry settings for transient Azure ARM API errors (e.g. HTTP 503)
+CONTAINER_GROUP_GET_MAX_RETRIES = 3
+CONTAINER_GROUP_GET_BACKOFF_FACTOR = 1.0
+
+logger = logging.getLogger(__name__)
 DockerRegistry = Union[ACRManagedIdentity, DockerRegistryCredentials, None]
 
 
@@ -239,11 +250,14 @@ class AzureContainerJobConfiguration(BaseJobConfiguration):
         flow: Optional["Flow"] = None,
         work_pool: Optional["WorkPool"] = None,
         worker_name: Optional[str] = None,
+        worker_id: Optional["UUID"] = None,
     ):
         """
         Prepares the job configuration for a flow run.
         """
-        super().prepare_for_flow_run(flow_run, deployment, flow, work_pool, worker_name)
+        super().prepare_for_flow_run(
+            flow_run, deployment, flow, work_pool, worker_name, worker_id=worker_id
+        )
 
         # expectations:
         # - the first resource in the template is the container group
@@ -256,7 +270,7 @@ class AzureContainerJobConfiguration(BaseJobConfiguration):
 
         # convert the command from a string to a list, because that's what ACI expects
         if self.command:
-            container["properties"]["command"] = self.command.split(" ")
+            container["properties"]["command"] = command_from_string(self.command)
 
         self._add_image()
 
@@ -526,13 +540,13 @@ class AzureContainerWorker(
     type: str = "azure-container-instance"
     job_configuration = AzureContainerJobConfiguration
     job_configuration_variables = AzureContainerVariables
-    _logo_url = "https://cdn.sanity.io/images/3ugk85nk/production/54e3fa7e00197a4fbd1d82ed62494cb58d08c96a-250x250.png"  # noqa
+    _logo_url = "https://raw.githubusercontent.com/PrefectHQ/prefect/420d0d6a78bb6df1fc18bcf188fdad43c1d22ea9/assets/block-logos/microsoft-azure.png"  # noqa
     _display_name = "Azure Container Instances"
     _description = (
         "Execute flow runs within containers on Azure's Container Instances "
         "service. Requires an Azure account."
     )
-    _documentation_url = "https://docs.prefect.io/integrations/prefect-azure"
+    _documentation_url = "https://www.prefect.io/docs/integrations/prefect-azure"
 
     async def run(
         self,
@@ -637,6 +651,10 @@ class AzureContainerWorker(
         """
         Wait for the result of group and container creation.
 
+        The container is considered started as soon as either the ARM deployment
+        succeeds or the container group reports that it has been provisioned or
+        that its container is running, whichever is observed first.
+
         Args:
             creation_status_poller: Poller returned by the Azure SDK.
 
@@ -652,16 +670,31 @@ class AzureContainerWorker(
         timeout = configuration.task_start_timeout_seconds
 
         while not creation_status_poller.done():
+            container_group = self._get_container_group_if_started(
+                client, configuration, container_group_name
+            )
+            if container_group is not None:
+                return container_group
+
             elapsed_time = time.time() - t0
 
             if timeout and elapsed_time > timeout:
                 raise RuntimeError(
                     (
-                        f"Timed out after {elapsed_time}s while watching waiting for "
+                        f"Timed out after {elapsed_time}s while waiting for "
                         "container start."
                     )
                 )
             time.sleep(configuration.task_watch_poll_interval)
+
+        # Check the container group once more before trusting the deployment
+        # result, so that a deployment failure (e.g. in another resource of a
+        # custom ARM template) doesn't cause a running container to be deleted.
+        container_group = self._get_container_group_if_started(
+            client, configuration, container_group_name
+        )
+        if container_group is not None:
+            return container_group
 
         deployment = creation_status_poller.result()
 
@@ -676,6 +709,38 @@ class AzureContainerWorker(
             )
         else:
             return None
+
+    def _get_container_group_if_started(
+        self,
+        client: ContainerInstanceManagementClient,
+        configuration: AzureContainerJobConfiguration,
+        container_group_name: str,
+    ) -> Optional[ContainerGroup]:
+        """
+        Reads the container group directly from ACI and returns it if it has
+        been provisioned or its container has started, independently of the
+        state of the ARM deployment that created it.
+
+        Returns:
+            The `ContainerGroup` if it has started, otherwise None.
+        """
+        try:
+            container_group = self._get_container_group(
+                client, configuration.resource_group_name, container_group_name
+            )
+        except ResourceNotFoundError:
+            # The ARM deployment has not created the container group yet.
+            return None
+        except HttpResponseError as exc:
+            self._logger.warning(
+                f"{self._log_prefix}: Unable to read the status of container group "
+                f"{container_group_name!r} while waiting for it to start: {exc}"
+            )
+            return None
+
+        if self._provisioning_succeeded(container_group):
+            return container_group
+        return None
 
     async def _provision_container_group(
         self,
@@ -707,6 +772,7 @@ class AzureContainerWorker(
             resource_group_name=configuration.resource_group_name,
             deployment_name=f"prefect-{container_group_name}",
             parameters=deployment,
+            polling_interval=configuration.task_watch_poll_interval,
         )
 
         created_container_group = await run_sync_in_worker_thread(
@@ -845,12 +911,33 @@ class AzureContainerWorker(
         container_group_name: str,
     ) -> ContainerGroup:
         """
-        Gets the container group from Azure.
+        Gets the container group from Azure, retrying on transient server errors.
         """
-        return client.container_groups.get(
-            resource_group_name=resource_group_name,
-            container_group_name=container_group_name,
-        )
+        for attempt in range(CONTAINER_GROUP_GET_MAX_RETRIES + 1):
+            try:
+                return client.container_groups.get(
+                    resource_group_name=resource_group_name,
+                    container_group_name=container_group_name,
+                )
+            except HttpResponseError as e:
+                is_retryable = e.status_code is not None and e.status_code >= 500
+                if is_retryable and attempt < CONTAINER_GROUP_GET_MAX_RETRIES:
+                    delay = CONTAINER_GROUP_GET_BACKOFF_FACTOR * (2**attempt)
+                    logger.warning(
+                        "Transient Azure API error (HTTP %s) while fetching "
+                        "container group %r, retrying in %.1fs "
+                        "(attempt %d/%d)...",
+                        e.status_code,
+                        container_group_name,
+                        delay,
+                        attempt + 1,
+                        CONTAINER_GROUP_GET_MAX_RETRIES,
+                    )
+                    time.sleep(delay)
+                    continue
+                raise
+        # Unreachable, but satisfies type checkers
+        raise RuntimeError("Unexpected state in _get_container_group")
 
     def _get_and_stream_output(
         self,
@@ -985,19 +1072,34 @@ class AzureContainerWorker(
         """
         Determines whether ACI container group provisioning was successful.
 
+        A container group whose container is already running (or has already
+        run to completion) is treated as successfully provisioned, even if
+        the group's provisioning state has not yet been updated to reflect it.
+
         Args:
             container_group: a container group returned by the Azure SDK.
 
         Returns:
             True if provisioning was successful, False otherwise.
         """
-        if not container_group:
+        if (
+            not container_group
+            or not container_group.containers
+            or len(container_group.containers) != 1
+        ):
             return False
 
-        return (
+        if (
             container_group.provisioning_state
             == ContainerGroupProvisioningState.SUCCEEDED
-            and len(container_group.containers) == 1
+        ):
+            return True
+
+        instance_view = container_group.containers[0].instance_view
+        current_state = instance_view.current_state if instance_view else None
+        return current_state is not None and current_state.state in (
+            ContainerRunState.RUNNING,
+            ContainerRunState.TERMINATED,
         )
 
     @staticmethod
@@ -1006,3 +1108,59 @@ class AzureContainerWorker(
         Writes a line of output to stderr.
         """
         print(line, file=sys.stderr)
+
+    async def kill_infrastructure(
+        self,
+        infrastructure_pid: str,
+        configuration: AzureContainerJobConfiguration,
+        grace_seconds: int = 30,
+    ) -> None:
+        """
+        Kill an Azure Container Instance by stopping or deleting its container group.
+
+        If `configuration.keep_container_group` is True, the container group will be
+        stopped but not deleted. Otherwise, the container group will be deleted.
+
+        Args:
+            infrastructure_pid: The infrastructure identifier in format
+                "flow_run_id:container_group_name".
+            configuration: The job configuration used to connect to Azure.
+            grace_seconds: Not directly used for ACI (Azure handles graceful shutdown).
+
+        Raises:
+            InfrastructureNotFound: If the container group doesn't exist.
+        """
+        # Parse infrastructure_pid (format: "flow_run_id:container_group_name")
+        parts = infrastructure_pid.split(":")
+        if len(parts) != 2:
+            raise ValueError(
+                f"Invalid infrastructure_pid format: {infrastructure_pid!r}. "
+                "Expected format: 'flow_run_id:container_group_name'"
+            )
+        _, container_group_name = parts
+
+        aci_client = configuration.aci_credentials.get_container_client(
+            configuration.subscription_id.get_secret_value()
+        )
+
+        try:
+            if configuration.keep_container_group:
+                self._logger.info(
+                    f"{self._log_prefix}: Stopping container group {container_group_name}..."
+                )
+                aci_client.container_groups.stop(
+                    resource_group_name=configuration.resource_group_name,
+                    container_group_name=container_group_name,
+                )
+                self._logger.info(
+                    f"{self._log_prefix}: Stopped container group {container_group_name}"
+                )
+            else:
+                await self._wait_for_container_group_deletion(
+                    aci_client, configuration, container_group_name
+                )
+        except ResourceNotFoundError:
+            raise InfrastructureNotFound(
+                f"Container group {container_group_name!r} not found in resource group "
+                f"{configuration.resource_group_name!r}"
+            )

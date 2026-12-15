@@ -31,12 +31,12 @@ from prefect.server.database.configurations import (
     AsyncPostgresConfiguration,
     BaseDatabaseConfiguration,
 )
+from prefect.server.database.interface import PrefectDBInterface
 from prefect.server.utilities.database import get_dialect
 from prefect.server.utilities.schemas import PrefectDescriptorBase
 from prefect.settings import PREFECT_API_DATABASE_CONNECTION_URL
 
 if TYPE_CHECKING:
-    from prefect.server.database.interface import PrefectDBInterface
     from prefect.server.database.orm_models import BaseORMConfiguration
     from prefect.server.database.query_components import BaseQueryComponents
 
@@ -65,7 +65,7 @@ MODELS_DEPENDENCIES: _ModelDependencies = {
 }
 
 
-def provide_database_interface() -> "PrefectDBInterface":
+def provide_database_interface() -> PrefectDBInterface:
     """
     Get the current Prefect REST API database interface.
 
@@ -137,6 +137,16 @@ def provide_database_interface() -> "PrefectDBInterface":
         query_components=query_components,
         orm=orm,
     )
+
+
+async def aprovide_database_interface() -> PrefectDBInterface:
+    """
+    Get the current Prefect REST API database interface in a FastAPI dependency.
+
+    FastAPI runs a sync dependency in a worker thread on every request, so API
+    routes depend on this function to resolve the interface on the event loop.
+    """
+    return provide_database_interface()
 
 
 def inject_db(fn: Callable[P, R]) -> Callable[P, R]:

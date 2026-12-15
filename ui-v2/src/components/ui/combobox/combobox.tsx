@@ -21,11 +21,23 @@ const ComboboxContext = createContext<{
 	setOpen: (open: boolean) => void;
 } | null>(null);
 
-const Combobox = ({ children }: { children: React.ReactNode }) => {
+const Combobox = ({
+	children,
+	onOpenChange,
+}: {
+	children: React.ReactNode;
+	onOpenChange?: (open: boolean) => void;
+}) => {
 	const [open, setOpen] = useState(false);
 	return (
 		<ComboboxContext.Provider value={{ open, setOpen }}>
-			<Popover open={open} onOpenChange={setOpen}>
+			<Popover
+				open={open}
+				onOpenChange={(value) => {
+					setOpen(value);
+					onOpenChange?.(value);
+				}}
+			>
 				{children}
 			</Popover>
 		</ComboboxContext.Provider>
@@ -36,11 +48,13 @@ const ComboboxTrigger = ({
 	"aria-label": ariaLabel,
 	selected = false,
 	id,
+	disabled = false,
 	children,
 }: {
 	"aria-label"?: string;
 	selected?: boolean;
 	id?: string;
+	disabled?: boolean;
 	children: React.ReactNode;
 }) => {
 	const comboboxCtx = use(ComboboxContext);
@@ -56,8 +70,9 @@ const ComboboxTrigger = ({
 				aria-expanded={open}
 				aria-haspopup="listbox"
 				variant="outline"
+				disabled={disabled}
 				className={cn(
-					"w-full justify-between",
+					"w-full justify-between bg-card dark:bg-background",
 					selected && "text-muted-foreground",
 				)}
 				id={id}
@@ -69,9 +84,15 @@ const ComboboxTrigger = ({
 	);
 };
 
-const ComboboxContent = ({ children }: { children: React.ReactNode }) => {
+const ComboboxContent = ({
+	className,
+	children,
+}: {
+	className?: string;
+	children: React.ReactNode;
+}) => {
 	return (
-		<PopoverContent fullWidth>
+		<PopoverContent fullWidth className={className}>
 			<Command shouldFilter={false}>{children}</Command>
 		</PopoverContent>
 	);
@@ -99,16 +120,34 @@ const ComboboxCommandInput = ({
 	);
 };
 
-const ComboboxCommandList = ({ children }: { children: React.ReactNode }) => {
-	return <CommandList>{children}</CommandList>;
+const ComboboxCommandList = ({
+	ref,
+	className,
+	children,
+}: {
+	ref?: React.Ref<HTMLDivElement>;
+	className?: string;
+	children: React.ReactNode;
+}) => {
+	return (
+		<CommandList ref={ref} className={className}>
+			{children}
+		</CommandList>
+	);
 };
 
 const ComboboxCommandEmtpy = ({ children }: { children: React.ReactNode }) => {
 	return <CommandEmpty>{children}</CommandEmpty>;
 };
 
-const ComboboxCommandGroup = ({ children }: { children: React.ReactNode }) => {
-	return <CommandGroup>{children}</CommandGroup>;
+const ComboboxCommandGroup = ({
+	heading,
+	children,
+}: {
+	heading?: string;
+	children: React.ReactNode;
+}) => {
+	return <CommandGroup heading={heading}>{children}</CommandGroup>;
 };
 
 const ComboboxCommandItem = ({
@@ -160,11 +199,11 @@ const ComboboxCommandItem = ({
 
 export {
 	Combobox,
-	ComboboxTrigger,
-	ComboboxContent,
-	ComboboxCommandInput,
-	ComboboxCommandList,
 	ComboboxCommandEmtpy,
 	ComboboxCommandGroup,
+	ComboboxCommandInput,
 	ComboboxCommandItem,
+	ComboboxCommandList,
+	ComboboxContent,
+	ComboboxTrigger,
 };

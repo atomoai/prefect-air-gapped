@@ -32,7 +32,11 @@ Example:
 from __future__ import annotations
 
 import importlib
+import os
+import sys
 import tempfile
+import warnings
+from contextlib import suppress
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import (
@@ -51,6 +55,8 @@ from pydantic import (
     ConfigDict,
     Field,
     PrivateAttr,
+    TypeAdapter,
+    field_serializer,
     field_validator,
     model_validator,
 )
@@ -66,9 +72,10 @@ from prefect._internal.schemas.validators import (
     reconcile_paused_deployment,
     reconcile_schedules_runner,
 )
-from prefect._versioning import VersionType, get_inferred_version_info
+from prefect._internal.versioning import VersionType, get_inferred_version_info
+from prefect.blocks.core import Block, BlockNotSavedError
 from prefect.client.base import ServerType
-from prefect.client.orchestration import PrefectClient, get_client
+from prefect.client.orchestration import PrefectClient, SyncPrefectClient, get_client
 from prefect.client.schemas.actions import (
     DeploymentScheduleCreate,
     DeploymentScheduleUpdate,
@@ -96,15 +103,21 @@ from prefect.exceptions import (
 from prefect.runner.storage import RunnerStorage
 from prefect.schedules import Schedule
 from prefect.settings import (
-    PREFECT_DEFAULT_WORK_POOL_NAME,
+    PREFECT_DEPLOYMENTS_DEFAULT_WORK_POOL_NAME,
     PREFECT_UI_URL,
+    get_current_settings,
 )
 from prefect.types import ListOfNonEmptyStrings
 from prefect.types.entrypoint import EntrypointType
 from prefect.utilities.annotations import freeze
-from prefect.utilities.asyncutils import run_coro_as_sync, sync_compatible
+from prefect.utilities.asyncutils import run_coro_as_sync
 from prefect.utilities.callables import ParameterSchema, parameter_schema
-from prefect.utilities.collections import get_from_dict, isiterable
+from prefect.utilities.collections import (
+    StopVisiting,
+    get_from_dict,
+    isiterable,
+    visit_collection,
+)
 from prefect.utilities.dockerutils import (
     parse_image_tag,
 )
@@ -114,6 +127,57 @@ if TYPE_CHECKING:
     from prefect.flows import Flow
 
 __all__ = ["RunnerDeployment"]
+
+
+def _should_clear_empty_schedules() -> bool:
+    if get_current_settings().deployments.clear_schedules_on_empty:
+        return True
+
+    warnings.warn(
+        "Preserving existing schedules when an empty schedules list is provided "
+        "on redeployment is deprecated. A future release will clear schedules "
+        "by default after at least six months or three minor releases, whichever "
+        "is longer. The opt-in setting and this warning will then be removed. "
+        "Set PREFECT_DEPLOYMENTS_CLEAR_SCHEDULES_ON_EMPTY=true to opt in now. "
+        "To preserve existing schedules, omit schedules or use schedules=None "
+        "(schedules: null in prefect.yaml).",
+        FutureWarning,
+        stacklevel=3,
+    )
+    return False
+
+
+_DEPLOYMENT_PARAMETER_SERIALIZER = TypeAdapter(
+    dict[str, Any],
+    config=ConfigDict(ser_json_timedelta="float"),
+)
+
+
+def _extract_concurrency_options(
+    concurrency_limit: Union[int, ConcurrencyLimitConfig, None],
+) -> tuple[Optional[int], Optional[dict[str, Any]]]:
+    """
+    Extract concurrency limit and options from a ConcurrencyLimitConfig or int.
+
+    Args:
+        concurrency_limit: Either an int (just the limit), a ConcurrencyLimitConfig
+            (with limit, collision_strategy, and optional grace_period_seconds),
+            or None.
+
+    Returns:
+        A tuple of (limit, concurrency_options_dict) where concurrency_options_dict
+        is None if concurrency_limit is not a ConcurrencyLimitConfig.
+    """
+    if isinstance(concurrency_limit, ConcurrencyLimitConfig):
+        concurrency_options: dict[str, Any] = {
+            "collision_strategy": concurrency_limit.collision_strategy
+        }
+        if concurrency_limit.grace_period_seconds is not None:
+            concurrency_options["grace_period_seconds"] = (
+                concurrency_limit.grace_period_seconds
+            )
+        return concurrency_limit.limit, concurrency_options
+    return concurrency_limit, None
 
 
 class DeploymentApplyError(RuntimeError):
@@ -267,6 +331,47 @@ class RunnerDeployment(BaseModel):
     def full_name(self) -> str:
         return f"{self.flow_name}/{self.name}"
 
+    @field_validator("parameters", "schedules", mode="before")
+    @classmethod
+    def validate_block_parameters(cls, value: Any) -> Any:
+        def ensure_block_is_saved(value: Any) -> Any:
+            if isinstance(value, Block):
+                if value._block_document_id is None:
+                    raise BlockNotSavedError(
+                        "Block must be saved with `.save()` before it can be used as a "
+                        "deployment parameter."
+                    )
+                raise StopVisiting()
+            return value
+
+        visit_collection(value, ensure_block_is_saved)
+        return value
+
+    @field_serializer("parameters", when_used="json")
+    def serialize_block_parameters(self, parameters: dict[str, Any]) -> dict[str, Any]:
+        return _DEPLOYMENT_PARAMETER_SERIALIZER.dump_python(
+            parameters,
+            mode="json",
+            context={"serialize_blocks_as_references": True},
+        )
+
+    def _schedules_with_serialized_block_parameters(
+        self,
+    ) -> Optional[List[Union[DeploymentScheduleCreate, DeploymentScheduleUpdate]]]:
+        if self.schedules is None:
+            return None
+
+        return [
+            schedule.model_copy(
+                update={
+                    "parameters": self.serialize_block_parameters(schedule.parameters)
+                }
+            )
+            if schedule.parameters
+            else schedule
+            for schedule in self.schedules
+        ]
+
     def _get_deployment_version_info(
         self, version_type: Optional[VersionType] = None
     ) -> VersionInfo:
@@ -349,6 +454,9 @@ class RunnerDeployment(BaseModel):
                 " with a work pool."
             )
 
+        parameters = self.model_dump(mode="json", include={"parameters"})["parameters"]
+        schedules = self._schedules_with_serialized_block_parameters()
+
         async with get_client() as client:
             flow_id = await client.create_flow_from_name(self.flow_name)
 
@@ -360,10 +468,10 @@ class RunnerDeployment(BaseModel):
                 version=self.version,
                 version_info=version_info,
                 paused=self.paused,
-                schedules=self.schedules,
+                schedules=schedules,
                 concurrency_limit=self.concurrency_limit,
                 concurrency_options=self.concurrency_options,
-                parameters=self.parameters,
+                parameters=parameters,
                 description=self.description,
                 tags=self.tags,
                 path=self._path,
@@ -414,6 +522,116 @@ class RunnerDeployment(BaseModel):
             if self._sla or self._sla == []:
                 await self._create_slas(deployment_id, client)
 
+            # Track deployment milestones for analytics
+            try:
+                from prefect._internal.analytics import try_mark_milestone
+
+                try_mark_milestone("first_deployment_created")
+                if self.schedules:
+                    try_mark_milestone("first_schedule_created")
+            except Exception:
+                pass
+
+            return deployment_id
+
+    def _create_sync(
+        self,
+        work_pool_name: Optional[str] = None,
+        image: Optional[str] = None,
+        version_info: VersionInfo | None = None,
+    ) -> UUID:
+        work_pool_name = work_pool_name or self.work_pool_name
+
+        if image and not work_pool_name:
+            raise ValueError(
+                "An image can only be provided when registering a deployment with a"
+                " work pool."
+            )
+
+        if self.work_queue_name and not work_pool_name:
+            raise ValueError(
+                "A work queue can only be provided when registering a deployment with"
+                " a work pool."
+            )
+
+        if self.job_variables and not work_pool_name:
+            raise ValueError(
+                "Job variables can only be provided when registering a deployment"
+                " with a work pool."
+            )
+
+        parameters = self.model_dump(mode="json", include={"parameters"})["parameters"]
+        schedules = self._schedules_with_serialized_block_parameters()
+
+        with get_client(sync_client=True) as client:
+            flow_id = client.create_flow_from_name(self.flow_name)
+
+            create_payload: dict[str, Any] = dict(
+                flow_id=flow_id,
+                name=self.name,
+                work_queue_name=self.work_queue_name,
+                work_pool_name=work_pool_name,
+                version=self.version,
+                version_info=version_info,
+                paused=self.paused,
+                schedules=schedules,
+                concurrency_limit=self.concurrency_limit,
+                concurrency_options=self.concurrency_options,
+                parameters=parameters,
+                description=self.description,
+                tags=self.tags,
+                path=self._path,
+                entrypoint=self.entrypoint,
+                storage_document_id=None,
+                infrastructure_document_id=None,
+                parameter_openapi_schema=self._parameter_openapi_schema.model_dump(
+                    exclude_unset=True
+                ),
+                enforce_parameter_schema=self.enforce_parameter_schema,
+            )
+
+            if work_pool_name:
+                create_payload["job_variables"] = self.job_variables
+                if image:
+                    create_payload["job_variables"]["image"] = image
+                create_payload["path"] = None if self.storage else self._path
+                if self.storage:
+                    pull_steps = self.storage.to_pull_step()
+                    if isinstance(pull_steps, list):
+                        create_payload["pull_steps"] = pull_steps
+                    elif pull_steps:
+                        create_payload["pull_steps"] = [pull_steps]
+                    else:
+                        create_payload["pull_steps"] = []
+                else:
+                    create_payload["pull_steps"] = []
+
+            try:
+                deployment_id = client.create_deployment(**create_payload)
+            except Exception as exc:
+                if isinstance(exc, PrefectHTTPStatusError):
+                    detail = exc.response.json().get("detail")
+                    if detail:
+                        raise DeploymentApplyError(detail) from exc
+                raise DeploymentApplyError(
+                    f"Error while applying deployment: {str(exc)}"
+                ) from exc
+
+            self._create_triggers_sync(deployment_id, client)
+
+            if self._sla or self._sla == []:
+                self._create_slas_sync(deployment_id, client)
+
+            # Track deployment milestones for analytics
+            try:
+                from prefect._internal.analytics import try_mark_milestone
+
+                try_mark_milestone("first_deployment_created")
+                if self.schedules:
+                    try_mark_milestone("first_schedule_created")
+            except Exception:
+                pass
+
             return deployment_id
 
     async def _update(
@@ -421,15 +639,21 @@ class RunnerDeployment(BaseModel):
         deployment_id: UUID,
         client: PrefectClient,
         version_info: VersionInfo | None,
+        *,
+        preserve_schedules: bool = False,
     ):
         parameter_openapi_schema = self._parameter_openapi_schema.model_dump(
             exclude_unset=True
         )
 
+        exclude = {"storage", "name", "flow_name", "triggers", "version_type"}
+        if preserve_schedules:
+            # Explicitly set schedules survive exclude_unset, even when empty.
+            exclude.add("schedules")
         update_payload = self.model_dump(
             mode="json",
             exclude_unset=True,
-            exclude={"storage", "name", "flow_name", "triggers", "version_type"},
+            exclude=exclude,
         )
 
         if self.storage:
@@ -440,10 +664,10 @@ class RunnerDeployment(BaseModel):
         else:
             update_payload["pull_steps"] = None
 
-        if self.schedules:
+        if self.schedules and not preserve_schedules:
             update_payload["schedules"] = [
                 schedule.model_dump(mode="json", exclude_unset=True)
-                for schedule in self.schedules
+                for schedule in self._schedules_with_serialized_block_parameters() or []
             ]
 
         await client.update_deployment(
@@ -468,6 +692,58 @@ class RunnerDeployment(BaseModel):
 
         return deployment_id
 
+    def _update_sync(
+        self,
+        deployment_id: UUID,
+        client: SyncPrefectClient,
+        version_info: VersionInfo | None,
+        *,
+        preserve_schedules: bool = False,
+    ):
+        parameter_openapi_schema = self._parameter_openapi_schema.model_dump(
+            exclude_unset=True
+        )
+
+        exclude = {"storage", "name", "flow_name", "triggers", "version_type"}
+        if preserve_schedules:
+            # Keep schedule exclusion in sync with _update above.
+            exclude.add("schedules")
+        update_payload = self.model_dump(
+            mode="json",
+            exclude_unset=True,
+            exclude=exclude,
+        )
+
+        if self.storage:
+            pull_steps = self.storage.to_pull_step()
+            if pull_steps and not isinstance(pull_steps, list):
+                pull_steps = [pull_steps]
+            update_payload["pull_steps"] = pull_steps
+        else:
+            update_payload["pull_steps"] = None
+
+        if self.schedules and not preserve_schedules:
+            update_payload["schedules"] = [
+                schedule.model_dump(mode="json", exclude_unset=True)
+                for schedule in self._schedules_with_serialized_block_parameters() or []
+            ]
+
+        client.update_deployment(
+            deployment_id,
+            deployment=DeploymentUpdate(
+                **update_payload,
+                version_info=version_info,
+                parameter_openapi_schema=parameter_openapi_schema,
+            ),
+        )
+
+        self._create_triggers_sync(deployment_id, client)
+
+        if self._sla or self._sla == []:
+            self._create_slas_sync(deployment_id, client)
+
+        return deployment_id
+
     async def _create_triggers(self, deployment_id: UUID, client: PrefectClient):
         try:
             # The triggers defined in the deployment spec are, essentially,
@@ -489,8 +765,21 @@ class RunnerDeployment(BaseModel):
             trigger.set_deployment_id(deployment_id)
             await client.create_automation(trigger.as_automation())
 
-    @sync_compatible
-    async def apply(
+    def _create_triggers_sync(self, deployment_id: UUID, client: SyncPrefectClient):
+        try:
+            client.delete_resource_owned_automations(
+                f"prefect.deployment.{deployment_id}"
+            )
+        except PrefectHTTPStatusError as e:
+            if e.response.status_code == 404:
+                return deployment_id
+            raise e
+
+        for trigger in self.triggers:
+            trigger.set_deployment_id(deployment_id)
+            client.create_automation(trigger.as_automation())
+
+    async def aapply(
         self,
         schedules: Optional[List[dict[str, Any]]] = None,
         work_pool_name: Optional[str] = None,
@@ -501,6 +790,9 @@ class RunnerDeployment(BaseModel):
         Registers this deployment with the API and returns the deployment's ID.
 
         Args:
+            schedules: Override the schedules for this deployment. On redeployment,
+                an empty list preserves schedules by default and emits a warning.
+                Set `PREFECT_DEPLOYMENTS_CLEAR_SCHEDULES_ON_EMPTY=true` to clear them.
             work_pool_name: The name of the work pool to use for this
                 deployment.
             image: The registry, name, and tag of the Docker image to
@@ -529,11 +821,94 @@ class RunnerDeployment(BaseModel):
                     self.job_variables["image"] = image
                 if work_pool_name:
                     self.work_pool_name = work_pool_name
+                clear_schedules = schedules == [] and _should_clear_empty_schedules()
+                if schedules or clear_schedules:
+                    self.schedules = [
+                        DeploymentScheduleUpdate(**schedule)
+                        for schedule in schedules or []
+                    ]
+                await self._update(
+                    deployment.id,
+                    client,
+                    version_info,
+                    preserve_schedules=schedules == [] and not clear_schedules,
+                )
+                # The update API preserves empty-list updates when all existing
+                # schedules have slugs. Clear those explicitly after a successful update.
+                if clear_schedules and all(
+                    schedule.slug is not None for schedule in deployment.schedules
+                ):
+                    for schedule in deployment.schedules:
+                        with suppress(ObjectNotFound):
+                            await client.delete_deployment_schedule(
+                                deployment.id, schedule.id
+                            )
+                return deployment.id
+
+    @async_dispatch(aapply)
+    def apply(
+        self,
+        schedules: Optional[List[dict[str, Any]]] = None,
+        work_pool_name: Optional[str] = None,
+        image: Optional[str] = None,
+        version_info: Optional[VersionInfo] = None,
+    ) -> UUID:
+        """
+        Registers this deployment with the API and returns the deployment's ID.
+
+        Args:
+            schedules: Override the schedules for this deployment. On redeployment,
+                an empty list preserves schedules by default and emits a warning.
+                Set `PREFECT_DEPLOYMENTS_CLEAR_SCHEDULES_ON_EMPTY=true` to clear them.
+            work_pool_name: The name of the work pool to use for this
+                deployment.
+            image: The registry, name, and tag of the Docker image to
+                use for this deployment. Only used when the deployment is
+                deployed to a work pool.
+            version_info: The version information to use for the deployment.
+        Returns:
+            The ID of the created deployment.
+        """
+        version_info = version_info or self._get_deployment_version_info(
+            self.version_type
+        )
+
+        with get_client(sync_client=True) as client:
+            try:
+                deployment = client.read_deployment_by_name(self.full_name)
+            except ObjectNotFound:
                 if schedules:
                     self.schedules = [
-                        DeploymentScheduleUpdate(**schedule) for schedule in schedules
+                        DeploymentScheduleCreate(**schedule) for schedule in schedules
                     ]
-                return await self._update(deployment.id, client, version_info)
+                return self._create_sync(work_pool_name, image, version_info)
+            else:
+                if image:
+                    self.job_variables["image"] = image
+                if work_pool_name:
+                    self.work_pool_name = work_pool_name
+                clear_schedules = schedules == [] and _should_clear_empty_schedules()
+                if schedules or clear_schedules:
+                    self.schedules = [
+                        DeploymentScheduleUpdate(**schedule)
+                        for schedule in schedules or []
+                    ]
+                self._update_sync(
+                    deployment.id,
+                    client,
+                    version_info,
+                    preserve_schedules=schedules == [] and not clear_schedules,
+                )
+                # Keep explicit clearing in sync with aapply above.
+                if clear_schedules and all(
+                    schedule.slug is not None for schedule in deployment.schedules
+                ):
+                    for schedule in deployment.schedules:
+                        with suppress(ObjectNotFound):
+                            client.delete_deployment_schedule(
+                                deployment.id, schedule.id
+                            )
+                return deployment.id
 
     async def _create_slas(self, deployment_id: UUID, client: PrefectClient):
         if not isinstance(self._sla, list):
@@ -541,6 +916,17 @@ class RunnerDeployment(BaseModel):
 
         if client.server_type == ServerType.CLOUD:
             await client.apply_slas_for_deployment(deployment_id, self._sla)
+        else:
+            raise ValueError(
+                "SLA configuration is currently only supported on Prefect Cloud."
+            )
+
+    def _create_slas_sync(self, deployment_id: UUID, client: SyncPrefectClient):
+        if not isinstance(self._sla, list):
+            self._sla = [self._sla]
+
+        if client.server_type == ServerType.CLOUD:
+            client.apply_slas_for_deployment(deployment_id, self._sla)
         else:
             raise ValueError(
                 "SLA configuration is currently only supported on Prefect Cloud."
@@ -708,15 +1094,11 @@ class RunnerDeployment(BaseModel):
 
         job_variables = job_variables or {}
 
-        if isinstance(concurrency_limit, ConcurrencyLimitConfig):
-            concurrency_options = {
-                "collision_strategy": concurrency_limit.collision_strategy
-            }
-            concurrency_limit = concurrency_limit.limit
-        else:
-            concurrency_options = None
+        concurrency_limit, concurrency_options = _extract_concurrency_options(
+            concurrency_limit
+        )
 
-        deployment = cls(
+        kwargs: dict[str, Any] = dict(
             name=name,
             flow_name=flow.name,
             schedules=constructed_schedules,
@@ -730,17 +1112,21 @@ class RunnerDeployment(BaseModel):
             version=version,
             version_type=version_type,
             enforce_parameter_schema=enforce_parameter_schema,
-            work_pool_name=work_pool_name,
-            work_queue_name=work_queue_name,
             job_variables=job_variables,
         )
+        if work_pool_name is not None:
+            kwargs["work_pool_name"] = work_pool_name
+        if work_queue_name is not None:
+            kwargs["work_queue_name"] = work_queue_name
+
+        deployment = cls(**kwargs)
         deployment._sla = _sla
 
         if not deployment.entrypoint:
             no_file_location_error = (
                 "Flows defined interactively cannot be deployed. Check out the"
                 " quickstart guide for help getting started:"
-                " https://docs.prefect.io/latest/get-started/quickstart"
+                " https://www.prefect.io/docs/latest/get-started/quickstart"
             )
             ## first see if an entrypoint can be determined
             flow_file = getattr(flow, "__globals__", {}).get("__file__")
@@ -765,9 +1151,16 @@ class RunnerDeployment(BaseModel):
                         raise ValueError(no_file_location_error)
 
                 # set entrypoint
-                entry_path = (
-                    Path(flow_file).absolute().relative_to(Path.cwd().absolute())
-                )
+                try:
+                    entry_path = (
+                        Path(flow_file).absolute().relative_to(Path.cwd().absolute())
+                    )
+                except ValueError:
+                    entry_path = Path(
+                        os.path.relpath(
+                            Path(flow_file).absolute(), Path.cwd().absolute()
+                        )
+                    )
                 deployment.entrypoint = (
                     f"{entry_path}:{getattr(flow.fn, '__qualname__', flow.fn.__name__)}"
                 )
@@ -852,15 +1245,11 @@ class RunnerDeployment(BaseModel):
             schedule=schedule,
         )
 
-        if isinstance(concurrency_limit, ConcurrencyLimitConfig):
-            concurrency_options = {
-                "collision_strategy": concurrency_limit.collision_strategy
-            }
-            concurrency_limit = concurrency_limit.limit
-        else:
-            concurrency_options = None
+        concurrency_limit, concurrency_options = _extract_concurrency_options(
+            concurrency_limit
+        )
 
-        deployment = cls(
+        kwargs: dict[str, Any] = dict(
             name=name,
             flow_name=flow_name or flow.name,
             schedules=constructed_schedules,
@@ -874,10 +1263,14 @@ class RunnerDeployment(BaseModel):
             version=version,
             entrypoint=entrypoint,
             enforce_parameter_schema=enforce_parameter_schema,
-            work_pool_name=work_pool_name,
-            work_queue_name=work_queue_name,
             job_variables=job_variables,
         )
+        if work_pool_name is not None:
+            kwargs["work_pool_name"] = work_pool_name
+        if work_queue_name is not None:
+            kwargs["work_queue_name"] = work_queue_name
+
+        deployment = cls(**kwargs)
         deployment._sla = _sla
         deployment._path = str(Path.cwd())
 
@@ -919,7 +1312,8 @@ class RunnerDeployment(BaseModel):
 
         Args:
             entrypoint:  The path to a file containing a flow and the name of the flow function in
-                the format `./path/to/file.py:flow_func_name`.
+                the format `./path/to/file.py:flow_func_name`, or a module path to a flow function
+                in the format `module.path.flow_func_name`.
             name: A name for the deployment
             flow_name: The name of the flow to deploy
             storage: A storage object to use for retrieving flow code. If not provided, a
@@ -962,13 +1356,9 @@ class RunnerDeployment(BaseModel):
             schedule=schedule,
         )
 
-        if isinstance(concurrency_limit, ConcurrencyLimitConfig):
-            concurrency_options = {
-                "collision_strategy": concurrency_limit.collision_strategy
-            }
-            concurrency_limit = concurrency_limit.limit
-        else:
-            concurrency_options = None
+        concurrency_limit, concurrency_options = _extract_concurrency_options(
+            concurrency_limit
+        )
 
         job_variables = job_variables or {}
 
@@ -976,12 +1366,21 @@ class RunnerDeployment(BaseModel):
             storage.set_base_path(Path(tmpdir))
             await storage.pull_code()
 
-            full_entrypoint = str(storage.destination / entrypoint)
-            flow = await from_async.wait_for_call_in_new_thread(
-                create_call(load_flow_from_entrypoint, full_entrypoint)
-            )
+            if ":" in entrypoint:
+                full_entrypoint = str(storage.destination / entrypoint)
+            else:
+                sys.path.insert(0, str(storage.destination))
+                full_entrypoint = entrypoint
 
-        deployment = cls(
+            try:
+                flow = await from_async.wait_for_call_in_new_thread(
+                    create_call(load_flow_from_entrypoint, full_entrypoint)
+                )
+            finally:
+                if ":" not in entrypoint:
+                    sys.path.remove(str(storage.destination))
+
+        kwargs: dict[str, Any] = dict(
             name=name,
             flow_name=flow_name or flow.name,
             schedules=constructed_schedules,
@@ -997,11 +1396,20 @@ class RunnerDeployment(BaseModel):
             entrypoint=entrypoint,
             enforce_parameter_schema=enforce_parameter_schema,
             storage=storage,
-            work_pool_name=work_pool_name,
-            work_queue_name=work_queue_name,
             job_variables=job_variables,
         )
+        if work_pool_name is not None:
+            kwargs["work_pool_name"] = work_pool_name
+        if work_queue_name is not None:
+            kwargs["work_queue_name"] = work_queue_name
+
+        deployment = cls(**kwargs)
         deployment._sla = _sla
+        deployment._entrypoint_type = (
+            EntrypointType.FILE_PATH
+            if ":" in entrypoint
+            else EntrypointType.MODULE_PATH
+        )
         deployment._path = str(storage.destination).replace(
             tmpdir, "$STORAGE_BASE_PATH"
         )
@@ -1045,7 +1453,8 @@ class RunnerDeployment(BaseModel):
 
         Args:
             entrypoint:  The path to a file containing a flow and the name of the flow function in
-                the format `./path/to/file.py:flow_func_name`.
+                the format `./path/to/file.py:flow_func_name`, or a module path to a flow function
+                in the format `module.path.flow_func_name`.
             name: A name for the deployment
             flow_name: The name of the flow to deploy
             storage: A storage object to use for retrieving flow code. If not provided, a
@@ -1088,13 +1497,9 @@ class RunnerDeployment(BaseModel):
             schedule=schedule,
         )
 
-        if isinstance(concurrency_limit, ConcurrencyLimitConfig):
-            concurrency_options = {
-                "collision_strategy": concurrency_limit.collision_strategy
-            }
-            concurrency_limit = concurrency_limit.limit
-        else:
-            concurrency_options = None
+        concurrency_limit, concurrency_options = _extract_concurrency_options(
+            concurrency_limit
+        )
 
         job_variables = job_variables or {}
 
@@ -1102,10 +1507,19 @@ class RunnerDeployment(BaseModel):
             storage.set_base_path(Path(tmpdir))
             run_coro_as_sync(storage.pull_code())
 
-            full_entrypoint = str(storage.destination / entrypoint)
-            flow = load_flow_from_entrypoint(full_entrypoint)
+            if ":" in entrypoint:
+                full_entrypoint = str(storage.destination / entrypoint)
+            else:
+                sys.path.insert(0, str(storage.destination))
+                full_entrypoint = entrypoint
 
-        deployment = cls(
+            try:
+                flow = load_flow_from_entrypoint(full_entrypoint)
+            finally:
+                if ":" not in entrypoint:
+                    sys.path.remove(str(storage.destination))
+
+        kwargs: dict[str, Any] = dict(
             name=name,
             flow_name=flow_name or flow.name,
             schedules=constructed_schedules,
@@ -1121,11 +1535,20 @@ class RunnerDeployment(BaseModel):
             entrypoint=entrypoint,
             enforce_parameter_schema=enforce_parameter_schema,
             storage=storage,
-            work_pool_name=work_pool_name,
-            work_queue_name=work_queue_name,
             job_variables=job_variables,
         )
+        if work_pool_name is not None:
+            kwargs["work_pool_name"] = work_pool_name
+        if work_queue_name is not None:
+            kwargs["work_queue_name"] = work_queue_name
+
+        deployment = cls(**kwargs)
         deployment._sla = _sla
+        deployment._entrypoint_type = (
+            EntrypointType.FILE_PATH
+            if ":" in entrypoint
+            else EntrypointType.MODULE_PATH
+        )
         deployment._path = str(storage.destination).replace(
             tmpdir, "$STORAGE_BASE_PATH"
         )
@@ -1135,8 +1558,7 @@ class RunnerDeployment(BaseModel):
         return deployment
 
 
-@sync_compatible
-async def deploy(
+async def adeploy(
     *deployments: RunnerDeployment,
     work_pool_name: Optional[str] = None,
     image: Optional[Union[str, DockerImage]] = None,
@@ -1159,7 +1581,7 @@ async def deploy(
     Args:
         *deployments: A list of deployments to deploy.
         work_pool_name: The name of the work pool to use for these deployments. Defaults to
-            the value of `PREFECT_DEFAULT_WORK_POOL_NAME`.
+            the value of `PREFECT_DEPLOYMENTS_DEFAULT_WORK_POOL_NAME`.
         image: The name of the Docker image to build, including the registry and
             repository. Pass a DockerImage instance to customize the Dockerfile used
             and build arguments.
@@ -1183,7 +1605,7 @@ async def deploy(
             print("I'm a locally defined flow!")
 
         if __name__ == "__main__":
-            deploy(
+            await adeploy(
                 local_flow.to_deployment(name="example-deploy-local-flow"),
                 flow.from_source(
                     source="https://github.com/org/repo.git",
@@ -1196,7 +1618,9 @@ async def deploy(
             )
         ```
     """
-    work_pool_name = work_pool_name or PREFECT_DEFAULT_WORK_POOL_NAME.value()
+    work_pool_name = (
+        work_pool_name or PREFECT_DEPLOYMENTS_DEFAULT_WORK_POOL_NAME.value()
+    )
 
     if not image and not all(
         d.storage or d.entrypoint_type == EntrypointType.MODULE_PATH
@@ -1211,12 +1635,12 @@ async def deploy(
         raise ValueError(
             "A work pool name must be provided when deploying a deployment. Either"
             " provide a work pool name when calling `deploy` or set"
-            " `PREFECT_DEFAULT_WORK_POOL_NAME` in your profile."
+            " `PREFECT_DEPLOYMENTS_DEFAULT_WORK_POOL_NAME` in your profile."
         )
 
     if image and isinstance(image, str):
         image_name, image_tag = parse_image_tag(image)
-        image = DockerImage(name=image_name, tag=image_tag)
+        image = DockerImage(name=image_name, tag=image_tag, stream_progress_to=None)
 
     try:
         async with get_client() as client:
@@ -1247,14 +1671,14 @@ async def deploy(
                 " or specify a remote storage location for the flow with `.from_source`."
                 " If you are attempting to deploy a flow to a local process work pool,"
                 " consider using `flow.serve` instead. See the documentation for more"
-                " information: https://docs.prefect.io/latest/how-to-guides/deployments/run-flows-in-local-processes"
+                " information: https://www.prefect.io/docs/v3/how-to-guides/deployment_infra/run-flows-in-local-processes"
             )
         elif work_pool.type == "process" and not ignore_warnings:
             console.print(
                 "Looks like you're deploying to a process work pool. If you're creating a"
                 " deployment for local development, calling `.serve` on your flow is a great"
                 " way to get started. See the documentation for more information:"
-                " https://docs.prefect.io/latest/how-to-guides/deployments/run-flows-in-local-processes "
+                " https://www.prefect.io/docs/v3/how-to-guides/deployment_infra/run-flows-in-local-processes "
                 " Set `ignore_warnings=True` to suppress this message.",
                 style="yellow",
             )
@@ -1305,7 +1729,248 @@ async def deploy(
     ):
         try:
             deployment_ids.append(
-                await deployment.apply(image=image_ref, work_pool_name=work_pool_name)
+                await deployment.aapply(image=image_ref, work_pool_name=work_pool_name)
+            )
+        except Exception as exc:
+            if len(deployments) == 1:
+                raise
+            deployment_exceptions.append({"deployment": deployment, "exc": exc})
+
+    if deployment_exceptions:
+        console.print(
+            "Encountered errors while creating/updating deployments:\n",
+            style="orange_red1",
+        )
+    else:
+        console.print("Successfully created/updated all deployments!\n", style="green")
+
+    complete_failure = len(deployment_exceptions) == len(deployments)
+
+    table = Table(
+        title="Deployments",
+        show_lines=True,
+    )
+
+    table.add_column(header="Name", style="blue", no_wrap=True)
+    table.add_column(header="Status", style="blue", no_wrap=True)
+    table.add_column(header="Details", style="blue")
+
+    for deployment in deployments:
+        errored_deployment = next(
+            (d for d in deployment_exceptions if d["deployment"] == deployment),
+            None,
+        )
+        if errored_deployment:
+            table.add_row(
+                f"{deployment.flow_name}/{deployment.name}",
+                "failed",
+                str(errored_deployment["exc"]),
+                style="red",
+            )
+        else:
+            table.add_row(f"{deployment.flow_name}/{deployment.name}", "applied")
+    console.print(table)
+
+    if print_next_steps_message and not complete_failure:
+        if (
+            not work_pool.is_push_pool
+            and not work_pool.is_managed_pool
+            and not active_workers
+        ):
+            console.print(
+                "\nTo execute flow runs from these deployments, start a worker in a"
+                " separate terminal that pulls work from the"
+                f" {work_pool_name!r} work pool:"
+                f"\n\t[blue]$ prefect worker start --pool {work_pool_name!r}[/]",
+            )
+        console.print(
+            "\nTo trigger any of these deployments, use the"
+            " following command:\n[blue]\n\t$ prefect deployment run"
+            " [DEPLOYMENT_NAME]\n[/]"
+        )
+
+        if PREFECT_UI_URL:
+            console.print(
+                "\nYou can also trigger your deployments via the Prefect UI:"
+                f" [blue]{PREFECT_UI_URL.value()}/deployments[/]\n"
+            )
+
+    return deployment_ids
+
+
+@async_dispatch(adeploy)
+def deploy(
+    *deployments: RunnerDeployment,
+    work_pool_name: Optional[str] = None,
+    image: Optional[Union[str, DockerImage]] = None,
+    build: bool = True,
+    push: bool = True,
+    print_next_steps_message: bool = True,
+    ignore_warnings: bool = False,
+) -> List[UUID]:
+    """
+    Deploy the provided list of deployments to dynamic infrastructure via a
+    work pool.
+
+    By default, calling this function will build a Docker image for the deployments, push it to a
+    registry, and create each deployment via the Prefect API that will run the corresponding
+    flow on the given schedule.
+
+    If you want to use an existing image, you can pass `build=False` to skip building and pushing
+    an image.
+
+    Args:
+        *deployments: A list of deployments to deploy.
+        work_pool_name: The name of the work pool to use for these deployments. Defaults to
+            the value of `PREFECT_DEPLOYMENTS_DEFAULT_WORK_POOL_NAME`.
+        image: The name of the Docker image to build, including the registry and
+            repository. Pass a DockerImage instance to customize the Dockerfile used
+            and build arguments.
+        build: Whether or not to build a new image for the flow. If False, the provided
+            image will be used as-is and pulled at runtime.
+        push: Whether or not to skip pushing the built image to a registry.
+        print_next_steps_message: Whether or not to print a message with next steps
+            after deploying the deployments.
+
+    Returns:
+        A list of deployment IDs for the created/updated deployments.
+
+    Examples:
+        Deploy a group of flows to a work pool:
+
+        ```python
+        from prefect import deploy, flow
+
+        @flow(log_prints=True)
+        def local_flow():
+            print("I'm a locally defined flow!")
+
+        if __name__ == "__main__":
+            deploy(
+                local_flow.to_deployment(name="example-deploy-local-flow"),
+                flow.from_source(
+                    source="https://github.com/org/repo.git",
+                    entrypoint="flows.py:my_flow",
+                ).to_deployment(
+                    name="example-deploy-remote-flow",
+                ),
+                work_pool_name="my-work-pool",
+                image="my-registry/my-image:dev",
+            )
+        ```
+    """
+    work_pool_name = (
+        work_pool_name or PREFECT_DEPLOYMENTS_DEFAULT_WORK_POOL_NAME.value()
+    )
+
+    if not image and not all(
+        d.storage or d.entrypoint_type == EntrypointType.MODULE_PATH
+        for d in deployments
+    ):
+        raise ValueError(
+            "Either an image or remote storage location must be provided when deploying"
+            " a deployment."
+        )
+
+    if not work_pool_name:
+        raise ValueError(
+            "A work pool name must be provided when deploying a deployment. Either"
+            " provide a work pool name when calling `deploy` or set"
+            " `PREFECT_DEPLOYMENTS_DEFAULT_WORK_POOL_NAME` in your profile."
+        )
+
+    if image and isinstance(image, str):
+        image_name, image_tag = parse_image_tag(image)
+        image = DockerImage(name=image_name, tag=image_tag, stream_progress_to=None)
+
+    try:
+        with get_client(sync_client=True) as client:
+            work_pool = client.read_work_pool(work_pool_name)
+            active_workers = client.read_workers_for_work_pool(
+                work_pool_name,
+                worker_filter=WorkerFilter(status=WorkerFilterStatus(any_=["ONLINE"])),
+            )
+    except ObjectNotFound as exc:
+        raise ValueError(
+            f"Could not find work pool {work_pool_name!r}. Please create it before"
+            " deploying this flow."
+        ) from exc
+
+    is_docker_based_work_pool = get_from_dict(
+        work_pool.base_job_template, "variables.properties.image", False
+    )
+    is_block_based_work_pool = get_from_dict(
+        work_pool.base_job_template, "variables.properties.block", False
+    )
+    # carve out an exception for block based work pools that only have a block in their base job template
+    console = Console()
+    if not is_docker_based_work_pool and not is_block_based_work_pool:
+        if image:
+            raise ValueError(
+                f"Work pool {work_pool_name!r} does not support custom Docker images."
+                " Please use a work pool with an `image` variable in its base job template"
+                " or specify a remote storage location for the flow with `.from_source`."
+                " If you are attempting to deploy a flow to a local process work pool,"
+                " consider using `flow.serve` instead. See the documentation for more"
+                " information: https://www.prefect.io/docs/v3/how-to-guides/deployment_infra/run-flows-in-local-processes"
+            )
+        elif work_pool.type == "process" and not ignore_warnings:
+            console.print(
+                "Looks like you're deploying to a process work pool. If you're creating a"
+                " deployment for local development, calling `.serve` on your flow is a great"
+                " way to get started. See the documentation for more information:"
+                " https://www.prefect.io/docs/v3/how-to-guides/deployment_infra/run-flows-in-local-processes "
+                " Set `ignore_warnings=True` to suppress this message.",
+                style="yellow",
+            )
+
+    is_managed_pool = work_pool.is_managed_pool
+    if is_managed_pool:
+        build = False
+        push = False
+
+    if image and build:
+        with Progress(
+            SpinnerColumn(),
+            TextColumn(f"Building image {image.reference}..."),
+            transient=True,
+            console=console,
+        ) as progress:
+            docker_build_task = progress.add_task("docker_build", total=1)
+            image.build()
+
+            progress.update(docker_build_task, completed=1)
+            console.print(
+                f"Successfully built image {image.reference!r}", style="green"
+            )
+
+    if image and build and push:
+        with Progress(
+            SpinnerColumn(),
+            TextColumn("Pushing image..."),
+            transient=True,
+            console=console,
+        ) as progress:
+            docker_push_task = progress.add_task("docker_push", total=1)
+
+            image.push()
+
+            progress.update(docker_push_task, completed=1)
+
+        console.print(f"Successfully pushed image {image.reference!r}", style="green")
+
+    deployment_exceptions: list[dict[str, Any]] = []
+    deployment_ids: list[UUID] = []
+    image_ref = image.reference if image else None
+    for deployment in track(
+        deployments,
+        description="Creating/updating deployments...",
+        console=console,
+        transient=True,
+    ):
+        try:
+            deployment_ids.append(
+                deployment.apply(image=image_ref, work_pool_name=work_pool_name)
             )
         except Exception as exc:
             if len(deployments) == 1:

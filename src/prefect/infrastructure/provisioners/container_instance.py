@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import random
 import shlex
+import shutil
 import string
 import subprocess
 import time
@@ -31,7 +32,6 @@ from rich.progress import Progress, SpinnerColumn, TextColumn
 from rich.prompt import Confirm
 from rich.syntax import Syntax
 
-from prefect.cli._prompts import prompt, prompt_select_from_table
 from prefect.client.schemas.actions import BlockDocumentCreate
 from prefect.client.utilities import inject_client
 from prefect.exceptions import ObjectAlreadyExists, ObjectNotFound
@@ -87,7 +87,12 @@ class AzureCLI:
             json.JSONDecodeError: If output cannot be decoded as JSON when return_json is True.
         """
         try:
-            result = await run_process(shlex.split(command), check=False)
+            args = shlex.split(command)
+            # On Windows the Azure CLI launcher is `az.cmd`; resolve the executable
+            # through PATH so subprocess can find it without a shell.
+            if args:
+                args[0] = shutil.which(args[0]) or args[0]
+            result = await run_process(args, check=False)
             output = result.stdout.decode("utf-8").strip()
 
             if result.returncode != 0:
@@ -226,6 +231,8 @@ class ContainerInstancePushProvisioner:
         Raises:
             RuntimeError: If no Azure subscriptions are found or the Azure CLI command execution fails.
         """
+        from prefect.cli._prompts import prompt_select_from_table
+
         if self._console.is_interactive:
             with Progress(
                 SpinnerColumn(),
@@ -591,7 +598,7 @@ class ContainerInstancePushProvisioner:
         Logs into the given Azure Container Registry.
 
         Args:
-            registry_name: The name of the registry to log into.
+            login_server: The login server of the registry to log into.
 
         Raises:
             subprocess.CalledProcessError: If the Azure CLI command execution fails.
@@ -818,6 +825,8 @@ class ContainerInstancePushProvisioner:
     async def _customize_resource_names(
         self, work_pool_name: str, client: "PrefectClient"
     ) -> bool:
+        from prefect.cli._prompts import prompt
+
         self._resource_group_name = prompt(
             "Please enter a name for the resource group",
             default=self._resource_group_name,
@@ -874,6 +883,8 @@ class ContainerInstancePushProvisioner:
         Raises:
             RuntimeError: If client injection fails or the Azure CLI command execution fails.
         """
+        from prefect.cli._prompts import prompt_select_from_table
+
         if not client:
             self._console.print(
                 "Client injection failed, cannot proceed with provisioning.",
@@ -1039,10 +1050,10 @@ class ContainerInstancePushProvisioner:
                     Use any image name to build and push to this registry by default:
                     """
             ),
-            Panel(
-                Syntax(
-                    dedent(
-                        f"""\
+            Syntax(
+                dedent(
+                    f"""\
+                        # example_deploy_script.py
                         from prefect import flow
                         from prefect.docker import DockerImage
 
@@ -1061,12 +1072,9 @@ class ContainerInstancePushProvisioner:
                                     platform="linux/amd64",
                                 )
                             )"""
-                    ),
-                    "python",
-                    background_color="default",
                 ),
-                title="example_deploy_script.py",
-                expand=False,
+                "python",
+                background_color="default",
             ),
         )
 

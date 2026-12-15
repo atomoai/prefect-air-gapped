@@ -4,6 +4,7 @@ import {
 	useMutation,
 	useQueryClient,
 } from "@tanstack/react-query";
+import { queryKeyFactory as flowsQueryKeyFactory } from "@/api/flows";
 import type { components } from "@/api/prefect";
 import { getQueryService } from "@/api/service";
 
@@ -12,10 +13,9 @@ export type DeploymentWithFlow = Deployment & {
 	flow?: components["schemas"]["Flow"];
 };
 export type DeploymentSchedule = components["schemas"]["DeploymentSchedule"];
-export type DeploymentsFilter =
-	components["schemas"]["Body_read_deployments_deployments_filter_post"];
+export type DeploymentsFilter = components["schemas"]["Body_read_deployments"];
 export type DeploymentsPaginationFilter =
-	components["schemas"]["Body_paginate_deployments_deployments_paginate_post"];
+	components["schemas"]["Body_paginate_deployments"];
 
 /**
  * Query key factory for deployments-related queries
@@ -88,14 +88,18 @@ export const buildPaginateDeploymentsQuery = (
 	queryOptions({
 		queryKey: queryKeyFactory["list-paginate"](filter),
 		queryFn: async () => {
-			const res = await getQueryService().POST("/deployments/paginate", {
-				body: filter,
-			});
+			const res = await (await getQueryService()).POST(
+				"/deployments/paginate",
+				{
+					body: filter,
+				},
+			);
 			if (!res.data) {
 				throw new Error("'data' expected");
 			}
 			return res.data;
 		},
+		refetchInterval: 30_000,
 		placeholderData: keepPreviousData,
 	});
 
@@ -120,18 +124,22 @@ export const buildFilterDeploymentsQuery = (
 		offset: 0,
 		sort: "CREATED_DESC",
 	},
-	{ enabled = true }: { enabled?: boolean } = {},
+	{
+		enabled = true,
+		refetchInterval = 30_000,
+	}: { enabled?: boolean; refetchInterval?: number } = {},
 ) =>
 	queryOptions({
 		queryKey: queryKeyFactory["list-filter"](filter),
 		queryFn: async () => {
-			const res = await getQueryService().POST("/deployments/filter", {
+			const res = await (await getQueryService()).POST("/deployments/filter", {
 				body: filter,
 			});
 			return res.data ?? [];
 		},
 		placeholderData: keepPreviousData,
 		enabled,
+		refetchInterval,
 	});
 
 /**
@@ -161,11 +169,12 @@ export const buildCountDeploymentsQuery = (
 	queryOptions({
 		queryKey: queryKeyFactory.count(filter),
 		queryFn: async () => {
-			const res = await getQueryService().POST("/deployments/count", {
+			const res = await (await getQueryService()).POST("/deployments/count", {
 				body: filter,
 			});
 			return res.data ?? 0;
 		},
+		refetchInterval: 30_000,
 		placeholderData: keepPreviousData,
 	});
 
@@ -185,7 +194,7 @@ export const buildDeploymentDetailsQuery = (id: string) =>
 	queryOptions({
 		queryKey: queryKeyFactory.detail(id),
 		queryFn: async () => {
-			const res = await getQueryService().GET("/deployments/{id}", {
+			const res = await (await getQueryService()).GET("/deployments/{id}", {
 				params: { path: { id } },
 			});
 			if (!res.data) {
@@ -193,6 +202,7 @@ export const buildDeploymentDetailsQuery = (id: string) =>
 			}
 			return res.data;
 		},
+		refetchInterval: 30_000,
 	});
 
 // ----------------------------
@@ -225,16 +235,23 @@ export const useCreateDeployment = () => {
 	const queryClient = useQueryClient();
 	const { mutate: createDeployment, ...rest } = useMutation({
 		mutationFn: async (body: components["schemas"]["DeploymentCreate"]) => {
-			const res = await getQueryService().POST("/deployments/", { body });
+			const res = await (await getQueryService()).POST("/deployments/", {
+				body,
+			});
 			if (!res.data) {
 				throw new Error("'data' expected");
 			}
 			return res.data;
 		},
 		onSettled: async () => {
-			return await queryClient.invalidateQueries({
-				queryKey: queryKeyFactory.lists(),
-			});
+			return await Promise.all([
+				queryClient.invalidateQueries({
+					queryKey: queryKeyFactory.all(),
+				}),
+				queryClient.invalidateQueries({
+					queryKey: flowsQueryKeyFactory.deploymentsCounts(),
+				}),
+			]);
 		},
 	});
 	return { createDeployment, ...rest };
@@ -268,8 +285,8 @@ type UseUpdateDeployment = {
 export const useUpdateDeployment = () => {
 	const queryClient = useQueryClient();
 	const { mutate: updateDeployment, ...rest } = useMutation({
-		mutationFn: ({ id, ...body }: UseUpdateDeployment) =>
-			getQueryService().PATCH("/deployments/{id}", {
+		mutationFn: async ({ id, ...body }: UseUpdateDeployment) =>
+			(await getQueryService()).PATCH("/deployments/{id}", {
 				body,
 				params: { path: { id } },
 			}),
@@ -308,14 +325,19 @@ export const useDeleteDeployment = () => {
 	const queryClient = useQueryClient();
 
 	const { mutate: deleteDeployment, ...rest } = useMutation({
-		mutationFn: (id: string) =>
-			getQueryService().DELETE("/deployments/{id}", {
+		mutationFn: async (id: string) =>
+			(await getQueryService()).DELETE("/deployments/{id}", {
 				params: { path: { id } },
 			}),
 		onSettled: async () => {
-			return await queryClient.invalidateQueries({
-				queryKey: queryKeyFactory.all(),
-			});
+			return await Promise.all([
+				queryClient.invalidateQueries({
+					queryKey: queryKeyFactory.all(),
+				}),
+				queryClient.invalidateQueries({
+					queryKey: flowsQueryKeyFactory.deploymentsCounts(),
+				}),
+			]);
 		},
 	});
 
@@ -351,8 +373,11 @@ export const useCreateDeploymentSchedule = () => {
 	const queryClient = useQueryClient();
 
 	const { mutate: createDeploymentSchedule, ...rest } = useMutation({
-		mutationFn: ({ deployment_id, ...schedule }: UseCreateDeploymentSchedule) =>
-			getQueryService().POST("/deployments/{id}/schedules", {
+		mutationFn: async ({
+			deployment_id,
+			...schedule
+		}: UseCreateDeploymentSchedule) =>
+			(await getQueryService()).POST("/deployments/{id}/schedules", {
 				body: [schedule],
 				params: { path: { id: deployment_id } },
 			}),
@@ -395,15 +420,18 @@ export const useUpdateDeploymentSchedule = () => {
 	const queryClient = useQueryClient();
 
 	const { mutate: updateDeploymentSchedule, ...rest } = useMutation({
-		mutationFn: ({
+		mutationFn: async ({
 			deployment_id,
 			schedule_id,
 			...body
 		}: UpdateDeploymentSchedule) =>
-			getQueryService().PATCH("/deployments/{id}/schedules/{schedule_id}", {
-				body,
-				params: { path: { schedule_id, id: deployment_id } },
-			}),
+			(await getQueryService()).PATCH(
+				"/deployments/{id}/schedules/{schedule_id}",
+				{
+					body,
+					params: { path: { schedule_id, id: deployment_id } },
+				},
+			),
 		onSettled: () =>
 			queryClient.invalidateQueries({ queryKey: queryKeyFactory.all() }),
 	});
@@ -440,10 +468,16 @@ export const useDeleteDeploymentSchedule = () => {
 	const queryClient = useQueryClient();
 
 	const { mutate: deleteDeploymentSchedule, ...rest } = useMutation({
-		mutationFn: ({ deployment_id, schedule_id }: DeleteDeploymentSchedule) =>
-			getQueryService().DELETE("/deployments/{id}/schedules/{schedule_id}", {
-				params: { path: { schedule_id, id: deployment_id } },
-			}),
+		mutationFn: async ({
+			deployment_id,
+			schedule_id,
+		}: DeleteDeploymentSchedule) =>
+			(await getQueryService()).DELETE(
+				"/deployments/{id}/schedules/{schedule_id}",
+				{
+					params: { path: { schedule_id, id: deployment_id } },
+				},
+			),
 		onSettled: () =>
 			queryClient.invalidateQueries({ queryKey: queryKeyFactory.all() }),
 	});

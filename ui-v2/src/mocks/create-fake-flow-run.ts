@@ -17,13 +17,14 @@ import { createFakeFlow } from "./create-fake-flow";
 import { createFakeState } from "./create-fake-state";
 
 export const createFakeFlowRun = (overrides?: Partial<FlowRun>): FlowRun => {
-	const state = createFakeState();
+	const state = overrides?.state ?? createFakeState();
 
 	return {
 		id: randUuid(),
 		created: randPastDate().toISOString(),
 		updated: randPastDate().toISOString(),
-		name: `${randProductAdjective()}-${randAnimal()}`,
+		// Some falso animal names include trailing whitespace, which breaks text matchers
+		name: `${randProductAdjective()}-${randAnimal()}`.trim(),
 		flow_id: randUuid(),
 		state_id: randUuid(),
 		deployment_id: null,

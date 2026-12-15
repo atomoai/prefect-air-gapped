@@ -19,7 +19,11 @@ from prefect.server.database import (
     provide_database_interface,
 )
 from prefect.server.database.configurations import ENGINES, TRACKER
-from prefect.server.models.block_registration import run_block_auto_registration
+from prefect.server.models.block_registration import (
+    register_block_schema,
+    register_block_type,
+    run_block_auto_registration,
+)
 from prefect.server.models.concurrency_limits_v2 import create_concurrency_limit
 from prefect.server.orchestration.rules import (
     FlowOrchestrationContext,
@@ -96,7 +100,7 @@ async def clear_db(db, request):
     connection errors.
     """
 
-    if "clear_db" in request.keywords:
+    if "clear_db" in request.keywords and not request.config.getoption("--no-clear-db"):
         max_retries = 3
         retry_delay = 1
 
@@ -414,10 +418,30 @@ async def task_run_states(session, task_run, task_run_state):
 
 
 @pytest.fixture
-async def storage_document_id(prefect_client, tmpdir):
-    return await LocalFileSystem(basepath=str(tmpdir)).save(
-        name=f"local-test-{uuid.uuid4()}", client=prefect_client
+async def storage_document_id(session: AsyncSession, tmpdir):
+    # Created directly against the session so that the block document and the
+    # deployments that reference it are written by the same connection; saving
+    # through the API instead makes the write race with the database clearing
+    # and locking that happens in other test processes.
+    block = LocalFileSystem(basepath=str(tmpdir))
+    block_type_id = await register_block_type(
+        session=session, block_type=block._to_block_type()
     )
+    block_schema_id = await register_block_schema(
+        session=session,
+        block_schema=block._to_block_schema(block_type_id=block_type_id),
+    )
+    block_document = await models.block_documents.create_block_document(
+        session=session,
+        block_document=schemas.actions.BlockDocumentCreate(
+            name=f"local-test-{uuid.uuid4()}",
+            data=block.model_dump(mode="json"),
+            block_type_id=block_type_id,
+            block_schema_id=block_schema_id,
+        ),
+    )
+    await session.commit()
+    return block_document.id
 
 
 @pytest.fixture
@@ -859,6 +883,7 @@ async def block_type_x(session):
     block_type = await models.block_types.create_block_type(
         session=session,
         block_type=schemas.actions.BlockTypeCreate(name="x", slug="x-fixture"),
+        override=True,
     )
     await session.commit()
     return block_type
@@ -867,7 +892,9 @@ async def block_type_x(session):
 @pytest.fixture
 async def block_type_y(session):
     block_type = await models.block_types.create_block_type(
-        session=session, block_type=schemas.actions.BlockTypeCreate(name="y", slug="y")
+        session=session,
+        block_type=schemas.actions.BlockTypeCreate(name="y", slug="y"),
+        override=True,
     )
     await session.commit()
     return block_type
@@ -876,7 +903,9 @@ async def block_type_y(session):
 @pytest.fixture
 async def block_type_z(session):
     block_type = await models.block_types.create_block_type(
-        session=session, block_type=schemas.actions.BlockTypeCreate(name="z", slug="z")
+        session=session,
+        block_type=schemas.actions.BlockTypeCreate(name="z", slug="z"),
+        override=True,
     )
     await session.commit()
     return block_type
@@ -944,7 +973,7 @@ async def block_document(session, block_schema, block_type_x):
         session=session,
         block_document=schemas.actions.BlockDocumentCreate(
             block_schema_id=block_schema.id,
-            name="block-1",
+            name=f"block-{uuid.uuid4().hex[:8]}",
             block_type_id=block_type_x.id,
             data=dict(foo="bar"),
         ),
@@ -1258,7 +1287,7 @@ async def concurrency_limit_v2(session: AsyncSession) -> ConcurrencyLimitV2:
     concurrency_limit = await create_concurrency_limit(
         session=session,
         concurrency_limit=ConcurrencyLimitV2(
-            name="my-limit",
+            name=f"my-limit-{uuid.uuid4()}",
             limit=42,
         ),
     )

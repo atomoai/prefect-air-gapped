@@ -2,18 +2,20 @@ import asyncio
 import datetime
 import uuid
 from typing import Dict, List, Tuple, Union
+from unittest import mock
 from unittest.mock import AsyncMock, MagicMock, Mock
 
 import dateutil.parser
 import prefect_azure.container_instance
 import pytest
 from anyio.abc import TaskStatus
-from azure.core.exceptions import HttpResponseError
+from azure.core.exceptions import HttpResponseError, ResourceNotFoundError
 from azure.identity import ClientSecretCredential
 from azure.mgmt.resource import ResourceManagementClient
 from prefect_azure import AzureContainerInstanceCredentials
 from prefect_azure.container_instance import ACRManagedIdentity
 from prefect_azure.workers.container_instance import (
+    CONTAINER_GROUP_GET_MAX_RETRIES,
     ENV_SECRETS,
     AzureContainerJobConfiguration,
     AzureContainerVariables,  # noqa
@@ -27,6 +29,7 @@ from prefect_docker.credentials import DockerRegistryCredentials
 from pydantic import SecretStr
 
 from prefect.client.schemas import FlowRun
+from prefect.exceptions import InfrastructureNotFound
 from prefect.server.schemas.core import Flow
 from prefect.settings import get_current_settings
 from prefect.utilities.dockerutils import get_prefect_image_name
@@ -193,7 +196,7 @@ def job_configuration(aci_credentials, worker_flow_run):
 async def raw_job_configuration(aci_credentials, worker_flow_run):
     """
     Returns a basic job configuration suitable for use in a variety of tests.
-    ``prepare_for_flow_run`` has not called on the returned configuration, so you
+    `prepare_for_flow_run` has not called on the returned configuration, so you
     will need to call it yourself before using the job configuration.
     """
     return await create_job_configuration(
@@ -209,8 +212,8 @@ def mock_aci_client(monkeypatch, mock_resource_client):
     container_groups = Mock(name="container_group")
     creation_status_poller = Mock(name="created container groups")
     creation_status_poller_result = Mock(name="created container groups result")
-    container_groups.begin_create_or_update.side_effect = (
-        lambda *args: creation_status_poller
+    container_groups.begin_create_or_update.side_effect = lambda *args: (
+        creation_status_poller
     )
     creation_status_poller.result.side_effect = lambda: creation_status_poller_result
     creation_status_poller_result.provisioning_state = (
@@ -326,6 +329,9 @@ async def test_worker_container_client_creation(
     # test the call to the client constructors to ensure the block is calling them
     # with the correct information.
     mock_container_client_constructor = Mock()
+    mock_container_client_constructor.return_value.container_groups.get.side_effect = (
+        ResourceNotFoundError(message="not found")
+    )
     monkeypatch.setattr(
         prefect_azure.credentials,
         "ContainerInstanceManagementClient",
@@ -381,6 +387,9 @@ async def test_worker_credentials_are_used(
     )
     monkeypatch.setattr(
         prefect_azure.credentials, "ClientSecretCredential", mock_credential
+    )
+    mock_aci_client.container_groups.get.side_effect = ResourceNotFoundError(
+        message="not found"
     )
 
     async with AzureContainerWorker(work_pool_name="test_pool") as aci_worker:
@@ -464,6 +473,9 @@ async def test_worker_uses_entrypoint_correctly_in_template(
 ):
     mock_deployment_call = Mock()
     mock_resource_client.deployments.begin_create_or_update = mock_deployment_call
+    mock_aci_client.container_groups.get.side_effect = ResourceNotFoundError(
+        message="not found"
+    )
 
     job_overrides = {
         "entrypoint": entrypoint,
@@ -496,14 +508,16 @@ async def test_delete_after_group_creation_failure(
     mock_prefect_client,
 ):
     # if provisioning failed, the container group should be deleted
-    mock_container_group = Mock()
-    mock_container_group.provisioning_state.return_value = (
-        ContainerGroupProvisioningState.FAILED
+    failed_container_group = create_mock_container_group(
+        state="Waiting", exit_code=None
     )
+    failed_container_group.provisioning_state = ContainerGroupProvisioningState.FAILED
 
     async with AzureContainerWorker(work_pool_name="test_pool") as aci_worker:
         monkeypatch.setattr(
-            aci_worker, "_wait_for_task_container_start", mock_container_group
+            aci_worker,
+            "_wait_for_task_container_start",
+            Mock(return_value=failed_container_group),
         )
 
         # We expect the worker to raise an exception when creating the container group
@@ -647,6 +661,13 @@ async def test_provisioning_timeout_throws_exception(
     mock_resource_client.deployments.begin_create_or_update.side_effect = (
         lambda *args, **kwargs: mock_poller
     )
+    # the container group exists but its container never leaves `Waiting`
+    waiting_container_group = create_mock_container_group(
+        state="Waiting", exit_code=None
+    )
+    waiting_container_group.provisioning_state = "Creating"
+    mock_aci_client.container_groups.get.side_effect = None
+    mock_aci_client.container_groups.get.return_value = waiting_container_group
 
     # avoid delaying test runs
     job_configuration.task_watch_poll_interval = 0.09
@@ -657,6 +678,171 @@ async def test_provisioning_timeout_throws_exception(
         # provisioning times out
         with pytest.raises(RuntimeError, match="Timed out after"):
             await aci_worker.run(worker_flow_run, job_configuration)
+
+    mock_aci_client.container_groups.begin_delete.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "provisioning_state, container_state",
+    [
+        # the container is running while the ARM deployment is still in progress
+        ("Creating", "Running"),
+        # the container group has been provisioned before the ARM deployment
+        # reports success
+        (ContainerGroupProvisioningState.SUCCEEDED, "Waiting"),
+    ],
+)
+async def test_container_start_detected_before_deployment_completes(
+    mock_prefect_client,
+    worker_flow_run,
+    job_configuration,
+    mock_aci_client,
+    mock_resource_client,
+    completed_worker_container_group,
+    provisioning_state,
+    container_state,
+):
+    # the ARM deployment never completes, so the worker must detect the start
+    # by reading the container group directly
+    mock_poller = Mock()
+    mock_poller.done.return_value = False
+    mock_resource_client.deployments.begin_create_or_update.side_effect = (
+        lambda *args, **kwargs: mock_poller
+    )
+
+    started_container_group = create_mock_container_group(
+        state=container_state, exit_code=None
+    )
+    started_container_group.provisioning_state = provisioning_state
+    mock_aci_client.container_groups.get.side_effect = [
+        ResourceNotFoundError(message="not created yet"),
+        started_container_group,
+        completed_worker_container_group,
+    ]
+
+    job_configuration.task_watch_poll_interval = 0.01
+    job_configuration.task_start_timeout_seconds = 60
+
+    task_status = Mock(spec=TaskStatus)
+    async with AzureContainerWorker(work_pool_name="test_pool") as aci_worker:
+        result = await aci_worker.run(
+            worker_flow_run, job_configuration, task_status=task_status
+        )
+
+    task_status.started.assert_called_once()
+    assert result.status_code == 0
+    mock_poller.result.assert_not_called()
+    assert mock_aci_client.container_groups.get.call_count == 3
+
+
+async def test_running_container_not_deleted_when_deployment_fails(
+    mock_prefect_client,
+    worker_flow_run,
+    job_configuration,
+    mock_aci_client,
+    mock_resource_client,
+    running_worker_container_group,
+    completed_worker_container_group,
+):
+    # the ARM deployment reports failure (e.g. another resource in a custom
+    # template failed), but the task container is already running
+    mock_poller = Mock()
+    mock_poller.done.return_value = True
+    mock_poller.result.return_value.properties.provisioning_state = (
+        ContainerGroupProvisioningState.FAILED
+    )
+    mock_resource_client.deployments.begin_create_or_update.side_effect = (
+        lambda *args, **kwargs: mock_poller
+    )
+    running_worker_container_group.provisioning_state = "Creating"
+    mock_aci_client.container_groups.get.side_effect = [
+        running_worker_container_group,
+        completed_worker_container_group,
+    ]
+
+    async with AzureContainerWorker(work_pool_name="test_pool") as aci_worker:
+        result = await aci_worker.run(worker_flow_run, job_configuration)
+
+    assert result.status_code == 0
+    mock_poller.result.assert_not_called()
+
+
+async def test_container_start_wait_tolerates_status_read_errors(
+    mock_prefect_client,
+    worker_flow_run,
+    job_configuration,
+    mock_aci_client,
+    mock_resource_client,
+    running_worker_container_group,
+    completed_worker_container_group,
+):
+    mock_poller = Mock()
+    mock_poller.done.return_value = False
+    mock_resource_client.deployments.begin_create_or_update.side_effect = (
+        lambda *args, **kwargs: mock_poller
+    )
+    mock_aci_client.container_groups.get.side_effect = [
+        HttpResponseError(message="forbidden", response=Mock(status_code=403)),
+        running_worker_container_group,
+        completed_worker_container_group,
+    ]
+
+    job_configuration.task_watch_poll_interval = 0.01
+    job_configuration.task_start_timeout_seconds = 60
+
+    async with AzureContainerWorker(work_pool_name="test_pool") as aci_worker:
+        result = await aci_worker.run(worker_flow_run, job_configuration)
+
+    assert result.status_code == 0
+
+
+async def test_deployment_polling_interval_matches_task_watch_poll_interval(
+    mock_prefect_client,
+    worker_flow_run,
+    job_configuration,
+    mock_aci_client,
+    mock_resource_client,
+    completed_worker_container_group,
+    monkeypatch,
+):
+    job_configuration.task_watch_poll_interval = 0.5
+
+    async with AzureContainerWorker(work_pool_name="test_pool") as aci_worker:
+        monkeypatch.setattr(
+            aci_worker,
+            "_wait_for_task_container_start",
+            Mock(return_value=completed_worker_container_group),
+        )
+        await aci_worker.run(worker_flow_run, job_configuration)
+
+    call_kwargs = mock_resource_client.deployments.begin_create_or_update.call_args
+    assert call_kwargs.kwargs["polling_interval"] == 0.5
+
+
+@pytest.mark.parametrize(
+    "provisioning_state, container_state, expected",
+    [
+        (ContainerGroupProvisioningState.SUCCEEDED, "Running", True),
+        (ContainerGroupProvisioningState.SUCCEEDED, "Waiting", True),
+        ("Creating", "Running", True),
+        ("Creating", "Terminated", True),
+        ("Creating", "Waiting", False),
+        (ContainerGroupProvisioningState.FAILED, "Waiting", False),
+    ],
+)
+def test_provisioning_succeeded(provisioning_state, container_state, expected):
+    container_group = create_mock_container_group(state=container_state, exit_code=None)
+    container_group.provisioning_state = provisioning_state
+
+    assert AzureContainerWorker._provisioning_succeeded(container_group) is expected
+
+
+def test_provisioning_succeeded_without_instance_view():
+    container_group = create_mock_container_group(state="Waiting", exit_code=None)
+    container_group.provisioning_state = "Creating"
+    container_group.containers[0].instance_view = None
+
+    assert AzureContainerWorker._provisioning_succeeded(container_group) is False
 
 
 async def test_watch_for_container_termination(
@@ -976,6 +1162,9 @@ async def test_provisioning_container_group(
     mock_deployments.begin_create_or_update = mock_provisioning_call
 
     monkeypatch.setattr(mock_resource_client, "deployments", mock_deployments)
+    mock_aci_client.container_groups.get.side_effect = ResourceNotFoundError(
+        message="not found"
+    )
 
     async with AzureContainerWorker(work_pool_name="test_pool") as aci_worker:
         # We want to ensure that the provisioning call is made; we don't care about
@@ -1246,3 +1435,285 @@ def test_stream_output_handles_timezone_naive_timestamps(aci_worker):
         2022, 10, 3, 20, 41, 7, 311952, tzinfo=datetime.timezone.utc
     )
     assert result_time == expected_time
+
+
+async def test_kill_infrastructure_deletes_container_group_by_default(
+    aci_credentials, worker_flow_run
+):
+    """Test that kill_infrastructure deletes the container group when keep_container_group is False (default)."""
+    job_configuration = await create_job_configuration(aci_credentials, worker_flow_run)
+    # Ensure keep_container_group is False (the default)
+    job_configuration.keep_container_group = False
+
+    mock_aci_client = MagicMock()
+    mock_deletion_poller = MagicMock()
+    mock_deletion_poller.done.return_value = True
+    mock_aci_client.container_groups.begin_delete = MagicMock(
+        return_value=mock_deletion_poller
+    )
+
+    with mock.patch.object(
+        aci_credentials,
+        "get_container_client",
+        return_value=mock_aci_client,
+    ):
+        async with AzureContainerWorker(work_pool_name="test_pool") as worker:
+            await worker.kill_infrastructure(
+                infrastructure_pid="flow-run-id:test-container-group",
+                configuration=job_configuration,
+                grace_seconds=30,
+            )
+
+    mock_aci_client.container_groups.begin_delete.assert_called_once_with(
+        resource_group_name=job_configuration.resource_group_name,
+        container_group_name="test-container-group",
+    )
+    # Ensure stop was NOT called
+    mock_aci_client.container_groups.stop.assert_not_called()
+
+
+async def test_kill_infrastructure_stops_container_group_when_keep_container_group_true(
+    aci_credentials, worker_flow_run
+):
+    """Test that kill_infrastructure stops (but doesn't delete) the container group when keep_container_group is True."""
+    job_configuration = await create_job_configuration(aci_credentials, worker_flow_run)
+    job_configuration.keep_container_group = True
+
+    mock_aci_client = MagicMock()
+    mock_aci_client.container_groups.stop = MagicMock()
+
+    with mock.patch.object(
+        aci_credentials,
+        "get_container_client",
+        return_value=mock_aci_client,
+    ):
+        async with AzureContainerWorker(work_pool_name="test_pool") as worker:
+            await worker.kill_infrastructure(
+                infrastructure_pid="flow-run-id:test-container-group",
+                configuration=job_configuration,
+                grace_seconds=30,
+            )
+
+    mock_aci_client.container_groups.stop.assert_called_once_with(
+        resource_group_name=job_configuration.resource_group_name,
+        container_group_name="test-container-group",
+    )
+    # Ensure begin_delete was NOT called
+    mock_aci_client.container_groups.begin_delete.assert_not_called()
+
+
+async def test_kill_infrastructure_raises_not_found_on_stop(
+    aci_credentials, worker_flow_run
+):
+    """Test that kill_infrastructure raises InfrastructureNotFound when stop fails with ResourceNotFoundError."""
+    job_configuration = await create_job_configuration(aci_credentials, worker_flow_run)
+    job_configuration.keep_container_group = True
+
+    mock_aci_client = MagicMock()
+    mock_aci_client.container_groups.stop = MagicMock(
+        side_effect=ResourceNotFoundError("Container group not found")
+    )
+
+    with mock.patch.object(
+        aci_credentials,
+        "get_container_client",
+        return_value=mock_aci_client,
+    ):
+        async with AzureContainerWorker(work_pool_name="test_pool") as worker:
+            with pytest.raises(InfrastructureNotFound):
+                await worker.kill_infrastructure(
+                    infrastructure_pid="flow-run-id:nonexistent-container",
+                    configuration=job_configuration,
+                    grace_seconds=30,
+                )
+
+
+async def test_kill_infrastructure_raises_not_found_on_delete(
+    aci_credentials, worker_flow_run
+):
+    """Test that kill_infrastructure raises InfrastructureNotFound when delete fails with ResourceNotFoundError."""
+    job_configuration = await create_job_configuration(aci_credentials, worker_flow_run)
+    job_configuration.keep_container_group = False
+
+    mock_aci_client = MagicMock()
+    mock_aci_client.container_groups.begin_delete = MagicMock(
+        side_effect=ResourceNotFoundError("Container group not found")
+    )
+
+    with mock.patch.object(
+        aci_credentials,
+        "get_container_client",
+        return_value=mock_aci_client,
+    ):
+        async with AzureContainerWorker(work_pool_name="test_pool") as worker:
+            with pytest.raises(InfrastructureNotFound):
+                await worker.kill_infrastructure(
+                    infrastructure_pid="flow-run-id:nonexistent-container",
+                    configuration=job_configuration,
+                    grace_seconds=30,
+                )
+
+
+async def test_kill_infrastructure_invalid_pid_format(aci_credentials, worker_flow_run):
+    """Test that kill_infrastructure raises ValueError for invalid pid format."""
+    job_configuration = await create_job_configuration(aci_credentials, worker_flow_run)
+
+    async with AzureContainerWorker(work_pool_name="test_pool") as worker:
+        with pytest.raises(ValueError, match="Invalid infrastructure_pid format"):
+            await worker.kill_infrastructure(
+                infrastructure_pid="invalid-format-no-colon-separator",
+                configuration=job_configuration,
+                grace_seconds=30,
+            )
+
+
+class TestGetContainerGroupRetries:
+    """Tests for transient HTTP error retry logic in _get_container_group."""
+
+    def _make_http_error(self, status_code: int) -> HttpResponseError:
+        mock_response = Mock()
+        mock_response.status_code = status_code
+        return HttpResponseError(response=mock_response)
+
+    def test_retries_on_transient_503_then_succeeds(self):
+        mock_client = MagicMock()
+        expected_group = Mock(name="container_group")
+        mock_client.container_groups.get.side_effect = [
+            self._make_http_error(503),
+            self._make_http_error(503),
+            expected_group,
+        ]
+
+        with mock.patch(
+            "prefect_azure.workers.container_instance.time.sleep"
+        ) as mock_sleep:
+            result = AzureContainerWorker._get_container_group(mock_client, "rg", "cg")
+
+        assert result is expected_group
+        assert mock_client.container_groups.get.call_count == 3
+        assert mock_sleep.call_count == 2
+
+    def test_raises_after_all_retries_exhausted(self):
+        mock_client = MagicMock()
+        errors = [
+            self._make_http_error(503)
+            for _ in range(CONTAINER_GROUP_GET_MAX_RETRIES + 1)
+        ]
+        mock_client.container_groups.get.side_effect = errors
+
+        with mock.patch("prefect_azure.workers.container_instance.time.sleep"):
+            with pytest.raises(HttpResponseError):
+                AzureContainerWorker._get_container_group(mock_client, "rg", "cg")
+
+        assert mock_client.container_groups.get.call_count == (
+            CONTAINER_GROUP_GET_MAX_RETRIES + 1
+        )
+
+    def test_does_not_retry_on_client_error(self):
+        mock_client = MagicMock()
+        mock_client.container_groups.get.side_effect = self._make_http_error(404)
+
+        with mock.patch(
+            "prefect_azure.workers.container_instance.time.sleep"
+        ) as mock_sleep:
+            with pytest.raises(HttpResponseError):
+                AzureContainerWorker._get_container_group(mock_client, "rg", "cg")
+
+        assert mock_client.container_groups.get.call_count == 1
+        mock_sleep.assert_not_called()
+
+    def test_uses_exponential_backoff(self):
+        mock_client = MagicMock()
+        errors = [
+            self._make_http_error(500) for _ in range(CONTAINER_GROUP_GET_MAX_RETRIES)
+        ]
+        expected_group = Mock(name="container_group")
+        mock_client.container_groups.get.side_effect = [*errors, expected_group]
+
+        with mock.patch(
+            "prefect_azure.workers.container_instance.time.sleep"
+        ) as mock_sleep:
+            result = AzureContainerWorker._get_container_group(mock_client, "rg", "cg")
+
+        assert result is expected_group
+        delays = [call.args[0] for call in mock_sleep.call_args_list]
+        # Expect exponential backoff: 1.0, 2.0, 4.0
+        assert delays == [1.0, 2.0, 4.0]
+
+    def test_retries_on_502_gateway_error(self):
+        mock_client = MagicMock()
+        expected_group = Mock(name="container_group")
+        mock_client.container_groups.get.side_effect = [
+            self._make_http_error(502),
+            expected_group,
+        ]
+
+        with mock.patch("prefect_azure.workers.container_instance.time.sleep"):
+            result = AzureContainerWorker._get_container_group(mock_client, "rg", "cg")
+
+        assert result is expected_group
+        assert mock_client.container_groups.get.call_count == 2
+
+    def test_does_not_retry_http_error_without_status_code(self):
+        mock_client = MagicMock()
+        mock_client.container_groups.get.side_effect = HttpResponseError(
+            message="Unknown error"
+        )
+
+        with mock.patch(
+            "prefect_azure.workers.container_instance.time.sleep"
+        ) as mock_sleep:
+            with pytest.raises(HttpResponseError):
+                AzureContainerWorker._get_container_group(mock_client, "rg", "cg")
+
+        assert mock_client.container_groups.get.call_count == 1
+        mock_sleep.assert_not_called()
+
+
+async def test_watch_task_retries_transient_errors(
+    mock_prefect_client,
+    worker_flow_run,
+    job_configuration,
+    mock_aci_client,
+    running_worker_container_group,
+    completed_worker_container_group,
+    monkeypatch,
+):
+    """
+    Test that _watch_task_and_get_exit_code completes successfully when
+    _get_container_group encounters transient 503 errors mid-polling.
+    """
+    mock_response = Mock()
+    mock_response.status_code = 503
+    transient_error = HttpResponseError(response=mock_response)
+
+    call_count = 0
+
+    def get_container_group(**kwargs):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            raise transient_error
+        elif call_count < 4:
+            return running_worker_container_group
+        else:
+            return completed_worker_container_group
+
+    mock_aci_client.container_groups.get.side_effect = get_container_group
+
+    async with AzureContainerWorker(work_pool_name="test_pool") as aci_worker:
+        monkeypatch.setattr(
+            aci_worker, "_provisioning_succeeded", Mock(return_value=True)
+        )
+        monkeypatch.setattr(
+            aci_worker,
+            "_wait_for_task_container_start",
+            Mock(return_value=running_worker_container_group),
+        )
+
+        job_configuration.task_watch_poll_interval = 0.02
+
+        result = await aci_worker.run(worker_flow_run, job_configuration)
+
+    assert isinstance(result, AzureContainerWorkerResult)
+    assert result.status_code == 0

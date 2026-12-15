@@ -22,7 +22,6 @@ from rich.prompt import Confirm
 from rich.syntax import Syntax
 
 from prefect._internal.installation import ainstall_packages
-from prefect.cli._prompts import prompt
 from prefect.client.schemas.actions import BlockDocumentCreate
 from prefect.client.utilities import inject_client
 from prefect.exceptions import ObjectNotFound
@@ -849,7 +848,7 @@ class ContainerRepositoryResource:
         self._repository_name = repository_name
         self._requires_provisioning = None
         self._work_pool_name = work_pool_name
-        self._next_steps: list[str | Panel] = []
+        self._next_steps: list[str | Syntax] = []
 
     async def get_task_count(self) -> int:
         """
@@ -956,40 +955,37 @@ class ContainerRepositoryResource:
                     To build and push a Docker image to your newly created repository, use [blue]{self._repository_name!r}[/] as your image name:
                     """
                 ),
-                Panel(
-                    Syntax(
-                        dedent(
-                            f"""\
-                                from prefect import flow
-                                from prefect.docker import DockerImage
+                Syntax(
+                    dedent(
+                        f"""\
+                            # example_deploy_script.py
+                            from prefect import flow
+                            from prefect.docker import DockerImage
 
 
-                                @flow(log_prints=True)
-                                def my_flow(name: str = "world"):
-                                    print(f"Hello {{name}}! I'm a flow running on ECS!")
+                            @flow(log_prints=True)
+                            def my_flow(name: str = "world"):
+                                print(f"Hello {{name}}! I'm a flow running on ECS!")
 
 
-                                if __name__ == "__main__":
-                                    my_flow.deploy(
-                                        name="my-deployment",
-                                        work_pool_name="{self._work_pool_name}",
-                                        image=DockerImage(
-                                            name="{self._repository_name}:latest",
-                                            platform="linux/amd64",
-                                        )
-                                    )"""
-                        ),
-                        "python",
-                        background_color="default",
+                            if __name__ == "__main__":
+                                my_flow.deploy(
+                                    name="my-deployment",
+                                    work_pool_name="{self._work_pool_name}",
+                                    image=DockerImage(
+                                        name="{self._repository_name}:latest",
+                                        platform="linux/amd64",
+                                    )
+                                )"""
                     ),
-                    title="example_deploy_script.py",
-                    expand=False,
+                    "python",
+                    background_color="default",
                 ),
             ]
         )
 
     @property
-    def next_steps(self) -> list[str | Panel]:
+    def next_steps(self) -> list[str | Syntax]:
         return self._next_steps
 
 
@@ -1009,7 +1005,25 @@ class ExecutionRoleResource:
                 ],
             }
         )
-        self._requires_provisioning = None
+        # `AmazonECSTaskExecutionRolePolicy` allows creating log streams and
+        # putting log events, but not creating the log group that the ECS worker
+        # asks for with `awslogs-create-group` when CloudWatch logs are enabled.
+        self._logs_policy_name = "PrefectEcsTaskExecutionRoleLogsPolicy"
+        self._logs_policy_document = json.dumps(
+            {
+                "Version": "2012-10-17",
+                "Statement": [
+                    {
+                        "Sid": "AllowCreateLogGroup",
+                        "Effect": "Allow",
+                        "Action": "logs:CreateLogGroup",
+                        "Resource": "*",
+                    }
+                ],
+            }
+        )
+        self._requires_role_provisioning = None
+        self._requires_logs_policy_provisioning = None
 
     async def get_task_count(self) -> int:
         """
@@ -1018,7 +1032,46 @@ class ExecutionRoleResource:
         Returns:
             int: The number of tasks to be provisioned.
         """
-        return 1 if await self.requires_provisioning() else 0
+        role_count = 1 if await self._role_requires_provisioning() else 0
+        logs_policy_count = 1 if await self._logs_policy_requires_provisioning() else 0
+        return role_count + logs_policy_count
+
+    async def _role_requires_provisioning(self) -> bool:
+        if self._requires_role_provisioning is None:
+            try:
+                await anyio.to_thread.run_sync(
+                    partial(
+                        self._iam_client.get_role, RoleName=self._execution_role_name
+                    )
+                )
+                self._requires_role_provisioning = False
+            except self._iam_client.exceptions.NoSuchEntityException:
+                self._requires_role_provisioning = True
+
+        return self._requires_role_provisioning
+
+    async def _logs_policy_requires_provisioning(self) -> bool:
+        """
+        Checked separately from role creation so that roles provisioned before
+        the logs policy existed get it when provisioning is run again.
+        """
+        if self._requires_logs_policy_provisioning is None:
+            if await self._role_requires_provisioning():
+                self._requires_logs_policy_provisioning = True
+            else:
+                try:
+                    await anyio.to_thread.run_sync(
+                        partial(
+                            self._iam_client.get_role_policy,
+                            RoleName=self._execution_role_name,
+                            PolicyName=self._logs_policy_name,
+                        )
+                    )
+                    self._requires_logs_policy_provisioning = False
+                except self._iam_client.exceptions.NoSuchEntityException:
+                    self._requires_logs_policy_provisioning = True
+
+        return self._requires_logs_policy_provisioning
 
     async def requires_provisioning(self) -> bool:
         """
@@ -1027,18 +1080,10 @@ class ExecutionRoleResource:
         Returns:
             bool: True if provisioning is required, False otherwise.
         """
-        if self._requires_provisioning is None:
-            try:
-                await anyio.to_thread.run_sync(
-                    partial(
-                        self._iam_client.get_role, RoleName=self._execution_role_name
-                    )
-                )
-                self._requires_provisioning = False
-            except self._iam_client.exceptions.NoSuchEntityException:
-                self._requires_provisioning = True
-
-        return self._requires_provisioning
+        return (
+            await self._role_requires_provisioning()
+            or await self._logs_policy_requires_provisioning()
+        )
 
     async def get_planned_actions(self) -> List[str]:
         """
@@ -1048,12 +1093,18 @@ class ExecutionRoleResource:
             Optional[str]: A description of the planned actions for provisioning the resource,
                 or None if provisioning is not required.
         """
-        if await self.requires_provisioning():
-            return [
+        actions: list[str] = []
+        if await self._role_requires_provisioning():
+            actions.append(
                 "Creating an IAM role assigned to ECS tasks:"
                 f" [blue]{self._execution_role_name}[/]"
-            ]
-        return []
+            )
+        if await self._logs_policy_requires_provisioning():
+            actions.append(
+                "Allowing the ECS task execution role to create CloudWatch log"
+                f" groups: [blue]{self._logs_policy_name}[/]"
+            )
+        return actions
 
     async def provision(
         self,
@@ -1068,8 +1119,8 @@ class ExecutionRoleResource:
                 infrastructure for.
             advance: A callback function to indicate progress.
         """
-        if await self.requires_provisioning():
-            console = current_console.get()
+        console = current_console.get()
+        if await self._role_requires_provisioning():
             console.print("Provisioning execution role")
             response = await anyio.to_thread.run_sync(
                 partial(
@@ -1091,6 +1142,18 @@ class ExecutionRoleResource:
             response = await anyio.to_thread.run_sync(
                 partial(self._iam_client.get_role, RoleName=self._execution_role_name)
             )
+
+        if await self._logs_policy_requires_provisioning():
+            console.print("Adding CloudWatch logs policy to execution role")
+            await anyio.to_thread.run_sync(
+                partial(
+                    self._iam_client.put_role_policy,
+                    RoleName=self._execution_role_name,
+                    PolicyName=self._logs_policy_name,
+                    PolicyDocument=self._logs_policy_document,
+                )
+            )
+            advance()
 
         base_job_template["variables"]["properties"]["execution_role_arn"][
             "default"
@@ -1179,6 +1242,8 @@ class ElasticContainerServicePushProvisioner:
         Returns:
             dict: An updated copy base job template.
         """
+        from prefect.cli._prompts import prompt
+
         if not self.is_boto3_installed():
             if self.console.is_interactive and Confirm.ask(
                 "boto3 is required to configure your AWS account. Would you like to"
@@ -1197,6 +1262,7 @@ class ElasticContainerServicePushProvisioner:
                 " infrastructure? This includes an IAM user, IAM policy, ECS cluster,"
                 " VPC, ECS security group, and ECR repository."
             ):
+                # AWS Resources
                 user_name = prompt(
                     "Enter a name for the IAM user (manages ECS tasks)",
                     default="prefect-ecs-user",
@@ -1211,13 +1277,6 @@ class ElasticContainerServicePushProvisioner:
                 cluster_name = prompt(
                     "Enter a name for the ECS cluster (hosts ECS tasks)",
                     default="prefect-ecs-cluster",
-                )
-                credentials_name = prompt(
-                    (
-                        "Enter a name for the AWS credentials block (stores AWS"
-                        " credentials for managing ECS tasks)"
-                    ),
-                    default=f"{work_pool_name}-aws-credentials",
                 )
                 vpc_name = prompt(
                     (
@@ -1241,19 +1300,31 @@ class ElasticContainerServicePushProvisioner:
                     default="prefect-flows",
                 )
 
+                # Prefect Resources
+                credentials_name = prompt(
+                    (
+                        "Enter a name for the Prefect AWS credentials block (stores"
+                        " AWS credentials in Prefect for managing ECS tasks)"
+                    ),
+                    default=f"{work_pool_name}-aws-credentials",
+                )
+
                 provision_preview = Panel(
                     dedent(
                         f"""\
                             Custom names for infrastructure resources for
                             [blue]{work_pool_name}[/]:
 
+                            [bold]AWS Resources:[/]
                             - IAM user: [blue]{user_name}[/]
                             - IAM policy: [blue]{policy_name}[/]
                             - ECS cluster: [blue]{cluster_name}[/]
-                            - AWS credentials block: [blue]{credentials_name}[/]
                             - VPC: [blue]{vpc_name}[/]
                             - ECS security group: [blue]{ecs_security_group_name}[/]
                             - ECR repository: [blue]{repository_name}[/]
+
+                            [bold]Prefect Resources:[/]
+                            - AWS credentials block: [blue]{credentials_name}[/]
                             """
                     ),
                     expand=False,
@@ -1319,7 +1390,7 @@ class ElasticContainerServicePushProvisioner:
                 # provision calls will be no-ops, but update the base job template
 
             base_job_template_copy = deepcopy(base_job_template)
-            next_steps: list[str | Panel] = []
+            next_steps: list[str | Syntax] = []
             with Progress(console=self._console, disable=num_tasks == 0) as progress:
                 task = progress.add_task(
                     "Provisioning Infrastructure",

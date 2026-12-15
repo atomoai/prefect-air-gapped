@@ -7,8 +7,6 @@ import uuid
 from pathlib import Path
 from typing import Any, BinaryIO, Dict, List, Optional, Tuple, Union, get_args
 
-import boto3
-from botocore.client import Config
 from botocore.paginate import PageIterator
 from botocore.response import StreamingBody
 from pydantic import Field, field_validator
@@ -29,52 +27,35 @@ def get_s3_client(
     credentials: Optional[dict[str, Any]] = None,
     client_parameters: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
-    if credentials is None:
-        credentials = {}
-    if client_parameters is None:
-        client_parameters = {}
+    """
+    Get a boto3 S3 client with the given credentials and client parameters.
 
-    # Get credentials from credentials (regardless if block or not)
-    aws_access_key_id = credentials.get(
-        "aws_access_key_id", credentials.get("minio_root_user", None)
-    )
-    aws_secret_access_key = credentials.get(
-        "aws_secret_access_key", credentials.get("minio_root_password", None)
-    )
-    aws_session_token = credentials.get("aws_session_token", None)
+    Args:
+        credentials: A dictionary of credentials to use for authentication with AWS.
+        client_parameters: A dictionary of parameters to use for the boto3 client
+            initialization.
 
-    # Get remaining session info from credentials, or client_parameters
-    profile_name = credentials.get(
-        "profile_name", client_parameters.get("profile_name", None)
+    Returns:
+        A boto3 S3 client.
+    """
+    credentials = dict(credentials or {})
+    client_parameters = client_parameters or {}
+
+    # Handle aliasing MinIO settings to AWS credentials
+    credentials.setdefault(
+        "aws_access_key_id", credentials.pop("minio_root_user", None)
     )
-    region_name = credentials.get(
-        "region_name", client_parameters.get("region_name", None)
+    credentials.setdefault(
+        "aws_secret_access_key", credentials.pop("minio_root_password", None)
     )
 
-    # Get additional info from client_parameters, otherwise credentials input (if block)
-    aws_client_parameters = credentials.get("aws_client_parameters", client_parameters)
-    api_version = aws_client_parameters.get("api_version", None)
-    endpoint_url = aws_client_parameters.get("endpoint_url", None)
-    use_ssl = aws_client_parameters.get("use_ssl", True)
-    verify = aws_client_parameters.get("verify", None)
-    config_params = aws_client_parameters.get("config", {})
-    config = Config(**config_params)
+    # Use the explicitly provided client parameters if not already defined in the credentials block
+    credentials.setdefault(
+        "aws_client_parameters",
+        client_parameters and AwsClientParameters.model_validate(client_parameters),
+    )
 
-    session = boto3.Session(
-        aws_access_key_id=aws_access_key_id,
-        aws_secret_access_key=aws_secret_access_key,
-        aws_session_token=aws_session_token,
-        profile_name=profile_name,
-        region_name=region_name,
-    )
-    return session.client(
-        "s3",
-        api_version=api_version,
-        endpoint_url=endpoint_url,
-        use_ssl=use_ssl,
-        verify=verify,
-        config=config,
-    )
+    return AwsCredentials.model_validate(credentials).get_s3_client()
 
 
 @task
@@ -837,9 +818,9 @@ class S3Bucket(WritableFileSystem, WritableDeploymentStorage, ObjectStorageBlock
             for reading and writing objects.
     """
 
-    _logo_url = "https://cdn.sanity.io/images/3ugk85nk/production/d74b16fe84ce626345adf235a47008fea2869a60-225x225.png"  # noqa
+    _logo_url = "https://raw.githubusercontent.com/PrefectHQ/prefect/420d0d6a78bb6df1fc18bcf188fdad43c1d22ea9/assets/block-logos/aws.png"  # noqa
     _block_type_name = "S3 Bucket"
-    _documentation_url = "https://docs.prefect.io/integrations/prefect-aws"  # noqa
+    _documentation_url = "https://www.prefect.io/docs/integrations/prefect-aws"  # noqa
 
     bucket_name: str = Field(default=..., description="Name of your bucket.")
 
@@ -917,14 +898,25 @@ class S3Bucket(WritableFileSystem, WritableDeploymentStorage, ObjectStorageBlock
                 bucket has a unique key (or key name).
 
         """
+        if not self.bucket_folder:
+            return path
+
+        if not self.bucket_folder.startswith("/"):
+            path = path.lstrip("/")
+
+        # Avoid double prefix when path already contains bucket_folder (e.g. when
+        # Prefect ResultStore pre-resolves paths for blocks without block_document_id).
+        # See https://github.com/PrefectHQ/prefect-aws/issues/141 and GCS equivalent.
+        bucket_folder = self.bucket_folder.rstrip("/")
+        if path and (path == bucket_folder or path.startswith(bucket_folder + "/")):
+            return path
+
         # If bucket_folder provided, it means we won't write to the root dir of
         # the bucket. So we need to add it on the front of the path.
         #
         # AWS object key naming guidelines require '/' for bucket folders.
         # Get POSIX path to prevent `pathlib` from inferring '\' on Windows OS
-        path = (
-            (Path(self.bucket_folder) / path).as_posix() if self.bucket_folder else path
-        )
+        path = (Path(self.bucket_folder) / path.lstrip("/")).as_posix()
 
         return path
 
@@ -1149,7 +1141,8 @@ class S3Bucket(WritableFileSystem, WritableDeploymentStorage, ObjectStorageBlock
         Provide the entire path to the key in S3.
 
         Args:
-            path: Entire path to (and including) the key.
+            path: Entire path to (and including) the key. A leading slash
+                does not bypass a configured `bucket_folder`.
 
         Example:
             Read "subfolder/file1" contents from an S3 bucket named "bucket":
@@ -1181,7 +1174,8 @@ class S3Bucket(WritableFileSystem, WritableDeploymentStorage, ObjectStorageBlock
         path to the key in S3.
 
         Args:
-            path: Entire path to (and including) the key.
+            path: Entire path to (and including) the key. A leading slash
+                does not bypass a configured `bucket_folder`.
 
         Example:
             Read "subfolder/file1" contents from an S3 bucket named "bucket":
@@ -1225,7 +1219,8 @@ class S3Bucket(WritableFileSystem, WritableDeploymentStorage, ObjectStorageBlock
         Args:
 
             path: The key name. Each object in your bucket has a unique
-                key (or key name).
+                key (or key name). A leading slash does not bypass a
+                configured `bucket_folder`.
             content: What you are uploading to S3.
 
         Example:
@@ -1264,7 +1259,8 @@ class S3Bucket(WritableFileSystem, WritableDeploymentStorage, ObjectStorageBlock
         Args:
 
             path: The key name. Each object in your bucket has a unique
-                key (or key name).
+                key (or key name). A leading slash does not bypass a
+                configured `bucket_folder`.
             content: What you are uploading to S3.
 
         Example:

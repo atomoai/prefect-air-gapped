@@ -1,4 +1,5 @@
 import os
+import shutil
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Tuple
@@ -46,6 +47,76 @@ def setup_test_directory(tmp_src: str, sub_dir: str = "puppy") -> Tuple[str, str
     return parent_contents, child_contents
 
 
+@pytest.mark.parametrize("sync", [False, True])
+@pytest.mark.parametrize("storage", ["local", "remote"])
+async def test_nested_ignored_files(tmp_path: Path, storage: str, sync: bool):
+    """Copy/upload nested files while honoring POSIX ignore patterns on every OS."""
+    source = tmp_path / "source"
+    nested = source / "a" / "b"
+    nested.mkdir(parents=True)
+    (nested / "keep.py").write_text("pass")
+    (nested / "ignored.txt").write_text("ignored")
+    ignore_file = source / ".prefectignore"
+    ignore_file.write_text("*\n!a/b/keep.py\n")
+
+    if storage == "local":
+        destination = tmp_path / "destination"
+        fs = LocalFileSystem(basepath=str(destination))
+    else:
+        fs = RemoteFileSystem(basepath=f"memory://{tmp_path.name}/{sync}")
+
+    if sync:
+        fs.put_directory(
+            local_path=str(source), ignore_file=str(ignore_file), _sync=True
+        )
+    else:
+        await fs.aput_directory(local_path=str(source), ignore_file=str(ignore_file))
+
+    assert await fs.aread_path("a/b/keep.py") == b"pass"
+    if storage == "local":
+        assert not (destination / "a" / "b" / "ignored.txt").exists()
+    else:
+        with pytest.raises(FileNotFoundError):
+            await fs.aread_path("a/b/ignored.txt")
+
+    if storage == "local":
+        # get_directory reads .prefectignore from its source automatically.
+        downloaded = tmp_path / "downloaded"
+        fs = LocalFileSystem(basepath=str(source))
+        if sync:
+            fs.get_directory(local_path=str(downloaded), _sync=True)
+        else:
+            await fs.aget_directory(local_path=str(downloaded))
+        assert (downloaded / "a" / "b" / "keep.py").read_text() == "pass"
+        assert not (downloaded / "a" / "b" / "ignored.txt").exists()
+
+
+@pytest.mark.parametrize("sync", [False, True])
+async def test_remote_put_directory_uploads_nothing_when_ignore_file_excludes_everything(
+    tmp_path: Path, sync: bool
+):
+    source = tmp_path / "source"
+    (source / "nested").mkdir(parents=True)
+    (source / "demo.txt").write_text("demo")
+    (source / "nested" / "config.txt").write_text("config")
+    ignore_file = tmp_path / ".prefectignore"
+    ignore_file.write_text("*\n")
+
+    fs = RemoteFileSystem(basepath=f"memory://{tmp_path.name}/ignore-all-{sync}")
+
+    if sync:
+        count = fs.put_directory(
+            local_path=str(source), ignore_file=str(ignore_file), _sync=True
+        )
+    else:
+        count = await fs.aput_directory(
+            local_path=str(source), ignore_file=str(ignore_file)
+        )
+
+    assert count == 0
+    assert fs.filesystem.find(f"/{tmp_path.name}/ignore-all-{sync}") == []
+
+
 class TestLocalFileSystem:
     async def test_read_write_roundtrip(self, tmp_path):
         fs = LocalFileSystem(basepath=str(tmp_path))
@@ -80,6 +151,41 @@ class TestLocalFileSystem:
         assert fs._resolve_path(tmp_path) == tmp_path
         assert fs._resolve_path(tmp_path / "subdirectory") == tmp_path / "subdirectory"
         assert fs._resolve_path("subdirectory") == tmp_path / "subdirectory"
+
+    async def test_resolve_path_rejects_paths_outside_basepath(self, tmp_path):
+        fs = LocalFileSystem(basepath=str(tmp_path / "sandbox"))
+        (tmp_path / "sandbox").mkdir()
+
+        with pytest.raises(ValueError, match="outside of the base path"):
+            fs._resolve_path(tmp_path / "escape")
+
+        with pytest.raises(ValueError, match="outside of the base path"):
+            fs._resolve_path("../escape")
+
+    @pytest.mark.parametrize(
+        "method_name",
+        ["read_path", "write_path", "get_directory", "put_directory"],
+    )
+    async def test_public_methods_reject_paths_outside_basepath(
+        self, tmp_path, method_name
+    ):
+        basepath = tmp_path / "sandbox"
+        basepath.mkdir()
+        outside = tmp_path / "escape.txt"
+        fs = LocalFileSystem(basepath=str(basepath))
+
+        kwargs: dict[str, object]
+        if method_name == "read_path":
+            kwargs = {"path": str(outside)}
+        elif method_name == "write_path":
+            kwargs = {"path": str(outside), "content": b"nope"}
+        elif method_name == "get_directory":
+            kwargs = {"from_path": str(outside), "local_path": str(tmp_path / "dst")}
+        else:
+            kwargs = {"local_path": str(tmp_path), "to_path": str(outside)}
+
+        with pytest.raises(ValueError, match="outside of the base path"):
+            await getattr(fs, method_name)(**kwargs)
 
     async def test_get_directory_duplicate_directory(self, tmp_path):
         fs = LocalFileSystem(basepath=str(tmp_path))
@@ -266,6 +372,67 @@ class TestLocalFileSystem:
 
         assert (result_dir / "file.txt").read_text() == "test content"
 
+    async def test_get_directory_preserves_symlinks(self, tmp_path):
+        """Test that get_directory preserves symlinks instead of following them.
+
+        This verifies the fix for issue #7868 where symlinks were being resolved
+        and their target files copied, potentially exposing sensitive files.
+        """
+        # Create source directory structure
+        src_dir = tmp_path / "src"
+        src_dir.mkdir()
+
+        # Create a real file
+        real_file = src_dir / "real_file.txt"
+        real_file.write_text("real content")
+
+        # Create a symlink within the source directory
+        symlink_file = src_dir / "link_file.txt"
+        symlink_file.symlink_to(real_file)
+
+        # Create a destination directory
+        dst_dir = tmp_path / "dst"
+        dst_dir.mkdir()
+
+        # Use LocalFileSystem to copy
+        fs = LocalFileSystem(basepath=str(src_dir))
+        await fs.get_directory(from_path=str(src_dir), local_path=str(dst_dir))
+
+        # Verify the symlink is preserved as a symlink
+        copied_symlink = dst_dir / "link_file.txt"
+        assert copied_symlink.is_symlink(), "Symlink should be preserved as a symlink"
+
+        # Verify the real file is copied
+        copied_real = dst_dir / "real_file.txt"
+        assert copied_real.exists()
+        assert copied_real.read_text() == "real content"
+
+    def test_get_directory_preserves_symlinks_sync(self, tmp_path):
+        """Test that sync get_directory also preserves symlinks."""
+        # Create source directory structure
+        src_dir = tmp_path / "src"
+        src_dir.mkdir()
+
+        # Create a real file
+        real_file = src_dir / "real_file.txt"
+        real_file.write_text("real content")
+
+        # Create a symlink within the source directory
+        symlink_file = src_dir / "link_file.txt"
+        symlink_file.symlink_to(real_file)
+
+        # Create a destination directory
+        dst_dir = tmp_path / "dst"
+        dst_dir.mkdir()
+
+        # Use LocalFileSystem to copy
+        fs = LocalFileSystem(basepath=str(src_dir))
+        fs.get_directory(from_path=str(src_dir), local_path=str(dst_dir))
+
+        # Verify the symlink is preserved as a symlink
+        copied_symlink = dst_dir / "link_file.txt"
+        assert copied_symlink.is_symlink(), "Symlink should be preserved as a symlink"
+
 
 class TestRemoteFileSystem:
     def test_must_contain_scheme(self):
@@ -277,6 +444,11 @@ class TestRemoteFileSystem:
             ValueError, match="must include a location after the scheme"
         ):
             RemoteFileSystem(basepath="memory://")
+
+    def test_settings_are_passed_to_fsspec_implementation(self):
+        settings = {"custom_option": "value"}
+        fs = RemoteFileSystem(basepath="memory://root", settings=settings)
+        assert fs.filesystem.storage_options == settings
 
     async def test_read_write_roundtrip(self):
         fs = RemoteFileSystem(basepath="memory://root")
@@ -328,6 +500,118 @@ class TestRemoteFileSystem:
         assert fs._resolve_path(f"{base}/subdir") == f"{base}/subdir"
         assert fs._resolve_path("subdirectory") == f"{base}/subdirectory"
 
+    async def test_resolve_path_nested_basepath(self):
+        base = "memory://root/prefix"
+        fs = RemoteFileSystem(basepath=base)
+
+        assert fs._resolve_path(base) == "memory://root/prefix/"
+        assert fs._resolve_path("memory://root/prefix/") == "memory://root/prefix/"
+        assert (
+            fs._resolve_path("memory://root/prefix/folder/test.txt")
+            == "memory://root/prefix/folder/test.txt"
+        )
+        assert fs._resolve_path("folder/test.txt") == f"{base}/folder/test.txt"
+
+    async def test_write_outside_of_basepath_sibling_prefix(self):
+        fs = RemoteFileSystem(basepath="memory://root/foo")
+        with pytest.raises(ValueError, match="is outside of the base path"):
+            await fs.write_path("memory://root/foobar/test.txt", content=b"hello")
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "memory://root/prefix/../other/file.txt",
+            "memory://root/prefix/%2e%2e/other/file.txt",
+            "memory://root/prefix/.%2e/other/file.txt",
+            "memory://root/prefix/%2e./other/file.txt",
+            "memory://root/prefix%2f%2e%2e/other/file.txt",
+            "memory://root/prefix/folder/..",
+            "memory://root/prefix/folder/../file.txt",
+            "memory://root/prefix\\..\\other\\file.txt",
+            "memory://root/prefix/..\\other/file.txt",
+            "memory://root/prefix\\..\\other\\",
+            "memory://root/prefix\\folder\\..\\file.txt",
+            "memory://root/prefix%5c..%5cother/file.txt",
+        ],
+    )
+    async def test_write_path_rejects_dot_segment_traversal(self, path):
+        fs = RemoteFileSystem(basepath="memory://root/prefix")
+        with pytest.raises(ValueError, match="is outside of the base path"):
+            await fs.write_path(path, content=b"hello")
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "memory://root/pre%66ix/escape.txt",
+            "memory://root/prefix%2Fchild.txt",
+            "memory://root/prefix%2Ffolder/escape.txt",
+            "memory://root/prefix%2e/escape.txt",
+            "memory://root/prefix%2e%2e/escape.txt",
+        ],
+    )
+    async def test_write_path_rejects_encoded_prefix_spoofs(self, path):
+        fs = RemoteFileSystem(basepath="memory://root/prefix")
+        with pytest.raises(ValueError, match="is outside of the base path"):
+            await fs.write_path(path, content=b"hello")
+
+    async def test_write_path_encoded_base_prefix_roundtrip(self):
+        base = "memory://root/prefix%20space"
+        fs = RemoteFileSystem(basepath=base)
+
+        path = await fs.write_path(
+            "memory://root/prefix%20space/folder/test.txt", content=b"hello"
+        )
+        assert path == "memory://root/prefix%20space/folder/test.txt"
+        assert await fs.read_path("folder/test.txt") == b"hello"
+        assert (
+            await fs.read_path("memory://root/prefix%20space/folder/test.txt")
+            == b"hello"
+        )
+
+    async def test_write_path_distinct_keys_not_aliased(self):
+        fs = RemoteFileSystem(basepath="memory://root")
+        await fs.write_path("memory://root/a//b.txt", content=b"first")
+        await fs.write_path("memory://root/a/b.txt", content=b"second")
+        await fs.write_path("memory://root/a/./b.txt", content=b"third")
+        await fs.write_path("memory://root/a\\b.txt", content=b"fourth")
+
+        assert await fs.read_path("memory://root/a//b.txt") == b"first"
+        assert await fs.read_path("memory://root/a/b.txt") == b"second"
+        assert await fs.read_path("memory://root/a/./b.txt") == b"third"
+        assert await fs.read_path("memory://root/a\\b.txt") == b"fourth"
+
+    async def test_write_outside_of_basepath_case_different_netloc(self):
+        fs = RemoteFileSystem(basepath="memory://root/prefix")
+        with pytest.raises(ValueError, match="is outside of the base path"):
+            await fs.write_path("memory://ROOT/prefix/file.txt", content=b"hello")
+
+    @pytest.mark.parametrize("char", ["\r", "\n", "\t"])
+    async def test_write_path_with_control_characters(self, char):
+        fs = RemoteFileSystem(basepath="memory://root/prefix")
+
+        # Control characters in the path are stripped by urlsplit.
+        path = f"memory://root/prefix/folder/{char}test.txt"
+        result = await fs.write_path(path, content=b"hello")
+        assert char not in result
+        assert result == "memory://root/prefix/folder/test.txt"
+        assert await fs.read_path(path) == b"hello"
+
+        # Control characters in the netloc are stripped by urlsplit.
+        path = f"memory://root{char}/prefix/folder/test.txt"
+        result = await fs.write_path(path, content=b"hello")
+        assert char not in result
+        assert result == "memory://root/prefix/folder/test.txt"
+        assert await fs.read_path(path) == b"hello"
+
+    async def test_write_path_mixed_case_scheme_roundtrip(self):
+        fs = RemoteFileSystem(basepath="memory://root/prefix")
+        path = await fs.write_path(
+            "MEMORY://root/prefix/folder/test.txt", content=b"hello"
+        )
+        assert path == "memory://root/prefix/folder/test.txt"
+        assert await fs.read_path("folder/test.txt") == b"hello"
+        assert await fs.read_path("MEMORY://root/prefix/folder/test.txt") == b"hello"
+
     async def test_put_directory_flat(self):
         fs = RemoteFileSystem(basepath="memory://flat")
         await fs.put_directory(
@@ -348,13 +632,24 @@ class TestRemoteFileSystem:
             "/flat/shared_libs.py",
         }
 
-    async def test_put_directory_tree(self):
+    @pytest.fixture
+    def tree_project(self, tmp_path: Path) -> Path:
+        # Other tests import modules from tree-project, which concurrently writes
+        # `__pycache__` entries into the shared directory under xdist; use a
+        # private copy so the directory contents can't change mid-test.
+        return Path(
+            shutil.copytree(
+                TEST_PROJECTS_DIR / "tree-project",
+                tmp_path / "tree-project",
+                ignore=shutil.ignore_patterns("__pycache__"),
+            )
+        )
+
+    async def test_put_directory_tree(self, tree_project: Path):
         fs = RemoteFileSystem(basepath="memory://tree")
         await fs.put_directory(
-            os.path.join(TEST_PROJECTS_DIR, "tree-project"),
-            ignore_file=os.path.join(
-                TEST_PROJECTS_DIR, "tree-project", ".prefectignore"
-            ),
+            str(tree_project),
+            ignore_file=str(tree_project / ".prefectignore"),
         )
         copied_files = set(fs.filesystem.glob("/tree/**"))
 
@@ -372,20 +667,20 @@ class TestRemoteFileSystem:
             "/tree/.hidden",
         }
 
-    async def test_put_directory_put_file_count(self):
-        ignore_file = os.path.join(TEST_PROJECTS_DIR, "tree-project", ".prefectignore")
+    async def test_put_directory_put_file_count(self, tree_project: Path):
+        ignore_file = str(tree_project / ".prefectignore")
 
         # Put files
         fs = RemoteFileSystem(basepath="memory://tree")
         num_files_put = await fs.put_directory(
-            os.path.join(TEST_PROJECTS_DIR, "tree-project"),
+            str(tree_project),
             ignore_file=ignore_file,
         )
 
         # Expected files
         ignore_patterns = Path(ignore_file).read_text().splitlines(keepends=False)
         included_files = prefect.utilities.filesystem.filter_files(
-            os.path.join(TEST_PROJECTS_DIR, "tree-project"),
+            str(tree_project),
             ignore_patterns,
             include_dirs=False,
         )
@@ -488,7 +783,193 @@ class TestRemoteFileSystem:
         assert (local_path / "test").exists()
 
 
-@pytest.importorskip("fsspec_implementations.smb", reason="requires fsspec[smb]")
+class TestRemoteFileSystemAsyncDispatch:
+    """Tests for the RemoteFileSystem async_dispatch migration."""
+
+    def test_has_async_methods(self):
+        """Verify RemoteFileSystem has async method variants."""
+        assert hasattr(RemoteFileSystem, "aget_directory")
+        assert hasattr(RemoteFileSystem, "aput_directory")
+        assert hasattr(RemoteFileSystem, "aread_path")
+        assert hasattr(RemoteFileSystem, "awrite_path")
+
+    def test_has_aio_attributes(self):
+        """Verify .aio backward compatibility attributes exist."""
+        assert hasattr(RemoteFileSystem.get_directory, "aio")
+        assert hasattr(RemoteFileSystem.put_directory, "aio")
+        assert hasattr(RemoteFileSystem.read_path, "aio")
+        assert hasattr(RemoteFileSystem.write_path, "aio")
+
+    def test_sync_read_write_works(self):
+        """Test sync read/write with memory filesystem."""
+        fs = RemoteFileSystem(basepath="memory://test-sync/")
+        fs.write_path("test.txt", b"hello sync")
+        content = fs.read_path("test.txt")
+        assert content == b"hello sync"
+
+    async def test_async_read_write_works(self):
+        """Test async read/write with memory filesystem."""
+        fs = RemoteFileSystem(basepath="memory://test-async/")
+        await fs.write_path("test.txt", b"hello async")
+        content = await fs.read_path("test.txt")
+        assert content == b"hello async"
+
+    async def test_explicit_async_methods_work(self):
+        """Test explicit async methods (aread_path, awrite_path)."""
+        fs = RemoteFileSystem(basepath="memory://test-explicit/")
+        await fs.awrite_path("test.txt", b"hello explicit")
+        content = await fs.aread_path("test.txt")
+        assert content == b"hello explicit"
+
+    async def test_dispatch_returns_coroutine_in_async_context(self):
+        """Test that sync methods return coroutine in async context."""
+        import inspect
+
+        fs = RemoteFileSystem(basepath="memory://test-dispatch/")
+
+        result = fs.write_path("test.txt", b"dispatch test")
+        assert inspect.iscoroutine(result)
+        await result
+
+        result = fs.read_path("test.txt")
+        assert inspect.iscoroutine(result)
+        content = await result
+        assert content == b"dispatch test"
+
+    def test_sync_get_directory_works(self, tmp_path):
+        """Test sync get_directory with memory filesystem."""
+        fs = RemoteFileSystem(basepath="memory://test-get-dir/")
+        fs.write_path("subdir/test.txt", b"hello")
+
+        local_dir = tmp_path / "local"
+        local_dir.mkdir()
+
+        fs.get_directory(
+            from_path="memory://test-get-dir/subdir/", local_path=str(local_dir)
+        )
+        assert (local_dir / "test.txt").read_bytes() == b"hello"
+
+    async def test_async_get_directory_works(self, tmp_path):
+        """Test async get_directory with memory filesystem."""
+        fs = RemoteFileSystem(basepath="memory://test-aget-dir/")
+        await fs.write_path("subdir/test.txt", b"hello async")
+
+        local_dir = tmp_path / "local"
+        local_dir.mkdir()
+
+        await fs.get_directory(
+            from_path="memory://test-aget-dir/subdir/", local_path=str(local_dir)
+        )
+        assert (local_dir / "test.txt").read_bytes() == b"hello async"
+
+    def test_sync_put_directory_works(self, tmp_path):
+        """Test sync put_directory with memory filesystem."""
+        fs = RemoteFileSystem(basepath="memory://test-put-dir/")
+
+        local_dir = tmp_path / "local"
+        local_dir.mkdir()
+        (local_dir / "test.txt").write_bytes(b"hello put")
+
+        count = fs.put_directory(local_path=str(local_dir), to_path="uploaded/")
+        assert count == 1
+
+        content = fs.read_path("uploaded/test.txt")
+        assert content == b"hello put"
+
+    async def test_async_put_directory_works(self, tmp_path):
+        """Test async put_directory with memory filesystem."""
+        fs = RemoteFileSystem(basepath="memory://test-aput-dir/")
+
+        local_dir = tmp_path / "local"
+        local_dir.mkdir()
+        (local_dir / "test.txt").write_bytes(b"hello aput")
+
+        count = await fs.put_directory(local_path=str(local_dir), to_path="uploaded/")
+        assert count == 1
+
+        content = await fs.read_path("uploaded/test.txt")
+        assert content == b"hello aput"
+
+    def test_sync_put_directory_without_overwrite_raises_for_existing_file(
+        self, tmp_path: Path
+    ):
+        fs = RemoteFileSystem(basepath="memory://test-put-dir-no-overwrite/")
+
+        local_dir = tmp_path / "local"
+        local_dir.mkdir()
+        local_file = local_dir / "test.txt"
+        local_file.write_bytes(b"original")
+        fs.put_directory(local_path=str(local_dir), to_path="uploaded/")
+
+        local_file.write_bytes(b"replacement")
+        with pytest.raises(FileExistsError, match="test.txt"):
+            fs.put_directory(
+                local_path=str(local_dir), to_path="uploaded/", overwrite=False
+            )
+
+        assert fs.read_path("uploaded/test.txt") == b"original"
+
+    def test_sync_put_directory_without_overwrite_uploads_new_files(
+        self, tmp_path: Path
+    ):
+        fs = RemoteFileSystem(basepath="memory://test-put-dir-no-overwrite-new/")
+
+        local_dir = tmp_path / "local"
+        local_dir.mkdir()
+        (local_dir / "test.txt").write_bytes(b"hello")
+
+        count = fs.put_directory(
+            local_path=str(local_dir), to_path="uploaded/", overwrite=False
+        )
+
+        assert count == 1
+        assert fs.read_path("uploaded/test.txt") == b"hello"
+
+    def test_sync_put_directory_overwrites_existing_file_by_default(
+        self, tmp_path: Path
+    ):
+        fs = RemoteFileSystem(basepath="memory://test-put-dir-overwrite/")
+
+        local_dir = tmp_path / "local"
+        local_dir.mkdir()
+        local_file = local_dir / "test.txt"
+        local_file.write_bytes(b"original")
+        fs.put_directory(local_path=str(local_dir), to_path="uploaded/")
+
+        local_file.write_bytes(b"replacement")
+        fs.put_directory(local_path=str(local_dir), to_path="uploaded/")
+
+        assert fs.read_path("uploaded/test.txt") == b"replacement"
+
+    async def test_async_put_directory_without_overwrite_raises_for_existing_file(
+        self, tmp_path: Path
+    ):
+        fs = RemoteFileSystem(basepath="memory://test-aput-dir-no-overwrite/")
+
+        local_dir = tmp_path / "local"
+        local_dir.mkdir()
+        local_file = local_dir / "test.txt"
+        local_file.write_bytes(b"original")
+        await fs.aput_directory(local_path=str(local_dir), to_path="uploaded/")
+
+        local_file.write_bytes(b"replacement")
+        with pytest.raises(FileExistsError, match="test.txt"):
+            await fs.aput_directory(
+                local_path=str(local_dir), to_path="uploaded/", overwrite=False
+            )
+
+        assert await fs.aread_path("uploaded/test.txt") == b"original"
+
+
+try:
+    import fsspec.implementations.smb  # noqa: F401
+
+    HAS_SMB = True
+except ImportError:
+    HAS_SMB = False
+
+
+@pytest.mark.skipif(not HAS_SMB, reason="requires fsspec[smb]")
 class TestSMB:
     @pytest.fixture
     def smb_block(self):
@@ -535,3 +1016,19 @@ class TestSMB:
             "The host name should not be duplicated"
         )
         assert unc_path == r"\\my.smb.server.edu\prefect\storage\test-dir"
+
+    @patch("fsspec.implementations.smb.smbclient")
+    async def test_put_directory_overwrites_existing_files(
+        self, mock_smbclient: MagicMock, smb_block: SMB, tmp_path: Path
+    ):
+        mock_smbclient.register_session.return_value = None
+        mock_smbclient.open_file.return_value = MagicMock()
+        (tmp_path / "flow.py").write_text("print('hello')")
+
+        count = await smb_block.aput_directory(local_path=str(tmp_path))
+
+        assert count == 1
+        mock_smbclient.open_file.assert_called_once()
+        call_args, call_kwargs = mock_smbclient.open_file.call_args
+        assert call_args[0] == r"\\my.smb.server.edu\prefect\storage\flow.py"
+        assert "overwrite" not in call_kwargs

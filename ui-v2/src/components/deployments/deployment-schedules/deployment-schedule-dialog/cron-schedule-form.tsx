@@ -10,7 +10,7 @@ import {
 	useUpdateDeploymentSchedule,
 } from "@/api/deployments";
 import { Button } from "@/components/ui/button";
-import { CronInput } from "@/components/ui/cron-input";
+import { CronInput, divergesFromServerCron } from "@/components/ui/cron-input";
 import {
 	Dialog,
 	DialogContent,
@@ -30,12 +30,13 @@ import {
 import { Icon } from "@/components/ui/icons";
 import { Switch } from "@/components/ui/switch";
 import { TimezoneSelect } from "@/components/ui/timezone-select";
-import { Typography } from "@/components/ui/typography";
+import { ScheduleParameterOverridesFormSection } from "./schedule-parameter-overrides-form-section";
+import type { ScheduleParameterOverrides } from "./use-schedule-parameter-overrides";
 
 const verifyCronValue = (cronValue: string) => {
 	try {
 		CronExpressionParser.parse(cronValue);
-		return true;
+		return !divergesFromServerCron(cronValue);
 	} catch {
 		return false;
 	}
@@ -45,7 +46,7 @@ const formSchema = z.object({
 	active: z.boolean(),
 	schedule: z.object({
 		cron: z.string().refine(verifyCronValue),
-		timezone: z.string().default("Etc/UTC"),
+		timezone: z.string().default("UTC"),
 		day_or: z.boolean().default(true),
 	}),
 });
@@ -55,7 +56,7 @@ const DEFAULT_VALUES = {
 	active: true,
 	schedule: {
 		cron: "* * * * *",
-		timezone: "Etc/UTC",
+		timezone: "UTC",
 		day_or: true,
 	},
 } satisfies FormSchema;
@@ -66,12 +67,14 @@ export type CronScheduleFormProps = {
 	scheduleToEdit?: DeploymentSchedule;
 	/** Callback after hitting Save or Update */
 	onSubmit: () => void;
+	parameterOverrides?: ScheduleParameterOverrides;
 };
 
 export const CronScheduleForm = ({
 	deployment_id,
 	scheduleToEdit,
 	onSubmit,
+	parameterOverrides,
 }: CronScheduleFormProps) => {
 	const { createDeploymentSchedule, isPending: createPending } =
 		useCreateDeploymentSchedule();
@@ -94,7 +97,7 @@ export const CronScheduleForm = ({
 					schedule: {
 						cron,
 						day_or,
-						timezone: timezone ?? "Etc/UTC",
+						timezone: timezone ?? "UTC",
 					},
 				});
 			}
@@ -103,7 +106,11 @@ export const CronScheduleForm = ({
 		}
 	}, [form, scheduleToEdit]);
 
-	const handleSave = (values: FormSchema) => {
+	const handleSave = async (values: FormSchema) => {
+		if (parameterOverrides && !(await parameterOverrides.validate())) {
+			return;
+		}
+
 		const onSettled = () => {
 			form.reset(DEFAULT_VALUES);
 			onSubmit();
@@ -114,6 +121,7 @@ export const CronScheduleForm = ({
 				{
 					deployment_id,
 					schedule_id: scheduleToEdit.id,
+					parameters: parameterOverrides?.values,
 					...values,
 				},
 				{
@@ -133,6 +141,7 @@ export const CronScheduleForm = ({
 			createDeploymentSchedule(
 				{
 					deployment_id,
+					parameters: parameterOverrides?.values,
 					...values,
 				},
 				{
@@ -232,11 +241,20 @@ export const CronScheduleForm = ({
 					/>
 				</div>
 
+				{parameterOverrides && (
+					<ScheduleParameterOverridesFormSection {...parameterOverrides} />
+				)}
+
 				<DialogFooter>
 					<DialogTrigger asChild>
 						<Button variant="outline">Close</Button>
 					</DialogTrigger>
-					<Button type="submit" loading={createPending || updatePending}>
+					<Button
+						type="submit"
+						loading={
+							createPending || updatePending || form.formState.isSubmitting
+						}
+					>
 						Save
 					</Button>
 				</DialogFooter>
@@ -249,19 +267,24 @@ const DayOrDialog = () => {
 	return (
 		<Dialog>
 			<DialogTrigger asChild>
-				<button type="button" className="cursor-help">
-					<Icon id="Info" className="size-4 inline" />
-				</button>
+				<Button
+					type="button"
+					variant="ghost"
+					size="icon"
+					className="size-5 cursor-help"
+				>
+					<Icon id="Info" className="size-3.5" />
+				</Button>
 			</DialogTrigger>
 			<DialogContent aria-describedby={undefined}>
 				<DialogHeader>
 					<DialogTitle>Day Or</DialogTitle>
 				</DialogHeader>
-				<Typography>
-					When the &quot;Day Or&quot; value is off, this schedule will connect
-					day of the month and day of the week entries using OR logic; when on
+				<p className="text-base">
+					When the &quot;Day Or&quot; value is on, this schedule will connect
+					day of the month and day of the week entries using OR logic; when off
 					it will connect them using AND logic.
-				</Typography>
+				</p>
 			</DialogContent>
 		</Dialog>
 	);

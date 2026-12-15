@@ -1,7 +1,10 @@
 import inspect
+import sys
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from logging import Logger
 from pathlib import Path
+from types import CodeType
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -16,6 +19,7 @@ from typing_extensions import Self
 
 from prefect.context import TaskRunContext
 from prefect.exceptions import HashError
+from prefect.logging import get_logger
 from prefect.utilities.hashing import hash_objects
 
 if TYPE_CHECKING:
@@ -25,21 +29,32 @@ if TYPE_CHECKING:
 
 STABLE_TRANSFORMS: dict[type, Callable[[Any], Any]] = {}
 
+logger: Logger = get_logger(__name__)
+
+
+def _stable_dataframe(df: Any) -> tuple[Any, ...]:
+    columns = list(df.columns)
+    if not columns:
+        # with no column Series to carry it, the row index must be kept
+        return (columns, [], df.index)
+    return (columns, [df.iloc[:, i] for i in range(len(columns))])
+
 
 def _register_stable_transforms() -> None:
     """
     Some inputs do not reliably produce deterministic byte strings when serialized via
     `cloudpickle`. This utility registers stabilizing transformations of such types
     so that cache keys that utilize them are deterministic across invocations.
+
+    Transforms are only registered for modules that the user has already imported so
+    that optional dependencies are never imported on their behalf. A value of a given
+    type cannot exist before its module is imported, so this runs when inputs are
+    hashed instead of at import time.
     """
-    try:
+    if sys.modules.get("pandas") is not None:
         import pandas as pd  # pyright: ignore
 
-        STABLE_TRANSFORMS[pd.DataFrame] = lambda df: [  # pyright: ignore
-            df[col] for col in sorted(df.columns)
-        ]
-    except (ImportError, ModuleNotFoundError):
-        pass
+        STABLE_TRANSFORMS[pd.DataFrame] = _stable_dataframe  # pyright: ignore
 
 
 @dataclass
@@ -247,7 +262,7 @@ class CompoundCachePolicy(CachePolicy):
 
         if inputs_policies:
             new = Inputs(exclude=[other])
-            return CompoundCachePolicy(policies=[*self.policies, new])
+            return replace(self, policies=[*self.policies, new])
         else:
             # no dependency on inputs already
             return self
@@ -274,6 +289,19 @@ class _None(CachePolicy):
         return other
 
 
+def _normalize_code_location(code: CodeType) -> CodeType:
+    """Remove compilation locations, including those in nested code constants."""
+    return code.replace(
+        co_filename="",
+        co_firstlineno=1,
+        co_linetable=b"",
+        co_consts=tuple(
+            _normalize_code_location(const) if isinstance(const, CodeType) else const
+            for const in code.co_consts
+        ),
+    )
+
+
 @dataclass
 class TaskSource(CachePolicy):
     """
@@ -291,15 +319,26 @@ class TaskSource(CachePolicy):
     ) -> Optional[str]:
         if not task_ctx:
             return None
+
+        # Use stored source code if available (works after cloudpickle serialization)
+        lines = getattr(task_ctx.task, "source_code", None)
+        if lines is not None:
+            return hash_objects(lines, raise_on_failure=True)
+
+        # Fall back to inspect.getsource for local execution
         try:
             lines = inspect.getsource(task_ctx.task)
         except TypeError:
             lines = inspect.getsource(task_ctx.task.fn.__class__)
         except OSError as exc:
             if "source code" in str(exc):
-                lines = task_ctx.task.fn.__code__.co_code
+                return hash_objects(
+                    _normalize_code_location(task_ctx.task.fn.__code__),
+                    raise_on_failure=True,
+                )
             else:
                 raise
+
         return hash_objects(lines, raise_on_failure=True)
 
 
@@ -365,6 +404,8 @@ class Inputs(CachePolicy):
         if not inputs:
             return None
 
+        _register_stable_transforms()
+
         for key, val in inputs.items():
             if key not in exclude:
                 transformer = STABLE_TRANSFORMS.get(type(val))  # type: ignore[reportUnknownMemberType]
@@ -386,10 +427,8 @@ class Inputs(CachePolicy):
     def __sub__(self, other: str) -> "CachePolicy":
         if not isinstance(other, str):  # type: ignore[reportUnnecessaryIsInstance]
             raise TypeError("Can only subtract strings from key policies.")
-        return Inputs(exclude=self.exclude + [other])
+        return replace(self, exclude=self.exclude + [other])
 
-
-_register_stable_transforms()
 
 INPUTS = Inputs()
 NONE = _None()

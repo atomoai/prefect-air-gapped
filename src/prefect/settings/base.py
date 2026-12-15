@@ -26,7 +26,19 @@ from prefect.settings.sources import (
     PyprojectTomlConfigSettingsSource,
 )
 from prefect.utilities.collections import visit_collection
-from prefect.utilities.pydantic import handle_secret_render
+
+
+class _DefaultEnvFile(tuple[str, ...]):
+    """The `env_file` value set by `build_settings_config`.
+
+    It is empty, so the dotenv source that pydantic-settings builds (and
+    Prefect discards) does not read `.env`. `FilteredDotEnvSettingsSource`
+    reads `.env` in its place. Subclasses can still set `env_file` to another
+    path, or to `None` to not load a dotenv file.
+    """
+
+
+_DEFAULT_ENV_FILE = _DefaultEnvFile()
 
 
 class PrefectBaseSettings(BaseSettings):
@@ -73,7 +85,13 @@ class PrefectBaseSettings(BaseSettings):
             ),
             FilteredDotEnvSettingsSource(
                 settings_cls,
-                env_file=cls.model_config.get("env_file"),
+                env_file=(
+                    ".env"
+                    if isinstance(
+                        env_file := cls.model_config.get("env_file"), _DefaultEnvFile
+                    )
+                    else env_file
+                ),
                 env_file_encoding=cls.model_config.get("env_file_encoding"),
                 case_sensitive=cls.model_config.get("case_sensitive"),
                 env_prefix=cls.model_config.get("env_prefix"),
@@ -165,9 +183,9 @@ class PrefectBaseSettings(BaseSettings):
     @model_serializer(
         mode="wrap", when_used="always"
     )  # TODO: reconsider `when_used` default for more control
-    def ser_model(
+    def _ser_model(
         self, handler: SerializerFunctionWrapHandler, info: SerializationInfo
-    ) -> Any:
+    ):  # No return type to avoid breaking OpenAPI schema generation (pydantic#8791)
         jsonable_self: dict[str, Any] = handler(self)
         # iterate over fields to ensure child models that have been updated are also included
         for key in type(self).model_fields.keys():
@@ -196,6 +214,8 @@ class PrefectBaseSettings(BaseSettings):
                 if child_jsonable:
                     jsonable_self[key] = child_jsonable
         if info.context and info.context.get("include_secrets") is True:
+            from prefect.utilities.pydantic import handle_secret_render
+
             jsonable_self.update(
                 {
                     field_name: visit_collection(
@@ -251,7 +271,7 @@ def build_settings_config(
     env_prefix = f"PREFECT_{'_'.join(path).upper()}_" if path else "PREFECT_"
     return PrefectSettingsConfigDict(
         env_prefix=env_prefix,
-        env_file=".env",
+        env_file=_DEFAULT_ENV_FILE,
         extra="ignore",
         toml_file="prefect.toml",
         prefect_toml_table_header=path,

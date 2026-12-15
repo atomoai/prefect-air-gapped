@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import logging
-import sys
 import traceback
 from types import TracebackType
 from typing import Any, Literal, Optional, Tuple, Type, Union
@@ -14,6 +13,25 @@ ExceptionInfoType = Union[
     Tuple[Type[BaseException], BaseException, Optional[TracebackType]],
     Tuple[None, None, None],
 ]
+
+
+def _make_record_serializable(record_dict: dict[str, Any]) -> dict[str, Any]:
+    """
+    Convert a log record dict to be JSON-serializable by replacing
+    non-serializable values with placeholder strings.
+
+    This is used as a fallback when the initial serialization attempt fails,
+    which can happen when log records contain objects like websocket connections
+    or other non-serializable types.
+    """
+    result = {}
+    for key, value in record_dict.items():
+        try:
+            orjson.dumps(value)
+            result[key] = value
+        except (TypeError, ValueError):
+            result[key] = f"<non-serializable: {type(value).__name__}>"
+    return result
 
 
 def format_exception_info(exc_info: ExceptionInfoType) -> dict[str, Any]:
@@ -66,7 +84,11 @@ class JsonFormatter(logging.Formatter):
         if record.exc_info:
             record_dict["exc_info"] = format_exception_info(record.exc_info)
 
-        log_json_bytes = self.serializer.dumps(record_dict)
+        try:
+            log_json_bytes = self.serializer.dumps(record_dict)
+        except Exception:
+            record_dict = _make_record_serializable(record_dict)
+            log_json_bytes = self.serializer.dumps(record_dict)
 
         # JSONSerializer returns bytes; decode to string to conform to
         # the `logging.Formatter.format` interface
@@ -96,10 +118,8 @@ class PrefectFormatter(logging.Formatter):
         init_kwargs: dict[str, Any] = {}
         style_kwargs: dict[str, Any] = {}
 
-        # defaults added in 3.10
-        if sys.version_info >= (3, 10):
-            init_kwargs["defaults"] = defaults
-            style_kwargs["defaults"] = defaults
+        init_kwargs["defaults"] = defaults
+        style_kwargs["defaults"] = defaults
 
         init_kwargs["validate"] = validate
 

@@ -65,7 +65,7 @@ class Subscription(Generic[S]):
                 websockets.exceptions.ConnectionClosedError,
             ):
                 self._websocket = None
-                if hasattr(self._connect, "protocol"):
+                if hasattr(self._connect, "connection"):
                     await self._connect.__aexit__(None, None, None)
                 await asyncio.sleep(0.5)
 
@@ -90,7 +90,7 @@ class Subscription(Generic[S]):
             )
 
             auth: dict[str, Any] = orjson.loads(await websocket.recv())
-            assert auth["type"] == "auth_success", auth.get("message")
+            assert auth["type"] == "auth_success", auth.get("reason", "")
 
             message: dict[str, Any] = {"type": "subscribe", "keys": self.keys}
             if self.client_id:

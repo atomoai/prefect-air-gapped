@@ -5,12 +5,28 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from prefect.cli.transfer import _find_root_resources, _get_resource_display_name
+from prefect.cli._transfer_utils import (
+    collect_resources as _collect_resources,
+)
+from prefect.cli._transfer_utils import (
+    find_root_resources as _find_root_resources,
+)
+from prefect.cli._transfer_utils import (
+    get_resource_display_name as _get_resource_display_name,
+)
 from prefect.cli.transfer._exceptions import TransferSkipped
 from prefect.cli.transfer._migratable_resources.base import MigratableProtocol
+from prefect.client.orchestration import PrefectClient
+from prefect.client.schemas.actions import GlobalConcurrencyLimitCreate
 from prefect.settings import Profile, ProfilesCollection
 from prefect.testing.cli import invoke_and_assert
 from prefect.utilities.asyncutils import run_sync_in_worker_thread
+
+pytestmark = pytest.mark.clear_db
+
+_PATCH_LOAD_PROFILES = "prefect.settings.load_profiles"
+_PATCH_USE_PROFILE = "prefect.context.use_profile"
+_PATCH_GET_CLIENT = "prefect.client.orchestration.get_client"
 
 
 class MockMigratableResource:
@@ -131,7 +147,7 @@ def mock_dag():
 class TestTransferArguments:
     """Test command line argument validation."""
 
-    @patch("prefect.cli.transfer.load_profiles")
+    @patch(_PATCH_LOAD_PROFILES)
     def test_transfer_source_profile_not_found(self, mock_load_profiles: MagicMock):
         """Test transfer command fails when source profile doesn't exist."""
         mock_load_profiles.return_value = ProfilesCollection([])
@@ -142,7 +158,7 @@ class TestTransferArguments:
             expected_output_contains="Source profile 'nonexistent' not found",
         )
 
-    @patch("prefect.cli.transfer.load_profiles")
+    @patch(_PATCH_LOAD_PROFILES)
     def test_transfer_target_profile_not_found(
         self, mock_load_profiles: MagicMock, mock_profiles: ProfilesCollection
     ):
@@ -157,7 +173,7 @@ class TestTransferArguments:
             expected_output_contains="Target profile 'nonexistent' not found",
         )
 
-    @patch("prefect.cli.transfer.load_profiles")
+    @patch(_PATCH_LOAD_PROFILES)
     def test_transfer_same_source_and_target_profiles(
         self, mock_load_profiles: MagicMock
     ):
@@ -175,9 +191,9 @@ class TestTransferArguments:
 class TestResourceCollection:
     """Test resource collection from source profile."""
 
-    @patch("prefect.cli.transfer.load_profiles")
-    @patch("prefect.cli.transfer.use_profile")
-    @patch("prefect.cli.transfer.get_client")
+    @patch(_PATCH_LOAD_PROFILES)
+    @patch(_PATCH_USE_PROFILE)
+    @patch(_PATCH_GET_CLIENT)
     async def test_transfer_no_resources_found(
         self,
         mock_get_client: MagicMock,
@@ -211,11 +227,27 @@ class TestResourceCollection:
             expected_output_contains="No resources found to transfer",
         )
 
+    async def test_collect_resources_reads_every_global_concurrency_limit(
+        self, prefect_client: PrefectClient
+    ):
+        """Test that more than one default page of limits is collected."""
+        names = [f"transfer-limit-{i:02d}" for i in range(12)]
+        for name in names:
+            await prefect_client.create_global_concurrency_limit(
+                GlobalConcurrencyLimitCreate(name=name, limit=1)
+            )
+
+        resources = await _collect_resources(prefect_client)
+
+        assert (
+            sorted(r.source_global_concurrency_limit.name for r in resources) == names
+        )
+
 
 class TestIntegrationScenarios:
     """Integration-style tests for common scenarios."""
 
-    @patch("prefect.cli.transfer.load_profiles")
+    @patch(_PATCH_LOAD_PROFILES)
     def test_transfer_basic_help_and_validation(
         self, mock_load_profiles: MagicMock, mock_profiles: ProfilesCollection
     ):
@@ -356,7 +388,9 @@ class TestHelperFunctions:
         self, mock_resources: list[MockMigratableResource]
     ):
         """Test _find_root_resources when no resources have dependencies."""
-        from prefect.cli.transfer import _find_root_resources
+        from prefect.cli._transfer_utils import (
+            find_root_resources as _find_root_resources,
+        )
 
         # All resources have no dependencies - all should be roots
         async def mock_get_deps_empty():

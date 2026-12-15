@@ -1,11 +1,19 @@
+import json
 import uuid
+from datetime import timedelta
 
 import pytest
 
 import prefect.exceptions
 from prefect import flow
+from prefect.client.orchestration import PrefectClient
+from prefect.server.database.orm_models import WorkPool
+from prefect.states import Scheduled
 from prefect.testing.cli import invoke_and_assert
+from prefect.types._datetime import now
 from prefect.utilities.asyncutils import run_sync_in_worker_thread
+
+pytestmark = pytest.mark.clear_db
 
 
 async def read_queue(prefect_client, name, pool=None):
@@ -19,7 +27,62 @@ class TestCreateWorkQueue:
             expected_output_contains=[
                 "Created work queue with properties:",
                 "name - 'q-name'",
+                "work pool - 'default-agent-pool'",
+                "Workers cannot poll 'default-agent-pool' because it is a"
+                " 'prefect-agent' typed work pool.",
+                "prefect work-pool create '<WORK POOL NAME>' --type process",
+                "prefect work-queue create 'q-name' -p '<WORK POOL NAME>'",
+                "prefect work-queue inspect 'q-name' -p 'default-agent-pool'",
             ],
+            expected_output_does_not_contain="prefect worker start",
+            expected_code=0,
+        )
+
+    async def test_create_work_queue_with_prefect_agent_pool(
+        self, prefect_client: PrefectClient, prefect_agent_work_pool: WorkPool
+    ):
+        await run_sync_in_worker_thread(
+            invoke_and_assert,
+            command=f"work-queue create q-name -p {prefect_agent_work_pool.name}",
+            expected_output_contains=[
+                f"Workers cannot poll '{prefect_agent_work_pool.name}' because it is"
+                " a 'prefect-agent' typed work pool.",
+                "prefect work-queue create 'q-name' -p '<WORK POOL NAME>'",
+            ],
+            expected_output_does_not_contain="prefect worker start",
+            expected_code=0,
+        )
+
+    async def test_create_work_queue_quotes_name_in_commands(
+        self, prefect_client: PrefectClient, prefect_agent_work_pool: WorkPool
+    ):
+        await run_sync_in_worker_thread(
+            invoke_and_assert,
+            command=[
+                "work-queue",
+                "create",
+                "it's-a-queue",
+                "-p",
+                prefect_agent_work_pool.name,
+            ],
+            expected_output_contains=[
+                "prefect work-queue create 'it'\"'\"'s-a-queue' -p '<WORK POOL NAME>'",
+                "prefect work-queue inspect 'it'\"'\"'s-a-queue' -p",
+            ],
+            expected_code=0,
+        )
+
+    async def test_create_work_queue_in_prefect_agent_pool_keeps_options(
+        self, prefect_client: PrefectClient, prefect_agent_work_pool: WorkPool
+    ):
+        await run_sync_in_worker_thread(
+            invoke_and_assert,
+            command=(
+                f"work-queue create q-name -p {prefect_agent_work_pool.name} -l 3 -q 2"
+            ),
+            expected_output_contains=(
+                "prefect work-queue create 'q-name' -p '<WORK POOL NAME>' -l 3 -q 2"
+            ),
             expected_code=0,
         )
 
@@ -42,6 +105,11 @@ class TestCreateWorkQueue:
         await run_sync_in_worker_thread(
             invoke_and_assert,
             command=f"work-queue create {queue_name} -p {work_pool.name}",
+            expected_output_contains=[
+                f"prefect worker start -q '{queue_name}' -p '{work_pool.name}'",
+                f"prefect work-queue inspect '{queue_name}' -p '{work_pool.name}'",
+            ],
+            expected_output_does_not_contain="Workers cannot poll",
             expected_code=0,
         )
 
@@ -103,8 +171,8 @@ class TestCreateWorkQueue:
         invoke_and_assert(
             command=f"work-queue create {queue_name} -p bad-pool",
             expected_code=1,
+            expected_output_contains="Work pool with name: 'bad-pool' not found.",
         )
-        assert "Work pool with name: 'bad-pool' not found."
 
 
 class TestSetConcurrencyLimit:
@@ -598,6 +666,76 @@ class TestPreview:
             expected_code=0,
         )
 
+    def test_preview_with_pool_only_includes_runs_within_hours(
+        self, sync_prefect_client, work_queue_1, deployment
+    ):
+        soon = sync_prefect_client.create_flow_run_from_deployment(
+            deployment.id,
+            state=Scheduled(scheduled_time=now("UTC") + timedelta(minutes=30)),
+        )
+        later = sync_prefect_client.create_flow_run_from_deployment(
+            deployment.id,
+            state=Scheduled(scheduled_time=now("UTC") + timedelta(hours=5)),
+        )
+
+        result = invoke_and_assert(
+            command=[
+                "work-queue",
+                "preview",
+                work_queue_1.name,
+                "-p",
+                work_queue_1.work_pool.name,
+                "-o",
+                "json",
+            ],
+            expected_code=0,
+        )
+        run_ids = {run["id"] for run in json.loads(result.stdout)}
+        assert str(soon.id) in run_ids
+        assert str(later.id) not in run_ids
+
+        result = invoke_and_assert(
+            command=[
+                "work-queue",
+                "preview",
+                work_queue_1.name,
+                "-p",
+                work_queue_1.work_pool.name,
+                "--hours",
+                "6",
+                "-o",
+                "json",
+            ],
+            expected_code=0,
+        )
+        run_ids = {run["id"] for run in json.loads(result.stdout)}
+        assert {str(soon.id), str(later.id)} <= run_ids
+
+    def test_preview_json_output(self, work_queue):
+        result = invoke_and_assert(
+            command=f"work-queue preview {work_queue.name} --output json",
+            expected_code=0,
+        )
+
+        payload = json.loads(result.stdout)
+        assert isinstance(payload, list)
+
+    def test_preview_json_output_short_flag(self, work_queue):
+        result = invoke_and_assert(
+            command=f"work-queue preview {work_queue.id} -o json",
+            expected_code=0,
+        )
+
+        payload = json.loads(result.stdout)
+        assert isinstance(payload, list)
+
+    def test_preview_invalid_output_format(self, work_queue):
+        invoke_and_assert(
+            command=f"work-queue preview {work_queue.name} --output xml",
+            expected_code=1,
+            expected_output_contains="Only 'json' output format is supported.",
+        )
+
     # Tests all of the above, but with bad input
     def test_preview_bad_queue(self, work_queue):
         invoke_and_assert(
@@ -640,6 +778,46 @@ class TestLS:
         invoke_and_assert(
             command=cmd,
             expected_code=0,
+        )
+
+    def test_ls_json_output(self, work_queue):
+        result = invoke_and_assert(
+            command="work-queue ls --output json",
+            expected_code=0,
+        )
+
+        payload = json.loads(result.stdout)
+        assert isinstance(payload, list)
+        assert any(queue["name"] == work_queue.name for queue in payload)
+
+    def test_ls_json_output_short_flag(self, work_queue):
+        result = invoke_and_assert(
+            command="work-queue ls -o json",
+            expected_code=0,
+        )
+
+        payload = json.loads(result.stdout)
+        assert isinstance(payload, list)
+        assert any(queue["name"] == work_queue.name for queue in payload)
+
+    def test_ls_with_pool_json_output(
+        self,
+        work_queue_1,
+    ):
+        result = invoke_and_assert(
+            command=f"work-queue ls -p {work_queue_1.work_pool.name} --output json",
+            expected_code=0,
+        )
+
+        payload = json.loads(result.stdout)
+        assert isinstance(payload, list)
+        assert any(queue["name"] == work_queue_1.name for queue in payload)
+
+    def test_ls_invalid_output_format(self):
+        invoke_and_assert(
+            command="work-queue ls --output xml",
+            expected_code=1,
+            expected_output_contains="Only 'json' output format is supported.",
         )
 
     def test_ls_with_zero_concurrency_limit(
@@ -718,3 +896,62 @@ class TestReadRuns:
             f"No work queue named '{work_queue.name}' found in work pool '{bad_name}'"
             in result.output
         )
+
+
+class TestWorkQueueSlots:
+    @staticmethod
+    async def _create_queue_with_slot_holders(prefect_client):
+        """Create a work pool + queue with concurrency and running flow runs."""
+        import uuid as uuid_mod
+
+        from prefect import flow as flow_decorator
+        from prefect.client.schemas.actions import WorkPoolCreate
+        from prefect.states import Running
+
+        pool_name = f"wq-slots-pool-{uuid_mod.uuid4().hex[:8]}"
+        pool = await prefect_client.create_work_pool(
+            WorkPoolCreate(name=pool_name, type="test", concurrency_limit=5)
+        )
+        foo = flow_decorator(lambda: None, name="foo")
+        flow_id = await prefect_client.create_flow(foo)
+        deployment_id = await prefect_client.create_deployment(
+            flow_id=flow_id,
+            name="test-deployment",
+            work_pool_name=pool.name,
+        )
+        # Create a RUNNING flow run
+        fr = await prefect_client.create_flow_run_from_deployment(deployment_id)
+        await prefect_client.set_flow_run_state(fr.id, Running(), force=True)
+        # Set concurrency limit on the default queue
+        queues = await prefect_client.read_work_queues(work_pool_name=pool.name)
+        queue = queues[0]
+        await prefect_client.update_work_queue(id=queue.id, concurrency_limit=5)
+        return pool, queue
+
+    async def test_slots_table_output(self, prefect_client):
+        pool, queue = await self._create_queue_with_slot_holders(prefect_client)
+        await run_sync_in_worker_thread(
+            invoke_and_assert,
+            f"work-queue slots {queue.name} --pool {pool.name}",
+            expected_code=0,
+            expected_output_contains=[
+                queue.name,
+                "1 / 5",
+                "Running",
+            ],
+        )
+
+    async def test_slots_json_output(self, prefect_client):
+        """Verify JSON output via the client method directly."""
+        pool, queue = await self._create_queue_with_slot_holders(prefect_client)
+        status = await prefect_client.read_work_queue_concurrency_status(id=queue.id)
+        assert status.active_slots == 1
+        assert status.concurrency_limit == 5
+        assert len(status.flow_runs) == 1
+
+    async def test_slots_not_found(self, prefect_client):
+        """Verify 404 handling via the client method directly."""
+        import uuid as uuid_mod
+
+        with pytest.raises(prefect.exceptions.ObjectNotFound):
+            await prefect_client.read_work_queue_concurrency_status(id=uuid_mod.uuid4())

@@ -1,5 +1,6 @@
 ---
 title: 3.3
+description: Release notes for Prefect 3.3.0 through 3.3.7, including Python 3.13 support, infrastructure decorators, and the removal of deprecated features.
 ---
 
 ## 3.3.7 - Model Behavior
@@ -52,7 +53,7 @@ def parent_flow():
 
 print(my_k8s_flow()) # prints "🏊‍♀️ Finished another lap!"
 ```
-Check out the [docs](https://docs.prefect.io/v3/deploy/submit-flows-directly-to-dynamic-infrastructure) for more information on using this new feature.
+Check out the [docs](https://www.prefect.io/docs/v3/deploy/submit-flows-directly-to-dynamic-infrastructure) for more information on using this new feature.
 
 Feedback is very important for us to help refine this feature while it's in beta. Give it a try, and share your feedback with us by [opening an issue](https://github.com/PrefectHQ/prefect/issues/new?template=1_bug_report.yaml)!
 
@@ -173,7 +174,7 @@ Feedback is very important for us to help refine this feature while it's in beta
 
 *Released on April 05, 2025*
 
-Includes a [fix]([#17747](https://github.com/PrefectHQ/prefect/pull/17747)) for a [bug](https://github.com/PrefectHQ/prefect/issues/17729) loading the flow run graph caused by an incorrect timezone-naive default.
+Includes a [fix](https://github.com/PrefectHQ/prefect/pull/17747) for a [bug](https://github.com/PrefectHQ/prefect/issues/17729) loading the flow run graph caused by an incorrect timezone-naive default.
 
 **Enhancements ➕➕**
 
@@ -238,7 +239,7 @@ Includes a [fix]([#17747](https://github.com/PrefectHQ/prefect/pull/17747)) for 
 
 *Released on April 01, 2025*
 
-[Alleviates]([#17671](https://github.com/PrefectHQ/prefect/pull/17671)) a potential error `ValueError: Must provide start_date as a datetime` caused by changes to deprecation utils in [#17577](https://github.com/PrefectHQ/prefect/pull/17577).
+[Alleviates](https://github.com/PrefectHQ/prefect/pull/17671) a potential error `ValueError: Must provide start_date as a datetime` caused by changes to deprecation utils in [#17577](https://github.com/PrefectHQ/prefect/pull/17577).
 
 **Enhancements ➕➕**
 

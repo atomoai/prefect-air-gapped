@@ -24,10 +24,22 @@ from prefect.events.actions import (
     CallWebhook,
     DeploymentAction,
     SendNotification,
+    UnknownAction,
     WorkPoolAction,
     WorkQueueAction,
 )
-from prefect.events.schemas.automations import Automation, AutomationCore
+from prefect.events.schemas.automations import (
+    Automation,
+    AutomationCore,
+    CompositeTrigger,
+    MetricTrigger,
+    PrefectMetric,
+    TriggerTypes,
+)
+from prefect.exceptions import ObjectNotFound
+from prefect.logging import get_logger
+
+logger = get_logger(__name__)
 
 
 class MigratableAutomation(MigratableResource[Automation]):
@@ -77,10 +89,20 @@ class MigratableAutomation(MigratableResource[Automation]):
                     ):
                         self._dependencies[action.deployment_id] = dependency
                     else:
-                        deployment = await client.read_deployment(action.deployment_id)
-                        self._dependencies[
-                            deployment.id
-                        ] = await construct_migratable_resource(deployment)
+                        try:
+                            deployment = await client.read_deployment(
+                                action.deployment_id
+                            )
+                        except ObjectNotFound:
+                            logger.warning(
+                                "Deployment %s referenced by automation %r no longer exists, skipping dependency",
+                                action.deployment_id,
+                                self.source_automation.name,
+                            )
+                        else:
+                            self._dependencies[
+                                deployment.id
+                            ] = await construct_migratable_resource(deployment)
                 elif (
                     isinstance(action, WorkPoolAction)
                     and action.work_pool_id is not None
@@ -109,10 +131,20 @@ class MigratableAutomation(MigratableResource[Automation]):
                     ):
                         self._dependencies[action.work_queue_id] = dependency
                     else:
-                        work_queue = await client.read_work_queue(action.work_queue_id)
-                        self._dependencies[
-                            work_queue.id
-                        ] = await construct_migratable_resource(work_queue)
+                        try:
+                            work_queue = await client.read_work_queue(
+                                action.work_queue_id
+                            )
+                        except ObjectNotFound:
+                            logger.warning(
+                                "Work queue %s referenced by automation %r no longer exists, skipping dependency",
+                                action.work_queue_id,
+                                self.source_automation.name,
+                            )
+                        else:
+                            self._dependencies[
+                                work_queue.id
+                            ] = await construct_migratable_resource(work_queue)
                 elif (
                     isinstance(action, AutomationAction)
                     and action.automation_id is not None
@@ -133,24 +165,40 @@ class MigratableAutomation(MigratableResource[Automation]):
                     ):
                         self._dependencies[action.block_document_id] = dependency
                     else:
-                        block_document = await client.read_block_document(
-                            action.block_document_id
-                        )
-                        self._dependencies[
-                            block_document.id
-                        ] = await construct_migratable_resource(block_document)
+                        try:
+                            block_document = await client.read_block_document(
+                                action.block_document_id
+                            )
+                        except ObjectNotFound:
+                            logger.warning(
+                                "Block document %s referenced by automation %r no longer exists, skipping dependency",
+                                action.block_document_id,
+                                self.source_automation.name,
+                            )
+                        else:
+                            self._dependencies[
+                                block_document.id
+                            ] = await construct_migratable_resource(block_document)
                 elif isinstance(action, SendNotification):
                     if dependency := await MigratableBlockDocument.get_instance(
                         id=action.block_document_id
                     ):
                         self._dependencies[action.block_document_id] = dependency
                     else:
-                        block_document = await client.read_block_document(
-                            action.block_document_id
-                        )
-                        self._dependencies[
-                            block_document.id
-                        ] = await construct_migratable_resource(block_document)
+                        try:
+                            block_document = await client.read_block_document(
+                                action.block_document_id
+                            )
+                        except ObjectNotFound:
+                            logger.warning(
+                                "Block document %s referenced by automation %r no longer exists, skipping dependency",
+                                action.block_document_id,
+                                self.source_automation.name,
+                            )
+                        else:
+                            self._dependencies[
+                                block_document.id
+                            ] = await construct_migratable_resource(block_document)
         return list(self._dependencies.values())
 
     async def migrate(self) -> None:
@@ -162,6 +210,34 @@ class MigratableAutomation(MigratableResource[Automation]):
                 self.destination_automation = automations[0]
                 raise TransferSkipped("Already exists")
             else:
+                unknown_action_types = sorted(
+                    {
+                        action.type
+                        for action in (
+                            *self.source_automation.actions,
+                            *self.source_automation.actions_on_trigger,
+                            *self.source_automation.actions_on_resolve,
+                        )
+                        if isinstance(action, UnknownAction)
+                    }
+                )
+                if unknown_action_types:
+                    # The IDs these actions refer to can't be mapped to the
+                    # destination, so copying them could act on the wrong objects
+                    raise TransferSkipped(
+                        "Uses action types this version of Prefect does not "
+                        f"recognize: {', '.join(unknown_action_types)}"
+                    )
+                unknown_metric_names = sorted(
+                    _unknown_metric_names(self.source_automation.trigger)
+                )
+                if unknown_metric_names:
+                    # The destination may not support these metrics, and this
+                    # version can't check whether it does
+                    raise TransferSkipped(
+                        "Uses metrics this version of Prefect does not "
+                        f"recognize: {', '.join(unknown_metric_names)}"
+                    )
                 automation_copy = AutomationCore.model_validate(
                     self.source_automation.model_dump(mode="json")
                 )
@@ -215,3 +291,15 @@ class MigratableAutomation(MigratableResource[Automation]):
                 self.destination_automation = await client.read_automation(
                     automation_id=automation_id
                 )
+
+
+def _unknown_metric_names(trigger: TriggerTypes) -> set[str]:
+    """The metric names in `trigger`, or in any trigger nested in it, that are not
+    `PrefectMetric` members."""
+    if isinstance(trigger, CompositeTrigger):
+        return set().union(*(_unknown_metric_names(t) for t in trigger.triggers))
+    if isinstance(trigger, MetricTrigger) and not isinstance(
+        trigger.metric.name, PrefectMetric
+    ):
+        return {trigger.metric.name}
+    return set()

@@ -7,7 +7,7 @@ from typing_extensions import Literal
 import orjson
 import pydantic
 
-from ._datetime import DateTime, Date
+from ._datetime import DateTime, Date, Interval, PositiveInterval
 from .names import (
     Name,
     NameOrEmpty,
@@ -27,6 +27,7 @@ from pydantic import (
     StrictInt,
     StrictStr,
     TypeAdapter,
+    WithJsonSchema,
 )
 from zoneinfo import available_timezones
 
@@ -46,9 +47,69 @@ def _validate_non_negative_timedelta(v: timedelta) -> timedelta:
     return v
 
 
-NonNegativeTimeDelta = Annotated[
-    timedelta, AfterValidator(_validate_non_negative_timedelta)
+# Models serialize timedeltas as seconds via `ser_json_timedelta="float"`, but
+# pydantic 2.14+ leaves the JSON Schema as `{"format": "duration"}`, so declare
+# both accepted input representations explicitly. Serialization stays numeric.
+# Some fields accept negative durations, so this schema has no lower bound.
+# Pydantic leaves a timedelta field's `ge` out of the JSON Schema, so a field
+# that rejects negative durations must publish `minimum` itself.
+DurationOrSecondsTimeDelta = Annotated[
+    timedelta,
+    WithJsonSchema(
+        {"anyOf": [{"type": "number"}, {"type": "string", "format": "duration"}]},
+        mode="validation",
+    ),
+    WithJsonSchema({"type": "number"}, mode="serialization"),
 ]
+
+# These `WithJsonSchema` annotations replace the ones on
+# `DurationOrSecondsTimeDelta` and add the bound that the validator enforces.
+NonNegativeTimeDelta = Annotated[
+    DurationOrSecondsTimeDelta,
+    AfterValidator(_validate_non_negative_timedelta),
+    WithJsonSchema(
+        {
+            "anyOf": [
+                {"type": "number", "minimum": 0},
+                {"type": "string", "format": "duration"},
+            ]
+        },
+        mode="validation",
+    ),
+    WithJsonSchema({"type": "number", "minimum": 0}, mode="serialization"),
+]
+
+
+def _convert_seconds_to_timedelta(value: Any) -> Any:
+    """
+    Convert numeric values to timedelta for backward compatibility.
+
+    Accepts:
+    - int/float: interpreted as seconds
+    - str that can be parsed as float: interpreted as seconds
+    - timedelta: passed through unchanged
+    - str in ISO 8601 duration or time format: handled by Pydantic
+    """
+    if isinstance(value, timedelta):
+        return value
+
+    if isinstance(value, (int, float)):
+        return timedelta(seconds=value)
+
+    if isinstance(value, str):
+        # Try to parse as a numeric string first
+        try:
+            seconds = float(value)
+            return timedelta(seconds=seconds)
+        except ValueError:
+            # Not a numeric string, let Pydantic handle it
+            # (ISO 8601 duration format, time format, etc.)
+            pass
+
+    return value
+
+
+SecondsTimeDelta = Annotated[timedelta, BeforeValidator(_convert_seconds_to_timedelta)]
 
 TimeZone = Annotated[
     str,
@@ -242,6 +303,7 @@ __all__ = [
     "ClientRetryExtraCodes",
     "Date",
     "DateTime",
+    "DurationOrSecondsTimeDelta",
     "JsonStringOrDict",
     "LogLevel",
     "KeyValueLabelsField",
@@ -255,6 +317,7 @@ __all__ = [
     "Name",
     "NameOrEmpty",
     "NonEmptyishName",
+    "SecondsTimeDelta",
     "ValidAssetKey",
     "SecretDict",
     "StatusCode",

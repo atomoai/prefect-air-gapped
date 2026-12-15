@@ -1,6 +1,6 @@
 """Module containing clients for interacting with the dbt Cloud API"""
 
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 from httpx import AsyncClient, Response
 from sgqlc.endpoint.http import HTTPEndpoint
@@ -37,8 +37,8 @@ class DbtCloudAdministrativeClient:
         self,
         http_method: str,
         path: str,
-        params: Optional[Dict[str, Any]] = None,
-        json: Optional[Dict[str, Any]] = None,
+        params: dict[str, Any] | None = None,
+        json: dict[str, Any] | None = None,
     ) -> Response:
         """
         Call an endpoint in the dbt Cloud API.
@@ -61,10 +61,59 @@ class DbtCloudAdministrativeClient:
 
         return response
 
+    async def create_job(
+        self,
+        project_id: int,
+        environment_id: int,
+        name: str,
+        execute_steps: list[str] | None = None,
+        **kwargs: Any,
+    ) -> Response:
+        """
+        Creates a new dbt Cloud job.
+
+        Args:
+            project_id: Numeric ID of the project for the job.
+            environment_id: Numeric ID of the environment for the job.
+            name: Name of the job.
+            execute_steps: List of dbt commands to execute (e.g. ["dbt run", "dbt test"]).
+            **kwargs: Additional job configuration options (e.g. triggers, settings).
+
+        Returns:
+            The response from the dbt Cloud administrative API.
+        """
+        job_data: dict[str, Any] = {
+            "project_id": project_id,
+            "environment_id": environment_id,
+            "name": name,
+            "execute_steps": execute_steps or ["dbt build"],
+            **kwargs,
+        }
+        return await self.call_endpoint(
+            path="/jobs/",
+            http_method="POST",
+            json=job_data,
+        )
+
+    async def delete_job(self, job_id: int) -> Response:
+        """
+        Deletes a dbt Cloud job.
+
+        Args:
+            job_id: Numeric ID of the job to delete.
+
+        Returns:
+            The response from the dbt Cloud administrative API.
+        """
+        return await self.call_endpoint(
+            path=f"/jobs/{job_id}/",
+            http_method="DELETE",
+        )
+
     async def get_job(
         self,
         job_id: int,
-        order_by: Optional[str] = None,
+        order_by: str | None = None,
     ) -> Response:
         """
         Return job details for a job on an account.
@@ -82,7 +131,7 @@ class DbtCloudAdministrativeClient:
         )
 
     async def trigger_job_run(
-        self, job_id: int, options: Optional[TriggerJobRunOptions] = None
+        self, job_id: int, options: TriggerJobRunOptions | None = None
     ) -> Response:
         """
         Sends a request to the [trigger job run endpoint](https://docs.getdbt.com/dbt-cloud/api-v2#tag/Jobs/operation/triggerRun)
@@ -107,9 +156,8 @@ class DbtCloudAdministrativeClient:
     async def get_run(
         self,
         run_id: int,
-        include_related: Optional[
-            List[Literal["trigger", "job", "debug_logs", "run_steps"]]
-        ] = None,
+        include_related: list[Literal["trigger", "job", "debug_logs", "run_steps"]]
+        | None = None,
     ) -> Response:
         """
         Sends a request to the [get run endpoint](https://docs.getdbt.com/dbt-cloud/api-v2#tag/Runs/operation/getRunById)
@@ -131,7 +179,7 @@ class DbtCloudAdministrativeClient:
         )
 
     async def list_run_artifacts(
-        self, run_id: int, step: Optional[int] = None
+        self, run_id: int, step: int | None = None
     ) -> Response:
         """
         Sends a request to the [list run artifacts endpoint](https://docs.getdbt.com/dbt-cloud/api-v2#tag/Runs/operation/listArtifactsByRunId)
@@ -153,7 +201,7 @@ class DbtCloudAdministrativeClient:
         )
 
     async def get_run_artifact(
-        self, run_id: int, path: str, step: Optional[int] = None
+        self, run_id: int, path: str, step: int | None = None
     ) -> Response:
         """
         Sends a request to the [get run artifact endpoint](https://docs.getdbt.com/dbt-cloud/api-v2#tag/Runs/operation/getArtifactsByRunId)
@@ -174,6 +222,25 @@ class DbtCloudAdministrativeClient:
         params = {"step": step} if step else None
         return await self.call_endpoint(
             path=f"/runs/{run_id}/artifacts/{path}", http_method="GET", params=params
+        )
+
+    async def get_job_artifact(self, job_id: int, path: str) -> Response:
+        """
+        Fetches an artifact from the most recent successful run of a job.
+
+        Uses the dbt Cloud endpoint:
+            GET /accounts/{account_id}/jobs/{job_id}/artifacts/{path}
+
+        Args:
+            job_id: The ID of the job whose latest artifact to fetch.
+            path: The relative artifact path (e.g. "manifest.json").
+
+        Returns:
+            The response from the dbt Cloud administrative API.
+        """
+        return await self.call_endpoint(
+            path=f"/jobs/{job_id}/artifacts/{path}",
+            http_method="GET",
         )
 
     async def __aenter__(self):
@@ -216,9 +283,9 @@ class DbtCloudMetadataClient:
     def query(
         self,
         query: str,
-        variables: Optional[Dict] = None,
-        operation_name: Optional[str] = None,
-    ) -> Dict[str, Any]:
+        variables: dict | None = None,
+        operation_name: str | None = None,
+    ) -> dict[str, Any]:
         """
         Run a GraphQL query against the dbt Cloud metadata API.
 

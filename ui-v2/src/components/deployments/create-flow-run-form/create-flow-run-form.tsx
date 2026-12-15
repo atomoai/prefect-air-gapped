@@ -1,7 +1,6 @@
 import { Link } from "@tanstack/react-router";
 import type { Deployment } from "@/api/deployments";
-import type { PrefectSchemaObject } from "@/components/schemas";
-import { SchemaForm } from "@/components/schemas";
+import { LazySchemaForm, type PrefectSchemaObject } from "@/components/schemas";
 import {
 	Accordion,
 	AccordionContent,
@@ -18,32 +17,49 @@ import {
 	FormMessage,
 } from "@/components/ui/form";
 import { Input } from "@/components/ui/input";
-import { JsonInput } from "@/components/ui/json-input";
+import type { JsonInputOnChange } from "@/components/ui/json-input";
+import { LazyJsonInput as JsonInput } from "@/components/ui/json-input-lazy";
 import { Switch } from "@/components/ui/switch";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { TagsInput } from "@/components/ui/tags-input";
 import { Textarea } from "@/components/ui/textarea";
-import { Typography } from "@/components/ui/typography";
 import { WorkQueueSelect } from "@/components/work-pools/work-queue-select";
 import { FlowRunNameInput } from "./flow-run-name-input";
 import { FlowRunStartInput } from "./flow-run-start-input";
-import { useCreateFlowRunForm } from "./use-create-flow-run-form";
+import {
+	type AdditionalOptionsOverrides,
+	useCreateFlowRunForm,
+} from "./use-create-flow-run-form";
 
 type CreateFlowRunFormProps = {
 	deployment: Deployment;
 	overrideParameters: Record<string, unknown> | undefined;
+	overrideAdditionalOptions?: AdditionalOptionsOverrides;
 };
 
 export const CreateFlowRunForm = ({
 	deployment,
 	overrideParameters,
+	overrideAdditionalOptions,
 }: CreateFlowRunFormProps) => {
 	const {
 		form,
 		onCreate,
 		parameterFormErrors,
-		setParametersFormValues,
+		onParametersFormValuesChange,
 		parametersFormValues,
-	} = useCreateFlowRunForm(deployment, overrideParameters);
+		parametersFormError,
+		skipParameterDefaults,
+		parametersInputMode,
+		onParametersInputModeChange,
+		parametersJson,
+		onParametersJsonChange,
+		parametersJsonError,
+	} = useCreateFlowRunForm(
+		deployment,
+		overrideParameters,
+		overrideAdditionalOptions,
+	);
 	const parametersOpenAPISchema = form.getValues("parameter_openapi_schema");
 
 	const { id, work_pool_name } = deployment;
@@ -70,25 +86,78 @@ export const CreateFlowRunForm = ({
 					)}
 				/>
 
-				{parametersOpenAPISchema && (
-					<div className="pt-4 border-t">
-						<Typography variant="h3" className="mb-4">
-							Parameters
-						</Typography>
+				<div className="pt-4 border-t">
+					<Tabs
+						value={parametersInputMode}
+						onValueChange={(value) =>
+							onParametersInputModeChange(value === "json" ? "json" : "form")
+						}
+					>
+						<div className="flex items-center justify-between mb-2">
+							<h3 className="text-2xl font-semibold tracking-tight">
+								Parameters
+							</h3>
+							<TabsList>
+								<TabsTrigger
+									value="form"
+									disabled={
+										!parametersOpenAPISchema || parametersJsonError !== null
+									}
+								>
+									Form
+								</TabsTrigger>
+								<TabsTrigger value="json">JSON</TabsTrigger>
+							</TabsList>
+						</div>
 
-						<SchemaForm
-							schema={parametersOpenAPISchema as unknown as PrefectSchemaObject}
-							errors={parameterFormErrors}
-							values={parametersFormValues}
-							onValuesChange={setParametersFormValues}
-							kinds={["json"]}
-						/>
+						{parametersOpenAPISchema && (
+							<TabsContent value="form" className="flex flex-col gap-2">
+								<LazySchemaForm
+									schema={
+										parametersOpenAPISchema as unknown as PrefectSchemaObject
+									}
+									errors={parameterFormErrors}
+									values={parametersFormValues}
+									onValuesChange={onParametersFormValuesChange}
+									kinds={["json"]}
+									skipDefaultValueInitialization={skipParameterDefaults}
+								/>
+								{parametersFormError && (
+									<p className="text-destructive text-sm">
+										{parametersFormError}
+									</p>
+								)}
+							</TabsContent>
+						)}
 
+						<TabsContent value="json" className="flex flex-col gap-2">
+							<JsonInput
+								aria-label="Parameters JSON"
+								className="min-h-[200px]"
+								value={parametersJson}
+								onChange={onParametersJsonChange as JsonInputOnChange}
+							/>
+							{parametersJsonError ? (
+								<p className="text-destructive text-sm">
+									{parametersJsonError}
+								</p>
+							) : (
+								parameterFormErrors.length > 0 && (
+									<p className="text-destructive text-sm">
+										Parameters do not match the schema. Switch to the form to
+										see details.
+									</p>
+								)
+							)}
+						</TabsContent>
+					</Tabs>
+
+					{parametersOpenAPISchema && (
 						<FormField
 							control={form.control}
 							name="enforce_parameter_schema"
 							render={({ field }) => (
-								<FormItem>
+								<FormItem className="mt-4">
 									<FormLabel>Enforce Parameter Schema</FormLabel>
 									<FormControl>
 										<Switch
@@ -101,8 +170,8 @@ export const CreateFlowRunForm = ({
 								</FormItem>
 							)}
 						/>
-					</div>
-				)}
+					)}
+				</div>
 
 				<div className="pt-4 border-t">
 					<FormField
@@ -111,13 +180,11 @@ export const CreateFlowRunForm = ({
 						render={({ field }) => (
 							<FormItem>
 								<FormLabel>
-									<Typography variant="bodyLarge" className="mb-4">
-										Start
-									</Typography>
+									<p className="text-lg mb-4">Start</p>
 								</FormLabel>
 								<FormControl>
 									<FlowRunStartInput
-										value={field.value}
+										value={field.value ?? null}
 										onValueChange={field.onChange}
 									/>
 								</FormControl>
@@ -130,7 +197,7 @@ export const CreateFlowRunForm = ({
 				<Accordion type="single" collapsible>
 					<AccordionItem value="item-1">
 						<AccordionTrigger>
-							<Typography variant="bodyLarge">Additional Options</Typography>
+							<p className="text-lg">Additional Options</p>
 						</AccordionTrigger>
 						<AccordionContent className="flex flex-col gap-4">
 							<FormField
@@ -208,7 +275,7 @@ export const CreateFlowRunForm = ({
 										name="empirical_policy.retry_delay"
 										render={({ field }) => (
 											<FormItem>
-												<FormLabel>Retries (Optional)</FormLabel>
+												<FormLabel>Retry Delay (Optional)</FormLabel>
 												<div className="flex items-center">
 													<FormControl>
 														<Input
@@ -217,9 +284,9 @@ export const CreateFlowRunForm = ({
 															{...field}
 														/>
 													</FormControl>
-													<Typography className="border rounded-sm rounded-l-none p-1.25">
+													<p className="text-base border rounded-sm rounded-l-none p-1.25">
 														Seconds
-													</Typography>
+													</p>
 												</div>
 												<FormMessage />
 											</FormItem>

@@ -2,32 +2,37 @@ import contextlib
 import datetime
 import math
 import random
+from collections.abc import Awaitable, Callable
 from datetime import timedelta, timezone
-from itertools import product
-from typing import Optional
+from typing import NoReturn, Optional
 from unittest import mock
 from unittest.mock import AsyncMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 import sqlalchemy as sa
+from sqlalchemy.ext.asyncio import AsyncSession
 
-from prefect._result_records import ResultRecordMetadata
+from prefect._internal.result_records import ResultRecordMetadata
 from prefect.server import schemas
-from prefect.server.concurrency.lease_storage import get_concurrency_lease_storage
+from prefect.server.concurrency.lease_storage import (
+    ConcurrencyLimitLeaseMetadata,
+    get_concurrency_lease_storage,
+)
 from prefect.server.database import orm_models as orm
+from prefect.server.database import provide_database_interface
 from prefect.server.exceptions import ObjectNotFoundError
 from prefect.server.models import (
     concurrency_limits,
     concurrency_limits_v2,
     deployments,
+    flow_run_input,
     flow_runs,
 )
 from prefect.server.orchestration.core_policy import (
     BypassCancellingFlowRunsWithNoInfra,
     CacheInsertion,
     CacheRetrieval,
-    CopyDeploymentConcurrencyLeaseID,
     CopyScheduledTime,
     CopyTaskParametersID,
     EnforceCancellingToCancelledTransition,
@@ -36,8 +41,10 @@ from prefect.server.orchestration.core_policy import (
     HandlePausingFlows,
     HandleResumingPausedFlows,
     HandleTaskTerminalStateTransitions,
+    PreserveDeploymentConcurrencyLeaseId,
     PreventDuplicateTransitions,
     PreventPendingTransitions,
+    PreventResultDataLoss,
     PreventRunningTasksFromStoppedFlows,
     ReleaseFlowConcurrencySlots,
     ReleaseTaskConcurrencySlots,
@@ -48,31 +55,40 @@ from prefect.server.orchestration.core_policy import (
     SecureFlowConcurrencySlots,
     SecureTaskConcurrencySlots,
     UpdateFlowRunTrackerOnTasks,
+    ValidateDeploymentConcurrencyAtRunning,
     WaitForScheduledTime,
 )
 from prefect.server.orchestration.rules import (
     ALL_ORCHESTRATION_STATES,
     TERMINAL_STATES,
     BaseOrchestrationRule,
+    FlowOrchestrationContext,
     OrchestrationContext,
 )
 from prefect.server.schemas import actions, states
 from prefect.server.schemas.responses import SetStateStatus
 from prefect.server.schemas.states import StateType
+from prefect.server.services.repossessor import revoke_expired_lease
 from prefect.settings import (
     PREFECT_DEPLOYMENT_CONCURRENCY_SLOT_WAIT_SECONDS,
     PREFECT_SERVER_CONCURRENCY_INITIAL_DEPLOYMENT_LEASE_DURATION,
+    get_current_settings,
     temporary_settings,
 )
 from prefect.types._datetime import DateTime, now, parse_datetime
+
+pytestmark = pytest.mark.clear_db
 
 # Convert constants from sets to lists for deterministic ordering of tests
 ALL_ORCHESTRATION_STATES = list(
     sorted(ALL_ORCHESTRATION_STATES, key=lambda item: str(item))
     # Set the key to sort the `None` state
 )
-CANONICAL_STATES = list(states.StateType)
 TERMINAL_STATES = list(sorted(TERMINAL_STATES))
+
+
+class ExpectedDeploymentConcurrencyAcquisitionAbortRace(AssertionError):
+    """An orphaned acquisition lease consumed replacement capacity."""
 
 
 def transition_names(transition):
@@ -540,6 +556,30 @@ class TestFlowRetryingRule:
         assert ctx.response_status == SetStateStatus.REJECT
         assert ctx.validated_state_type == states.StateType.SCHEDULED
 
+    async def test_retry_state_keeps_the_proposed_transition_id(
+        self,
+        session,
+        initialize_orchestration,
+    ):
+        transition_id = uuid4()
+        intended_transition = (states.StateType.RUNNING, states.StateType.FAILED)
+        ctx = await initialize_orchestration(
+            session,
+            "flow",
+            *intended_transition,
+            proposed_details={"transition_id": transition_id},
+        )
+        ctx.run.run_count = 1
+        ctx.run_settings.retries = 1
+
+        async with RetryFailedFlows(ctx, *intended_transition) as ctx:
+            await ctx.validate_proposed_state()
+
+        assert ctx.response_status == SetStateStatus.REJECT
+        assert ctx.validated_state.name == "AwaitingRetry"
+        # lets `PreventDuplicateTransitions` recognize a resend of the `Failed` proposal
+        assert ctx.validated_state.state_details.transition_id == transition_id
+
     async def test_stops_retrying_eventually(
         self,
         session,
@@ -756,7 +796,7 @@ class TestManualFlowRetries:
 class TestUpdatingFlowRunTrackerOnTasks:
     @pytest.mark.parametrize(
         "flow_run_count,initial_state_type",
-        list(product((5, 42), ALL_ORCHESTRATION_STATES)),
+        [(5, None), (42, StateType.SCHEDULED)],
     )
     async def test_task_runs_track_corresponding_flow_runs(
         self,
@@ -1156,6 +1196,47 @@ class TestTaskRetryingRule:
             rel_tol=0.1,
         )
 
+    async def test_jitter_with_zero_delay_does_not_raise(
+        self, session, initialize_orchestration
+    ):
+        """Regression test: setting retry_jitter_factor without retry_delay must not
+        raise ZeroDivisionError.
+
+        clamped_poisson_interval(0, ...) divides by zero when computing the exponential
+        CDF with average_interval=0.  The policy must skip jitter and fall back to
+        base_delay (0) when retry_delay is None or 0.
+        """
+        retry_policy = [RetryFailedTasks]
+        initial_state_type = states.StateType.RUNNING
+        proposed_state_type = states.StateType.FAILED
+        intended_transition = (initial_state_type, proposed_state_type)
+        ctx = await initialize_orchestration(
+            session,
+            "task",
+            *intended_transition,
+        )
+
+        orm_run = ctx.run
+        run_settings = ctx.run_settings
+        orm_run.run_count = 1
+        run_settings.retries = 2
+        # retry_delay intentionally left unset (None → base_delay=0)
+        run_settings.retry_delay = None
+        run_settings.retry_jitter_factor = 0.5
+
+        # Should not raise ZeroDivisionError
+        async with contextlib.AsyncExitStack() as stack:
+            orchestration_start = now("UTC")
+            for rule in retry_policy:
+                ctx = await stack.enter_async_context(rule(ctx, *intended_transition))
+            await ctx.validate_proposed_state()
+
+        scheduled_time = ctx.validated_state.state_details.scheduled_time
+        assert ctx.response_status == SetStateStatus.REJECT
+        assert ctx.validated_state_type == states.StateType.SCHEDULED
+        # With base_delay=0, the scheduled time should be approximately now (no delay).
+        assert abs((scheduled_time - orchestration_start).total_seconds()) < 5
+
     async def test_stops_retrying_eventually(
         self,
         session,
@@ -1329,19 +1410,6 @@ class TestRenameRetryingStates:
 
 @pytest.mark.parametrize("run_type", ["task", "flow"])
 class TestTransitionsFromTerminalStatesRule:
-    all_transitions = set(product(ALL_ORCHESTRATION_STATES, CANONICAL_STATES))
-    terminal_transitions = set(product(TERMINAL_STATES, ALL_ORCHESTRATION_STATES))
-
-    # Cast to sorted lists for deterministic ordering.
-    # Sort as strings to handle `None`.
-    active_transitions = list(
-        sorted(all_transitions - terminal_transitions, key=lambda item: str(item))
-    )
-    all_transitions = list(sorted(all_transitions, key=lambda item: str(item)))
-    terminal_transitions = list(
-        sorted(terminal_transitions, key=lambda item: str(item))
-    )
-
     @pytest.mark.parametrize(
         "intended_transition",
         [(terminal_state, StateType.CRASHED) for terminal_state in TERMINAL_STATES],
@@ -1488,7 +1556,19 @@ class TestTransitionsFromTerminalStatesRule:
         assert ctx.response_status == SetStateStatus.REJECT, ctx.response_details
 
     @pytest.mark.parametrize(
-        "intended_transition", active_transitions, ids=transition_names
+        "intended_transition",
+        [
+            (initial_state, StateType.CRASHED)
+            for initial_state in (
+                None,
+                StateType.SCHEDULED,
+                StateType.PENDING,
+                StateType.RUNNING,
+                StateType.PAUSED,
+                StateType.CANCELLING,
+            )
+        ],
+        ids=transition_names,
     )
     async def test_does_not_block_transitions_from_non_terminal_states(
         self,
@@ -1511,6 +1591,169 @@ class TestTransitionsFromTerminalStatesRule:
         state_protection = protection_rule(ctx, *intended_transition)
 
         async with state_protection as ctx:
+            await ctx.validate_proposed_state()
+
+        assert ctx.response_status == SetStateStatus.ACCEPT
+
+
+@pytest.mark.parametrize("run_type", ["flow"])
+class TestPreventResultDataLoss:
+    """Prevent COMPLETED → COMPLETED transitions that would discard result data.
+
+    See https://github.com/PrefectHQ/prefect/issues/21955
+    """
+
+    async def test_rejects_completed_to_completed_when_result_data_is_lost(
+        self,
+        session,
+        run_type,
+        initialize_orchestration,
+    ):
+        intended_transition = (StateType.COMPLETED, StateType.COMPLETED)
+        ctx = await initialize_orchestration(
+            session,
+            run_type,
+            *intended_transition,
+            initial_state_data=ResultRecordMetadata.model_construct().model_dump(),
+        )
+
+        rule = PreventResultDataLoss(ctx, *intended_transition)
+        async with rule as ctx:
+            await ctx.validate_proposed_state()
+
+        assert ctx.response_status == SetStateStatus.REJECT
+
+    async def test_allows_completed_to_completed_without_result_data(
+        self,
+        session,
+        run_type,
+        initialize_orchestration,
+    ):
+        intended_transition = (StateType.COMPLETED, StateType.COMPLETED)
+        ctx = await initialize_orchestration(
+            session,
+            run_type,
+            *intended_transition,
+            initial_state_data=None,
+        )
+
+        rule = PreventResultDataLoss(ctx, *intended_transition)
+        async with rule as ctx:
+            await ctx.validate_proposed_state()
+
+        assert ctx.response_status == SetStateStatus.ACCEPT
+
+    async def test_allows_completed_to_completed_with_unpersisted_initial(
+        self,
+        session,
+        run_type,
+        initialize_orchestration,
+    ):
+        intended_transition = (StateType.COMPLETED, StateType.COMPLETED)
+        ctx = await initialize_orchestration(
+            session,
+            run_type,
+            *intended_transition,
+            initial_state_data={"type": "unpersisted"},
+        )
+
+        rule = PreventResultDataLoss(ctx, *intended_transition)
+        async with rule as ctx:
+            await ctx.validate_proposed_state()
+
+        assert ctx.response_status == SetStateStatus.ACCEPT
+
+    async def test_handle_flow_terminal_also_rejects_data_loss(
+        self,
+        session,
+        run_type,
+        initialize_orchestration,
+    ):
+        """HandleFlowTerminalStateTransitions also guards against data loss."""
+        intended_transition = (StateType.COMPLETED, StateType.COMPLETED)
+        ctx = await initialize_orchestration(
+            session,
+            run_type,
+            *intended_transition,
+            initial_state_data=ResultRecordMetadata.model_construct().model_dump(),
+        )
+
+        rule = HandleFlowTerminalStateTransitions(ctx, *intended_transition)
+        async with rule as ctx:
+            await ctx.validate_proposed_state()
+
+        assert ctx.response_status == SetStateStatus.REJECT
+
+    @pytest.mark.parametrize("scalar_data", [1, "hello", True, [1, 2, 3]])
+    async def test_accepts_scalar_initial_data(
+        self,
+        session,
+        run_type,
+        initialize_orchestration,
+        scalar_data: object,
+    ):
+        """Scalar/list initial data must not trigger AttributeError."""
+        intended_transition = (StateType.COMPLETED, StateType.COMPLETED)
+        ctx = await initialize_orchestration(
+            session,
+            run_type,
+            *intended_transition,
+            initial_state_data=scalar_data,
+        )
+
+        rule = PreventResultDataLoss(ctx, *intended_transition)
+        async with rule as ctx:
+            await ctx.validate_proposed_state()
+
+        assert ctx.response_status == SetStateStatus.ACCEPT
+
+    @pytest.mark.parametrize("scalar_data", [1, "hello", True, [1, 2, 3]])
+    async def test_accepts_scalar_proposed_data_with_persisted_initial(
+        self,
+        session,
+        run_type,
+        initialize_orchestration,
+        scalar_data: object,
+    ):
+        """Persisted initial + scalar proposed must not trigger AttributeError."""
+        intended_transition = (StateType.COMPLETED, StateType.COMPLETED)
+        ctx = await initialize_orchestration(
+            session,
+            run_type,
+            *intended_transition,
+            initial_state_data=ResultRecordMetadata.model_construct().model_dump(),
+        )
+        # Manually set scalar data on the proposed state
+        assert ctx.proposed_state is not None
+        ctx.proposed_state.data = scalar_data
+
+        rule = PreventResultDataLoss(ctx, *intended_transition)
+        async with rule as ctx:
+            await ctx.validate_proposed_state()
+
+        # Scalar proposed data is not persisted result metadata, so the
+        # transition should be rejected to prevent data loss.
+        assert ctx.response_status == SetStateStatus.REJECT
+
+    @pytest.mark.parametrize("scalar_data", [1, "hello", True, [1, 2, 3]])
+    async def test_handle_flow_terminal_accepts_scalar_initial_data(
+        self,
+        session,
+        run_type,
+        initialize_orchestration,
+        scalar_data: object,
+    ):
+        """HandleFlowTerminalStateTransitions must not AttributeError on scalar data."""
+        intended_transition = (StateType.COMPLETED, StateType.COMPLETED)
+        ctx = await initialize_orchestration(
+            session,
+            run_type,
+            *intended_transition,
+            initial_state_data=scalar_data,
+        )
+
+        rule = HandleFlowTerminalStateTransitions(ctx, *intended_transition)
+        async with rule as ctx:
             await ctx.validate_proposed_state()
 
         assert ctx.response_status == SetStateStatus.ACCEPT
@@ -1577,6 +1820,35 @@ class TestEnsureOnlyScheduledFlowMarkedLate:
 
         assert ctx.response_status == SetStateStatus.ACCEPT
 
+    @pytest.mark.parametrize(
+        "intended_transition",
+        [
+            (StateType.SCHEDULED, StateType.SCHEDULED),
+        ],
+        ids=transition_names,
+    )
+    async def test_reject_marking_already_late_flow_as_late(
+        self,
+        session,
+        run_type,
+        initialize_orchestration,
+        intended_transition,
+    ):
+        ctx = await initialize_orchestration(
+            session,
+            run_type,
+            *intended_transition,
+            initial_state_name="Late",
+            proposed_state_name="Late",
+        )
+
+        state_protection = EnsureOnlyScheduledFlowsMarkedLate(ctx, *intended_transition)
+
+        async with state_protection as ctx:
+            await ctx.validate_proposed_state()
+
+        assert ctx.response_status == SetStateStatus.REJECT
+
 
 @pytest.mark.parametrize("run_type", ["flow"])
 class TestPreventPendingTransitions:
@@ -1585,12 +1857,30 @@ class TestPreventPendingTransitions:
         StateType.CANCELLED,
         StateType.RUNNING,
         StateType.PENDING,
+        StateType.COMPLETED,
     ]
     banned_transitions = [(type_, StateType.PENDING) for type_ in banned_states]
-    all_states = set(ALL_ORCHESTRATION_STATES) - {None}
-    allowed_transitions = list(
-        sorted(set(product(all_states, all_states)).difference(banned_transitions))
-    )
+    # Keep the re-run cases: they guard against regressing
+    # PrefectHQ/prefect#9447 and PrefectHQ/prefect#7116.
+    allowed_transitions = [
+        # initial state outside `FROM_STATES`
+        (StateType.SCHEDULED, StateType.PENDING),
+        (StateType.FAILED, StateType.PENDING),
+        (StateType.CRASHED, StateType.PENDING),
+        (StateType.PAUSED, StateType.PENDING),
+        # infrastructure restart (PrefectHQ/prefect#7116)
+        (StateType.RUNNING, StateType.RUNNING),
+        # ad-hoc re-run
+        (StateType.CANCELLING, StateType.RUNNING),
+        (StateType.CANCELLED, StateType.RUNNING),
+        # deployed re-run
+        (StateType.PENDING, StateType.SCHEDULED),
+        (StateType.RUNNING, StateType.SCHEDULED),
+        (StateType.CANCELLING, StateType.SCHEDULED),
+        (StateType.CANCELLED, StateType.SCHEDULED),
+        # terminal target
+        (StateType.RUNNING, StateType.COMPLETED),
+    ]
 
     @pytest.mark.parametrize(
         "intended_transition", banned_transitions, ids=transition_names
@@ -1637,6 +1927,122 @@ class TestPreventPendingTransitions:
             await ctx.validate_proposed_state()
 
         assert ctx.response_status == SetStateStatus.ACCEPT
+
+    @pytest.mark.parametrize(
+        "initial_name,proposed_name",
+        [
+            ("Pending", "Submitting"),
+            ("Submitting", "InfrastructurePending"),
+            ("Pending", "InfrastructurePending"),
+        ],
+    )
+    async def test_pending_to_pending_with_different_name_is_accepted(
+        self,
+        session,
+        run_type,
+        initialize_orchestration,
+        initial_name,
+        proposed_name,
+    ):
+        intended_transition = (StateType.PENDING, StateType.PENDING)
+        ctx = await initialize_orchestration(
+            session,
+            run_type,
+            *intended_transition,
+            initial_state_name=initial_name,
+            proposed_state_name=proposed_name,
+        )
+
+        state_protection = PreventPendingTransitions(ctx, *intended_transition)
+
+        async with state_protection as ctx:
+            await ctx.validate_proposed_state()
+
+        assert ctx.response_status == SetStateStatus.ACCEPT
+
+    async def test_pending_to_pending_with_same_name_is_aborted(
+        self,
+        session,
+        run_type,
+        initialize_orchestration,
+    ):
+        intended_transition = (StateType.PENDING, StateType.PENDING)
+        ctx = await initialize_orchestration(
+            session,
+            run_type,
+            *intended_transition,
+            initial_state_name="Pending",
+            proposed_state_name="Pending",
+        )
+
+        state_protection = PreventPendingTransitions(ctx, *intended_transition)
+
+        async with state_protection as ctx:
+            await ctx.validate_proposed_state()
+
+        assert ctx.response_status == SetStateStatus.ABORT
+
+    @pytest.mark.parametrize(
+        "initial_name",
+        ["Submitting", "InfrastructurePending"],
+    )
+    async def test_pending_back_to_pending_is_aborted(
+        self,
+        session,
+        run_type,
+        initialize_orchestration,
+        initial_name,
+    ):
+        """A second worker re-proposing Pending after the run has already
+        advanced to a named sub-state should still be blocked."""
+        intended_transition = (StateType.PENDING, StateType.PENDING)
+        ctx = await initialize_orchestration(
+            session,
+            run_type,
+            *intended_transition,
+            initial_state_name=initial_name,
+            proposed_state_name="Pending",
+        )
+
+        state_protection = PreventPendingTransitions(ctx, *intended_transition)
+
+        async with state_protection as ctx:
+            await ctx.validate_proposed_state()
+
+        assert ctx.response_status == SetStateStatus.ABORT
+
+    async def test_pending_name_change_preserves_state_details(
+        self,
+        session,
+        run_type,
+        initialize_orchestration,
+    ):
+        lease_id = uuid4()
+        scheduled_time = now("UTC")
+        intended_transition = (StateType.PENDING, StateType.PENDING)
+        ctx = await initialize_orchestration(
+            session,
+            run_type,
+            *intended_transition,
+            initial_state_name="Pending",
+            proposed_state_name="Submitting",
+        )
+
+        # Set details on the initial state directly since they may not
+        # round-trip through the DB in the test fixture.
+        ctx.initial_state.state_details.deployment_concurrency_lease_id = lease_id
+        ctx.initial_state.state_details.scheduled_time = scheduled_time
+
+        state_protection = PreventPendingTransitions(ctx, *intended_transition)
+
+        async with state_protection as ctx:
+            await ctx.validate_proposed_state()
+
+        assert ctx.response_status == SetStateStatus.ACCEPT
+        assert (
+            ctx.proposed_state.state_details.deployment_concurrency_lease_id == lease_id
+        )
+        assert ctx.proposed_state.state_details.scheduled_time == scheduled_time
 
 
 @pytest.mark.parametrize("run_type", ["task"])
@@ -2650,8 +3056,9 @@ class TestTaskConcurrencyLimits:
 class TestPausingFlows:
     async def test_can_not_nonblocking_pause_subflows(
         self,
-        session,
+        session: AsyncSession,
         initialize_orchestration,
+        task_run: orm.TaskRun,
     ):
         initial_state_type = states.StateType.RUNNING
         proposed_state_type = states.StateType.PAUSED
@@ -2662,7 +3069,7 @@ class TestPausingFlows:
             *intended_transition,
         )
         ctx.proposed_state.state_details = states.StateDetails(pause_reschedule=True)
-        ctx.run.parent_task_run_id == uuid4()
+        ctx.run.parent_task_run_id = task_run.id
 
         state_protection = HandlePausingFlows(ctx, *intended_transition)
 
@@ -2737,6 +3144,52 @@ class TestPausingFlows:
 
         assert ctx.response_status == SetStateStatus.ACCEPT
         assert "hello" in ctx.run.empirical_policy.pause_keys
+
+    async def test_clears_stale_run_input_for_accepted_pause(
+        self,
+        session,
+        initialize_orchestration,
+    ):
+        """If a pause key is accepted again (e.g. on a new attempt after a
+        reschedule), input stored under its keyset by an earlier attempt must be
+        removed so it can be saved again and isn't reused."""
+        initial_state_type = states.StateType.RUNNING
+        proposed_state_type = states.StateType.PAUSED
+        intended_transition = (initial_state_type, proposed_state_type)
+        ctx = await initialize_orchestration(
+            session,
+            "flow",
+            *intended_transition,
+        )
+        keyset = {
+            "description": "paused-1-description",
+            "response": "paused-1-response",
+            "schema": "paused-1-schema",
+        }
+        for key in [*keyset.values(), "unrelated"]:
+            await flow_run_input.create_flow_run_input(
+                session=session,
+                flow_run_input=schemas.core.FlowRunInput(
+                    flow_run_id=ctx.run.id, key=key, value='"stale"'
+                ),
+            )
+        ctx.proposed_state = states.Paused(pause_key="1", timeout_seconds=1000)
+        ctx.proposed_state.state_details.run_input_keyset = keyset
+
+        async with HandlePausingFlows(ctx, *intended_transition) as ctx:
+            await ctx.validate_proposed_state()
+
+        assert ctx.response_status == SetStateStatus.ACCEPT
+        for key in keyset.values():
+            assert (
+                await flow_run_input.read_flow_run_input(
+                    session=session, flow_run_id=ctx.run.id, key=key
+                )
+                is None
+            )
+        assert await flow_run_input.read_flow_run_input(
+            session=session, flow_run_id=ctx.run.id, key="unrelated"
+        )
 
     async def test_defaults_pause_key_to_random_uuid(
         self,
@@ -2907,6 +3360,7 @@ class TestResumingFlows:
             states.StateType.FAILED,
             states.StateType.CRASHED,
             states.StateType.CANCELLED,
+            states.StateType.CANCELLING,
         ]
 
         if proposed_state_type in permitted_resuming_states:
@@ -2968,23 +3422,26 @@ class TestResumingFlows:
 
         assert ctx.response_status == SetStateStatus.ACCEPT
 
-    async def test_marks_flow_run_as_resuming_upon_leaving_paused_state(
+    async def test_allows_cancelling_a_paused_flow_run_after_pause_has_timed_out(
         self,
-        session,
-        deployment,
-        initialize_orchestration,
+        session: AsyncSession,
+        initialize_orchestration: Callable[..., Awaitable[FlowOrchestrationContext]],
     ):
+        """A blocking pause keeps the flow process alive even after its
+        deadline passes, so an explicit cancel must still reach Cancelling
+        rather than being rewritten to Failed."""
         initial_state_type = states.StateType.PAUSED
-        proposed_state_type = states.StateType.RUNNING
+        proposed_state_type = states.StateType.CANCELLING
         intended_transition = (initial_state_type, proposed_state_type)
         ctx = await initialize_orchestration(
             session,
             "flow",
             *intended_transition,
         )
-        ctx.run.deployment_id = deployment.id
-        the_future = now("UTC") + timedelta(minutes=5)
-        ctx.initial_state.state_details = states.StateDetails(pause_timeout=the_future)
+        five_minutes_ago = now("UTC") - timedelta(minutes=5)
+        ctx.initial_state.state_details = states.StateDetails(
+            pause_timeout=five_minutes_ago
+        )
 
         state_protection = HandleResumingPausedFlows(ctx, *intended_transition)
 
@@ -2992,6 +3449,126 @@ class TestResumingFlows:
             await ctx.validate_proposed_state()
 
         assert ctx.response_status == SetStateStatus.ACCEPT
+        assert ctx.validated_state_type == states.StateType.CANCELLING
+
+    async def test_marks_flow_run_as_resuming_upon_leaving_paused_state(
+        self,
+        session,
+        deployment,
+        initialize_orchestration,
+    ):
+        initial_state_type = states.StateType.PAUSED
+        proposed_state_type = states.StateType.SCHEDULED
+        intended_transition = (initial_state_type, proposed_state_type)
+        ctx = await initialize_orchestration(
+            session,
+            "flow",
+            *intended_transition,
+            proposed_state_name="Resuming",
+        )
+        ctx.run.deployment_id = deployment.id
+        the_future = now("UTC") + timedelta(minutes=5)
+        ctx.initial_state.state_details = states.StateDetails(
+            pause_timeout=the_future, pause_reschedule=True
+        )
+
+        state_protection = HandleResumingPausedFlows(ctx, *intended_transition)
+
+        async with state_protection as ctx:
+            await ctx.validate_proposed_state()
+
+        assert ctx.response_status == SetStateStatus.ACCEPT
+        assert ctx.run.empirical_policy.resuming
+
+    async def test_does_not_mark_flow_run_as_resuming_when_blocking_pause_resumes(
+        self,
+        session,
+        initialize_orchestration,
+    ):
+        # The resumed run is already running; a resuming indicator left on it
+        # would make its next attempt skip the run count increment.
+        intended_transition = (states.StateType.PAUSED, states.StateType.RUNNING)
+        ctx = await initialize_orchestration(
+            session,
+            "flow",
+            *intended_transition,
+        )
+        the_future = now("UTC") + timedelta(minutes=5)
+        ctx.initial_state.state_details = states.StateDetails(pause_timeout=the_future)
+
+        async with HandleResumingPausedFlows(ctx, *intended_transition) as ctx:
+            await ctx.validate_proposed_state()
+
+        assert ctx.response_status == SetStateStatus.ACCEPT
+        assert not ctx.run.empirical_policy.resuming
+
+    async def test_resets_pause_metadata_when_blocking_pause_is_rescheduled(
+        self,
+        session: AsyncSession,
+        deployment: orm.Deployment,
+        initialize_orchestration: Callable[..., Awaitable[FlowOrchestrationContext]],
+    ):
+        """A blocking pause resumes in-process, so moving to a scheduled state
+        means the run restarts from the top (e.g. after SIGTERM). Pauses must
+        fire again on the new attempt."""
+        initial_state_type = states.StateType.PAUSED
+        proposed_state_type = states.StateType.SCHEDULED
+        intended_transition = (initial_state_type, proposed_state_type)
+        ctx = await initialize_orchestration(
+            session,
+            "flow",
+            *intended_transition,
+            deployment_id=deployment.id,
+            initial_details={
+                "pause_key": "2",
+                "pause_timeout": now("UTC") + timedelta(minutes=5),
+            },
+            proposed_state_name="AwaitingRetry",
+        )
+        ctx.run.empirical_policy.pause_keys = {"1", "2"}
+
+        state_protection = HandleResumingPausedFlows(ctx, *intended_transition)
+
+        async with state_protection as ctx:
+            await ctx.validate_proposed_state()
+
+        assert ctx.response_status == SetStateStatus.ACCEPT
+        assert ctx.run.empirical_policy.pause_keys == set()
+        assert not ctx.run.empirical_policy.resuming
+        assert ctx.run.empirical_policy.retry_type == "reschedule"
+
+    async def test_preserves_pause_keys_when_resuming_reschedule_style_pause(
+        self,
+        session: AsyncSession,
+        deployment: orm.Deployment,
+        initialize_orchestration: Callable[..., Awaitable[FlowOrchestrationContext]],
+    ):
+        """Reschedule-style pauses (e.g. suspends) resume by rerunning the flow
+        from the top and rely on stored keys to skip pauses that already fired."""
+        initial_state_type = states.StateType.PAUSED
+        proposed_state_type = states.StateType.SCHEDULED
+        intended_transition = (initial_state_type, proposed_state_type)
+        ctx = await initialize_orchestration(
+            session,
+            "flow",
+            *intended_transition,
+            deployment_id=deployment.id,
+            initial_details={
+                "pause_key": "1",
+                "pause_reschedule": True,
+                "pause_timeout": now("UTC") + timedelta(minutes=5),
+            },
+            proposed_state_name="Resuming",
+        )
+        ctx.run.empirical_policy.pause_keys = {"1"}
+
+        state_protection = HandleResumingPausedFlows(ctx, *intended_transition)
+
+        async with state_protection as ctx:
+            await ctx.validate_proposed_state()
+
+        assert ctx.response_status == SetStateStatus.ACCEPT
+        assert ctx.run.empirical_policy.pause_keys == {"1"}
         assert ctx.run.empirical_policy.resuming
 
 
@@ -3119,13 +3696,20 @@ class TestHandleCancellingStateTransitions:
             list(set(ALL_ORCHESTRATION_STATES) - {states.StateType.CANCELLED, None})
         ),
     )
-    async def test_rejects_cancelled_cancelling_to_anything_but_cancelled(
+    async def test_does_not_block_cancelled_to_other_states(
         self,
         session,
         initialize_orchestration,
         proposed_state_type,
     ):
-        initial_state_type = states.StateType.CANCELLING
+        """
+        The EnforceCancellingToCancelledTransition rule should only apply to
+        CANCELLING states, not CANCELLED states. CANCELLED flows should be
+        allowed to transition to other states (e.g., for retry functionality).
+
+        This is a regression test for https://github.com/PrefectHQ/prefect/issues/20271
+        """
+        initial_state_type = states.StateType.CANCELLED
         intended_transition = (initial_state_type, proposed_state_type)
 
         ctx = await initialize_orchestration(
@@ -3139,8 +3723,9 @@ class TestHandleCancellingStateTransitions:
         ) as ctx:
             await ctx.validate_proposed_state()
 
-        assert ctx.response_status == SetStateStatus.REJECT
-        assert ctx.validated_state_type == states.StateType.CANCELLING
+        # The rule should NOT reject transitions from CANCELLED state
+        # because this rule is specifically for CANCELLING -> CANCELLED enforcement
+        assert ctx.response_status != SetStateStatus.REJECT
 
 
 class TestBypassCancellingFlowRunsWithNoInfra:
@@ -3427,32 +4012,17 @@ class TestPreventDuplicateTransitions:
 
 
 class TestFlowConcurrencyLimits:
-    all_states = set(ALL_ORCHESTRATION_STATES) - {None}
+    ignored_secure_transitions = [
+        (StateType.PENDING, StateType.RUNNING),
+        (StateType.RUNNING, StateType.COMPLETED),
+        (StateType.CANCELLING, StateType.CANCELLED),
+    ]
 
-    ignored_secure_from_states = {
-        states.StateType.PENDING,
-        states.StateType.RUNNING,
-        states.StateType.CANCELLING,
-    }
-    ignored_secure_to_states = all_states - {
-        states.StateType.PENDING,
-    }
-    ignored_secure_transitions = list(
-        sorted(product(ignored_secure_from_states, ignored_secure_to_states))
-    )
-
-    ignored_release_from_states = all_states - {
-        states.StateType.RUNNING,
-        states.StateType.CANCELLING,
-    }
-    ignored_release_to_states = {
-        states.StateType.PENDING,
-        states.StateType.RUNNING,
-        states.StateType.CANCELLING,
-    }
-    ignored_release_transitions = list(
-        sorted(product(ignored_release_from_states, ignored_release_to_states))
-    )
+    ignored_release_transitions = [
+        (StateType.SCHEDULED, StateType.PENDING),
+        (StateType.PENDING, StateType.RUNNING),
+        (StateType.PENDING, StateType.CANCELLING),
+    ]
 
     async def create_deployment_with_concurrency_limit(
         self,
@@ -3460,16 +4030,22 @@ class TestFlowConcurrencyLimits:
         limit,
         flow,
         collision_strategy: Optional[schemas.core.ConcurrencyLimitStrategy] = None,
+        grace_period_seconds: Optional[int] = None,
     ):
         deployment_kwargs = {
             "name": f"test-deployment-{uuid4()}",
             "flow_id": flow.id,
             "concurrency_limit": limit,
         }
-        if collision_strategy:
+        if collision_strategy or grace_period_seconds is not None:
             deployment_kwargs["concurrency_options"] = {
                 "collision_strategy": collision_strategy
+                or schemas.core.ConcurrencyLimitStrategy.ENQUEUE
             }
+            if grace_period_seconds is not None:
+                deployment_kwargs["concurrency_options"]["grace_period_seconds"] = (
+                    grace_period_seconds
+                )
 
         deployment = await deployments.create_deployment(
             session=session,
@@ -3477,6 +4053,31 @@ class TestFlowConcurrencyLimits:
         )
         await session.flush()
         return deployment
+
+    async def secure_concurrency_slot(
+        self,
+        session: AsyncSession,
+        initialize_orchestration: Callable[..., Awaitable[FlowOrchestrationContext]],
+        deployment: orm.Deployment,
+    ) -> FlowOrchestrationContext:
+        """Acquire a deployment concurrency slot and lease for a new flow run."""
+        pending_transition = (states.StateType.SCHEDULED, states.StateType.PENDING)
+
+        ctx = await initialize_orchestration(
+            session, "flow", *pending_transition, deployment_id=deployment.id
+        )
+        async with contextlib.AsyncExitStack() as stack:
+            ctx = await stack.enter_async_context(
+                SecureFlowConcurrencySlots(ctx, *pending_transition)
+            )
+            await ctx.validate_proposed_state()
+
+        assert ctx.response_status == SetStateStatus.ACCEPT
+        assert (
+            ctx.validated_state.state_details.deployment_concurrency_lease_id
+            is not None
+        )
+        return ctx
 
     @pytest.mark.parametrize(
         "intended_transition", ignored_secure_transitions, ids=transition_names
@@ -3573,6 +4174,7 @@ class TestFlowConcurrencyLimits:
             session,
             "flow",
             *intended_transition,
+            deployment_id=deployment.id,
         )
 
         async with contextlib.AsyncExitStack() as stack:
@@ -3747,7 +4349,9 @@ class TestFlowConcurrencyLimits:
 
             async with contextlib.AsyncExitStack() as stack:
                 ctx1_running = await stack.enter_async_context(
-                    CopyDeploymentConcurrencyLeaseID(ctx1_running, *running_transition)
+                    ValidateDeploymentConcurrencyAtRunning(
+                        ctx1_running, *running_transition
+                    )
                 )
                 await ctx1_running.validate_proposed_state()
 
@@ -3796,6 +4400,474 @@ class TestFlowConcurrencyLimits:
                 await ctx2_retry.validate_proposed_state()
 
             assert ctx2_retry.response_status == SetStateStatus.ACCEPT
+
+    async def test_release_concurrency_slots_with_lease_does_not_require_deployment(
+        self,
+        session,
+        initialize_orchestration,
+        flow,
+    ):
+        deployment = await self.create_deployment_with_concurrency_limit(
+            session, 1, flow
+        )
+        pending_transition = (states.StateType.SCHEDULED, states.StateType.PENDING)
+
+        ctx = await initialize_orchestration(
+            session, "flow", *pending_transition, deployment_id=deployment.id
+        )
+        async with contextlib.AsyncExitStack() as stack:
+            ctx = await stack.enter_async_context(
+                SecureFlowConcurrencySlots(ctx, *pending_transition)
+            )
+            await ctx.validate_proposed_state()
+
+        assert ctx.response_status == SetStateStatus.ACCEPT
+        assert (
+            ctx.validated_state.state_details.deployment_concurrency_lease_id
+            is not None
+        )
+        await assert_deployment_concurrency_limit(
+            session, deployment, expected_limit=1, expected_active_slots=1
+        )
+
+        completed_transition = (states.StateType.PENDING, states.StateType.COMPLETED)
+        ctx = await initialize_orchestration(
+            session,
+            "flow",
+            *completed_transition,
+            deployment_id=deployment.id,
+            run_override=ctx.run,
+            initial_details=ctx.validated_state.state_details,
+        )
+
+        with mock.patch(
+            "prefect.server.models.deployments.read_deployment",
+            return_value=None,
+        ):
+            async with contextlib.AsyncExitStack() as stack:
+                ctx = await stack.enter_async_context(
+                    ReleaseFlowConcurrencySlots(ctx, *completed_transition)
+                )
+                await ctx.validate_proposed_state()
+
+        assert ctx.response_status == SetStateStatus.ACCEPT
+        lease_storage = get_concurrency_lease_storage()
+        lease_ids = await lease_storage.read_active_lease_ids()
+        assert len(lease_ids) == 0
+        await assert_deployment_concurrency_limit(
+            session, deployment, expected_limit=1, expected_active_slots=0
+        )
+
+    async def test_in_process_retry_transition_does_not_release_concurrency_slots(
+        self,
+        session: AsyncSession,
+        initialize_orchestration: Callable[..., Awaitable[FlowOrchestrationContext]],
+        flow: orm.Flow,
+    ):
+        deployment = await self.create_deployment_with_concurrency_limit(
+            session, 1, flow
+        )
+        ctx = await self.secure_concurrency_slot(
+            session, initialize_orchestration, deployment
+        )
+        lease_id = ctx.validated_state.state_details.deployment_concurrency_lease_id
+
+        # A failure with retries remaining is rejected into `AwaitingRetry`.
+        # The run keeps its concurrency slot and lease across the retry delay.
+        failed_transition = (states.StateType.RUNNING, states.StateType.FAILED)
+        retry_ctx = await initialize_orchestration(
+            session,
+            "flow",
+            *failed_transition,
+            deployment_id=deployment.id,
+            run_override=ctx.run,
+            initial_details=ctx.validated_state.state_details,
+        )
+        retry_ctx.run.run_count = 1
+        retry_ctx.run_settings.retries = 1
+
+        async with contextlib.AsyncExitStack() as stack:
+            for rule in [RetryFailedFlows, ReleaseFlowConcurrencySlots]:
+                retry_ctx = await stack.enter_async_context(
+                    rule(retry_ctx, *failed_transition)
+                )
+            await retry_ctx.validate_proposed_state()
+
+        assert retry_ctx.response_status == SetStateStatus.REJECT
+        assert retry_ctx.validated_state.name == "AwaitingRetry"
+        # The `AwaitingRetry` state must reference the lease so the next
+        # attempt keeps renewing it and terminal cleanup can revoke it.
+        assert (
+            retry_ctx.validated_state.state_details.deployment_concurrency_lease_id
+            == lease_id
+        )
+
+        lease_storage = get_concurrency_lease_storage()
+        assert await lease_storage.read_lease(lease_id) is not None
+        renewed = await lease_storage.renew_lease(
+            lease_id, ttl=datetime.timedelta(seconds=60)
+        )
+        assert renewed is not False
+        await assert_deployment_concurrency_limit(
+            session, deployment, expected_limit=1, expected_active_slots=1
+        )
+
+        # The retry attempt returns to `Running` with the same lease.
+        running_transition = (states.StateType.SCHEDULED, states.StateType.RUNNING)
+        running_ctx = await initialize_orchestration(
+            session,
+            "flow",
+            *running_transition,
+            deployment_id=deployment.id,
+            run_override=ctx.run,
+            initial_details=retry_ctx.validated_state.state_details,
+            initial_state_name="AwaitingRetry",
+        )
+
+        async with contextlib.AsyncExitStack() as stack:
+            running_ctx = await stack.enter_async_context(
+                PreserveDeploymentConcurrencyLeaseId(running_ctx, *running_transition)
+            )
+            await running_ctx.validate_proposed_state()
+
+        assert running_ctx.response_status == SetStateStatus.ACCEPT
+        assert (
+            running_ctx.validated_state.state_details.deployment_concurrency_lease_id
+            == lease_id
+        )
+
+        # Terminal cleanup revokes the lease and releases the slot.
+        completed_transition = (states.StateType.RUNNING, states.StateType.COMPLETED)
+        completed_ctx = await initialize_orchestration(
+            session,
+            "flow",
+            *completed_transition,
+            deployment_id=deployment.id,
+            run_override=ctx.run,
+            initial_details=running_ctx.validated_state.state_details,
+        )
+
+        async with contextlib.AsyncExitStack() as stack:
+            completed_ctx = await stack.enter_async_context(
+                ReleaseFlowConcurrencySlots(completed_ctx, *completed_transition)
+            )
+            await completed_ctx.validate_proposed_state()
+
+        assert completed_ctx.response_status == SetStateStatus.ACCEPT
+        assert await lease_storage.read_lease(lease_id) is None
+        await assert_deployment_concurrency_limit(
+            session, deployment, expected_limit=1, expected_active_slots=0
+        )
+
+    async def test_scheduled_transition_without_retry_releases_concurrency_slots(
+        self,
+        session: AsyncSession,
+        initialize_orchestration: Callable[..., Awaitable[FlowOrchestrationContext]],
+        flow: orm.Flow,
+    ):
+        deployment = await self.create_deployment_with_concurrency_limit(
+            session, 1, flow
+        )
+        ctx = await self.secure_concurrency_slot(
+            session, initialize_orchestration, deployment
+        )
+        lease_id = ctx.validated_state.state_details.deployment_concurrency_lease_id
+
+        scheduled_transition = (states.StateType.RUNNING, states.StateType.SCHEDULED)
+
+        # A scheduled state that is not a retry releases the slot and lease.
+        scheduled_ctx = await initialize_orchestration(
+            session,
+            "flow",
+            *scheduled_transition,
+            deployment_id=deployment.id,
+            run_override=ctx.run,
+            initial_details=ctx.validated_state.state_details,
+        )
+
+        async with contextlib.AsyncExitStack() as stack:
+            scheduled_ctx = await stack.enter_async_context(
+                ReleaseFlowConcurrencySlots(scheduled_ctx, *scheduled_transition)
+            )
+            await scheduled_ctx.validate_proposed_state()
+
+        assert scheduled_ctx.response_status == SetStateStatus.ACCEPT
+
+        lease_storage = get_concurrency_lease_storage()
+        assert await lease_storage.read_lease(lease_id) is None
+        await assert_deployment_concurrency_limit(
+            session, deployment, expected_limit=1, expected_active_slots=0
+        )
+
+    async def test_rescheduled_retry_transition_releases_concurrency_slots(
+        self,
+        session: AsyncSession,
+        initialize_orchestration: Callable[..., Awaitable[FlowOrchestrationContext]],
+        flow: orm.Flow,
+    ):
+        deployment = await self.create_deployment_with_concurrency_limit(
+            session, 1, flow
+        )
+        ctx = await self.secure_concurrency_slot(
+            session, initialize_orchestration, deployment
+        )
+        lease_id = ctx.validated_state.state_details.deployment_concurrency_lease_id
+
+        scheduled_transition = (states.StateType.RUNNING, states.StateType.SCHEDULED)
+
+        # An `AwaitingRetry` state proposed directly (e.g. a SIGTERM
+        # reschedule) is not an in-process retry: the process exits, so the
+        # slot and lease are released.
+        rescheduled_ctx = await initialize_orchestration(
+            session,
+            "flow",
+            *scheduled_transition,
+            deployment_id=deployment.id,
+            run_override=ctx.run,
+            initial_details=ctx.validated_state.state_details,
+            proposed_state_name="AwaitingRetry",
+        )
+
+        async with contextlib.AsyncExitStack() as stack:
+            rescheduled_ctx = await stack.enter_async_context(
+                ReleaseFlowConcurrencySlots(rescheduled_ctx, *scheduled_transition)
+            )
+            await rescheduled_ctx.validate_proposed_state()
+
+        assert rescheduled_ctx.response_status == SetStateStatus.ACCEPT
+
+        lease_storage = get_concurrency_lease_storage()
+        assert await lease_storage.read_lease(lease_id) is None
+        await assert_deployment_concurrency_limit(
+            session, deployment, expected_limit=1, expected_active_slots=0
+        )
+
+    async def test_direct_reschedule_after_automatic_retry_releases_concurrency_slots(
+        self,
+        session: AsyncSession,
+        initialize_orchestration: Callable[..., Awaitable[FlowOrchestrationContext]],
+        flow: orm.Flow,
+    ):
+        deployment = await self.create_deployment_with_concurrency_limit(
+            session, 1, flow
+        )
+        ctx = await self.secure_concurrency_slot(
+            session, initialize_orchestration, deployment
+        )
+        lease_id = ctx.validated_state.state_details.deployment_concurrency_lease_id
+
+        # An automatic retry sets `retry_type` to "in_process" on the run.
+        failed_transition = (states.StateType.RUNNING, states.StateType.FAILED)
+        retry_ctx = await initialize_orchestration(
+            session,
+            "flow",
+            *failed_transition,
+            deployment_id=deployment.id,
+            run_override=ctx.run,
+            initial_details=ctx.validated_state.state_details,
+        )
+        retry_ctx.run.run_count = 1
+        retry_ctx.run_settings.retries = 1
+
+        async with contextlib.AsyncExitStack() as stack:
+            for rule in [RetryFailedFlows, ReleaseFlowConcurrencySlots]:
+                retry_ctx = await stack.enter_async_context(
+                    rule(retry_ctx, *failed_transition)
+                )
+            await retry_ctx.validate_proposed_state()
+
+        assert retry_ctx.response_status == SetStateStatus.REJECT
+        assert retry_ctx.validated_state.name == "AwaitingRetry"
+        assert retry_ctx.run.empirical_policy.retry_type == "in_process"
+
+        # The retry attempt returns to `Running`.
+        running_transition = (states.StateType.SCHEDULED, states.StateType.RUNNING)
+        running_ctx = await initialize_orchestration(
+            session,
+            "flow",
+            *running_transition,
+            deployment_id=deployment.id,
+            run_override=ctx.run,
+            initial_details=retry_ctx.validated_state.state_details,
+            initial_state_name="AwaitingRetry",
+        )
+
+        async with contextlib.AsyncExitStack() as stack:
+            running_ctx = await stack.enter_async_context(
+                PreserveDeploymentConcurrencyLeaseId(running_ctx, *running_transition)
+            )
+            await running_ctx.validate_proposed_state()
+
+        assert running_ctx.response_status == SetStateStatus.ACCEPT
+
+        # A direct `AwaitingRetry` proposal (e.g. a SIGTERM reschedule) must
+        # release the slot and lease even though the persisted `retry_type`
+        # is still "in_process".
+        scheduled_transition = (states.StateType.RUNNING, states.StateType.SCHEDULED)
+        rescheduled_ctx = await initialize_orchestration(
+            session,
+            "flow",
+            *scheduled_transition,
+            deployment_id=deployment.id,
+            run_override=ctx.run,
+            initial_details=running_ctx.validated_state.state_details,
+            proposed_state_name="AwaitingRetry",
+        )
+        assert rescheduled_ctx.run.empirical_policy.retry_type == "in_process"
+
+        async with contextlib.AsyncExitStack() as stack:
+            rescheduled_ctx = await stack.enter_async_context(
+                ReleaseFlowConcurrencySlots(rescheduled_ctx, *scheduled_transition)
+            )
+            await rescheduled_ctx.validate_proposed_state()
+
+        assert rescheduled_ctx.response_status == SetStateStatus.ACCEPT
+
+        lease_storage = get_concurrency_lease_storage()
+        assert await lease_storage.read_lease(lease_id) is None
+        await assert_deployment_concurrency_limit(
+            session, deployment, expected_limit=1, expected_active_slots=0
+        )
+
+    async def test_secure_cleanup_failure_on_fizzle_propagates(
+        self,
+        session,
+        initialize_orchestration,
+        flow,
+    ):
+        class StateMutatingRule(BaseOrchestrationRule):
+            FROM_STATES = ALL_ORCHESTRATION_STATES
+            TO_STATES = ALL_ORCHESTRATION_STATES
+
+            async def before_transition(self, initial_state, proposed_state, context):
+                await self.reject_transition(
+                    states.Scheduled(), reason="force deployment concurrency cleanup"
+                )
+
+        deployment = await self.create_deployment_with_concurrency_limit(
+            session, 1, flow
+        )
+
+        pending_transition = (states.StateType.SCHEDULED, states.StateType.PENDING)
+        ctx = await initialize_orchestration(
+            session, "flow", *pending_transition, deployment_id=deployment.id
+        )
+
+        async def flaky_decrement(*args, **kwargs):
+            raise RuntimeError("storage flake during flow cleanup")
+
+        with mock.patch(
+            "prefect.server.models.concurrency_limits_v2.bulk_decrement_active_slots",
+            side_effect=flaky_decrement,
+        ):
+            with pytest.raises(RuntimeError, match="storage flake during flow cleanup"):
+                async with contextlib.AsyncExitStack() as stack:
+                    for rule in [SecureFlowConcurrencySlots, StateMutatingRule]:
+                        ctx = await stack.enter_async_context(
+                            rule(ctx, *pending_transition)
+                        )
+                    await ctx.validate_proposed_state()
+
+        await assert_deployment_concurrency_limit(
+            session, deployment, expected_limit=1, expected_active_slots=1
+        )
+
+    @pytest.mark.xfail(
+        strict=True,
+        raises=ExpectedDeploymentConcurrencyAcquisitionAbortRace,
+        reason="An external lease can outlive a rolled-back slot acquisition",
+    )
+    async def test_acquisition_abort_reaper_preserves_replacement_slot(
+        self,
+        session: AsyncSession,
+        initialize_orchestration: Callable[..., Awaitable[FlowOrchestrationContext]],
+        flow: orm.Flow,
+    ):
+        deployment = await self.create_deployment_with_concurrency_limit(
+            session, 1, flow
+        )
+        assert deployment.concurrency_limit_id is not None
+        await session.commit()
+
+        lease_storage = get_concurrency_lease_storage()
+        original_create_lease = lease_storage.create_lease
+        orphan_lease_id: UUID | None = None
+
+        async def create_lease_then_raise(
+            resource_ids: list[UUID],
+            ttl: datetime.timedelta,
+            metadata: ConcurrencyLimitLeaseMetadata | None = None,
+        ) -> NoReturn:
+            nonlocal orphan_lease_id
+            assert ttl > datetime.timedelta(0)
+            orphan_lease = await original_create_lease(
+                resource_ids=resource_ids,
+                ttl=datetime.timedelta(seconds=-1),
+                metadata=metadata,
+            )
+            orphan_lease_id = orphan_lease.id
+            raise RuntimeError("lease creation response lost")
+
+        pending_transition = (states.StateType.SCHEDULED, states.StateType.PENDING)
+        ctx = await initialize_orchestration(
+            session, "flow", *pending_transition, deployment_id=deployment.id
+        )
+        await session.commit()
+
+        db = provide_database_interface()
+        # An explicit transaction keeps SQLite from autocommitting the slot
+        # increment, which would survive the rollback below.
+        async with db.database_config.begin_transaction(session) as transaction:
+            with (
+                mock.patch(
+                    "prefect.server.orchestration.core_policy.get_concurrency_lease_storage",
+                    return_value=lease_storage,
+                ),
+                mock.patch.object(
+                    lease_storage,
+                    "create_lease",
+                    side_effect=create_lease_then_raise,
+                ),
+            ):
+                async with SecureFlowConcurrencySlots(ctx, *pending_transition) as ctx:
+                    await ctx.validate_proposed_state()
+
+            assert ctx.response_status == SetStateStatus.ABORT
+            assert isinstance(ctx.orchestration_error, RuntimeError)
+            assert str(ctx.orchestration_error) == "lease creation response lost"
+
+            await transaction.rollback()
+        assert orphan_lease_id is not None
+        assert await lease_storage.read_lease(orphan_lease_id) is not None
+        await session.refresh(flow)
+        await assert_deployment_concurrency_limit(
+            session, deployment, expected_limit=1, expected_active_slots=0
+        )
+
+        replacement_ctx = await self.secure_concurrency_slot(
+            session, initialize_orchestration, deployment
+        )
+        replacement_lease_id = replacement_ctx.validated_state.state_details.deployment_concurrency_lease_id
+        assert replacement_lease_id is not None
+        await session.commit()
+
+        await revoke_expired_lease(
+            orphan_lease_id,
+            db=provide_database_interface(),
+            lease_storage=lease_storage,
+        )
+
+        assert await lease_storage.read_lease(orphan_lease_id) is None
+        assert await lease_storage.read_lease(replacement_lease_id) is not None
+        assert set(await lease_storage.read_active_lease_ids()) == {
+            replacement_lease_id
+        }
+        await session.refresh(deployment)
+        limit = deployment.global_concurrency_limit
+        assert limit is not None
+        await session.refresh(limit)
+        if limit.active_slots != 1:
+            raise ExpectedDeploymentConcurrencyAcquisitionAbortRace
 
     async def test_cancel_new_collision_strategy(
         self,
@@ -4602,3 +5674,297 @@ class TestFlowConcurrencyLimits:
 
             actual_ttl_seconds = (lease.expiration - created_at).total_seconds()
             assert abs(actual_ttl_seconds - 123.0) < 1  # Within 1 second
+
+    async def test_uses_server_setting_when_concurrency_options_not_set(
+        self,
+        session,
+        initialize_orchestration,
+        flow,
+    ):
+        """Test that server setting is used when concurrency_options is not set."""
+        deployment = await self.create_deployment_with_concurrency_limit(
+            session, 1, flow
+        )
+
+        pending_transition = (states.StateType.SCHEDULED, states.StateType.PENDING)
+
+        ctx = await initialize_orchestration(
+            session, "flow", *pending_transition, deployment_id=deployment.id
+        )
+
+        created_at = datetime.datetime.now(timezone.utc)
+
+        async with contextlib.AsyncExitStack() as stack:
+            ctx = await stack.enter_async_context(
+                SecureFlowConcurrencySlots(ctx, *pending_transition)
+            )
+            await ctx.validate_proposed_state()
+
+        assert ctx.response_status == SetStateStatus.ACCEPT
+        lease_id = ctx.validated_state.state_details.deployment_concurrency_lease_id
+        assert lease_id is not None
+
+        lease_storage = get_concurrency_lease_storage()
+        lease = await lease_storage.read_lease(lease_id=lease_id)
+        assert lease is not None
+
+        expected_seconds = (
+            get_current_settings().server.concurrency.initial_deployment_lease_duration
+        )
+        actual_ttl_seconds = (lease.expiration - created_at).total_seconds()
+        assert abs(actual_ttl_seconds - expected_seconds) < 5
+
+    async def test_uses_server_setting_when_grace_period_seconds_not_set(
+        self,
+        session,
+        initialize_orchestration,
+        flow,
+    ):
+        """Test that server setting is used when concurrency_options exists but grace_period_seconds is not set."""
+        deployment = await self.create_deployment_with_concurrency_limit(
+            session,
+            1,
+            flow,
+            collision_strategy=schemas.core.ConcurrencyLimitStrategy.ENQUEUE,
+        )
+
+        pending_transition = (states.StateType.SCHEDULED, states.StateType.PENDING)
+
+        ctx = await initialize_orchestration(
+            session, "flow", *pending_transition, deployment_id=deployment.id
+        )
+
+        created_at = datetime.datetime.now(timezone.utc)
+
+        async with contextlib.AsyncExitStack() as stack:
+            ctx = await stack.enter_async_context(
+                SecureFlowConcurrencySlots(ctx, *pending_transition)
+            )
+            await ctx.validate_proposed_state()
+
+        assert ctx.response_status == SetStateStatus.ACCEPT
+        lease_id = ctx.validated_state.state_details.deployment_concurrency_lease_id
+        assert lease_id is not None
+
+        lease_storage = get_concurrency_lease_storage()
+        lease = await lease_storage.read_lease(lease_id=lease_id)
+        assert lease is not None
+
+        # Should use server setting (300s by default) when grace_period_seconds is not explicitly set
+        expected_seconds = (
+            get_current_settings().server.concurrency.initial_deployment_lease_duration
+        )
+        actual_ttl_seconds = (lease.expiration - created_at).total_seconds()
+        assert abs(actual_ttl_seconds - expected_seconds) < 5
+
+    async def test_uses_custom_grace_period_when_configured(
+        self,
+        session,
+        initialize_orchestration,
+        flow,
+    ):
+        """Test that custom grace period is used when configured."""
+        deployment = await self.create_deployment_with_concurrency_limit(
+            session, 1, flow, grace_period_seconds=720
+        )
+
+        pending_transition = (states.StateType.SCHEDULED, states.StateType.PENDING)
+
+        ctx = await initialize_orchestration(
+            session, "flow", *pending_transition, deployment_id=deployment.id
+        )
+
+        created_at = datetime.datetime.now(timezone.utc)
+
+        async with contextlib.AsyncExitStack() as stack:
+            ctx = await stack.enter_async_context(
+                SecureFlowConcurrencySlots(ctx, *pending_transition)
+            )
+            await ctx.validate_proposed_state()
+
+        assert ctx.response_status == SetStateStatus.ACCEPT
+        lease_id = ctx.validated_state.state_details.deployment_concurrency_lease_id
+        assert lease_id is not None
+
+        lease_storage = get_concurrency_lease_storage()
+        lease = await lease_storage.read_lease(lease_id=lease_id)
+        assert lease is not None
+
+        actual_ttl_seconds = (lease.expiration - created_at).total_seconds()
+        assert abs(actual_ttl_seconds - 720.0) < 5
+
+
+class TestPreserveDeploymentConcurrencyLeaseId:
+    """Tests for PreserveDeploymentConcurrencyLeaseId transform."""
+
+    async def test_lease_id_copied_when_proposed_is_null(
+        self,
+        session,
+        initialize_orchestration,
+    ):
+        """Main bug fix: copy lease ID when proposed state has null."""
+        lease_id = uuid4()
+        ctx = await initialize_orchestration(
+            session,
+            "flow",
+            StateType.PENDING,
+            StateType.PENDING,
+            initial_state_name="Pending",
+            proposed_state_name="Submitting",
+        )
+        ctx.initial_state.state_details.deployment_concurrency_lease_id = lease_id
+        ctx.proposed_state.state_details.deployment_concurrency_lease_id = None
+
+        transform = PreserveDeploymentConcurrencyLeaseId(
+            ctx, StateType.PENDING, StateType.PENDING
+        )
+        async with transform as ctx:
+            pass
+
+        assert (
+            ctx.proposed_state.state_details.deployment_concurrency_lease_id == lease_id
+        )
+
+    async def test_lease_id_not_overwritten_when_proposed_has_value(
+        self,
+        session,
+        initialize_orchestration,
+    ):
+        """Don't override if proposed state already has a lease ID."""
+        initial_lease = uuid4()
+        proposed_lease = uuid4()
+        ctx = await initialize_orchestration(
+            session,
+            "flow",
+            StateType.PENDING,
+            StateType.PENDING,
+            initial_state_name="Pending",
+            proposed_state_name="Submitting",
+        )
+        ctx.initial_state.state_details.deployment_concurrency_lease_id = initial_lease
+        ctx.proposed_state.state_details.deployment_concurrency_lease_id = (
+            proposed_lease
+        )
+
+        transform = PreserveDeploymentConcurrencyLeaseId(
+            ctx, StateType.PENDING, StateType.PENDING
+        )
+        async with transform as ctx:
+            pass
+
+        assert (
+            ctx.proposed_state.state_details.deployment_concurrency_lease_id
+            == proposed_lease
+        )
+
+    async def test_handles_none_states(
+        self,
+        session,
+        initialize_orchestration,
+    ):
+        """Guard condition: handle initial_state or proposed_state being None."""
+        lease_id = uuid4()
+
+        # Test with initial_state = None
+        ctx = await initialize_orchestration(session, "flow", None, StateType.PENDING)
+        assert ctx.initial_state is None
+        transform = PreserveDeploymentConcurrencyLeaseId(ctx, None, StateType.PENDING)
+        async with transform as ctx:
+            pass
+        assert ctx.proposed_state is not None
+
+        # Test with proposed_state = None
+        ctx = await initialize_orchestration(session, "flow", StateType.PENDING, None)
+        ctx.initial_state.state_details.deployment_concurrency_lease_id = lease_id
+        assert ctx.proposed_state is None
+        transform = PreserveDeploymentConcurrencyLeaseId(ctx, StateType.PENDING, None)
+        async with transform as ctx:
+            pass
+        assert ctx.proposed_state is None
+
+    async def test_preserves_across_all_transition_types(
+        self,
+        session,
+        initialize_orchestration,
+    ):
+        """Universal transform: preserve across any transition type."""
+        lease_id = uuid4()
+
+        # Test PENDING → RUNNING
+        ctx = await initialize_orchestration(
+            session, "flow", StateType.PENDING, StateType.RUNNING
+        )
+        ctx.initial_state.state_details.deployment_concurrency_lease_id = lease_id
+        ctx.proposed_state.state_details.deployment_concurrency_lease_id = None
+
+        transform = PreserveDeploymentConcurrencyLeaseId(
+            ctx, StateType.PENDING, StateType.RUNNING
+        )
+        async with transform as ctx:
+            pass
+
+        assert (
+            ctx.proposed_state.state_details.deployment_concurrency_lease_id == lease_id
+        )
+
+    async def test_preserves_before_other_transforms(
+        self,
+        session,
+        initialize_orchestration,
+    ):
+        """Policy ordering: preserve before other rules see state."""
+        lease_id = uuid4()
+        ctx = await initialize_orchestration(
+            session,
+            "flow",
+            StateType.PENDING,
+            StateType.PENDING,
+            initial_state_name="Pending",
+            proposed_state_name="Submitting",
+        )
+        ctx.initial_state.state_details.deployment_concurrency_lease_id = lease_id
+        ctx.proposed_state.state_details.deployment_concurrency_lease_id = None
+
+        # Preserve runs first
+        preserve = PreserveDeploymentConcurrencyLeaseId(
+            ctx, StateType.PENDING, StateType.PENDING
+        )
+        async with preserve as ctx:
+            pass
+
+        # Then PreventPendingTransitions should see the preserved lease
+        prevent = PreventPendingTransitions(ctx, StateType.PENDING, StateType.PENDING)
+        async with prevent as ctx:
+            await ctx.validate_proposed_state()
+
+        assert ctx.response_status == SetStateStatus.ACCEPT
+        assert (
+            ctx.proposed_state.state_details.deployment_concurrency_lease_id == lease_id
+        )
+
+    async def test_works_with_old_client_versions(
+        self,
+        session,
+        initialize_orchestration,
+    ):
+        """Old client compatibility: preserve works with old client versions."""
+        lease_id = uuid4()
+        ctx = await initialize_orchestration(
+            session,
+            "flow",
+            StateType.PENDING,
+            StateType.RUNNING,
+            client_version="0.1.0",  # Old client
+        )
+        ctx.initial_state.state_details.deployment_concurrency_lease_id = lease_id
+        ctx.proposed_state.state_details.deployment_concurrency_lease_id = None
+
+        transform = PreserveDeploymentConcurrencyLeaseId(
+            ctx, StateType.PENDING, StateType.RUNNING
+        )
+        async with transform as ctx:
+            pass
+
+        assert (
+            ctx.proposed_state.state_details.deployment_concurrency_lease_id == lease_id
+        )

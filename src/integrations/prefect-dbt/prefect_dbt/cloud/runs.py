@@ -2,12 +2,13 @@
 
 import asyncio
 from enum import Enum
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any
 
 from httpx import HTTPStatusError
 from typing_extensions import Literal
 
 from prefect import flow, task
+from prefect.cache_policies import NO_CACHE
 from prefect.logging import get_run_logger
 from prefect_dbt.cloud.credentials import DbtCloudCredentials
 from prefect_dbt.cloud.exceptions import (
@@ -38,20 +39,21 @@ class DbtCloudJobRunStatus(Enum):
         return status_code in [cls.SUCCESS.value, cls.FAILED.value, cls.CANCELLED.value]
 
 
+# Use NO_CACHE to ensure fresh status data on each call during polling loops
 @task(
     name="Get dbt Cloud job run details",
     description="Retrieves details of a dbt Cloud job run "
     "for the run with the given run_id.",
     retries=3,
     retry_delay_seconds=10,
+    cache_policy=NO_CACHE,
 )
 async def get_dbt_cloud_run_info(
     dbt_cloud_credentials: DbtCloudCredentials,
     run_id: int,
-    include_related: Optional[
-        List[Literal["trigger", "job", "debug_logs", "run_steps"]]
-    ] = None,
-) -> Dict:
+    include_related: list[Literal["trigger", "job", "debug_logs", "run_steps"]]
+    | None = None,
+) -> dict:
     """
     A task to retrieve information about a dbt Cloud job run.
 
@@ -103,8 +105,8 @@ async def get_dbt_cloud_run_info(
     retry_delay_seconds=10,
 )
 async def list_dbt_cloud_run_artifacts(
-    dbt_cloud_credentials: DbtCloudCredentials, run_id: int, step: Optional[int] = None
-) -> List[str]:
+    dbt_cloud_credentials: DbtCloudCredentials, run_id: int, step: int | None = None
+) -> list[str]:
     """
     A task to list the artifact files generated for a completed run.
 
@@ -157,8 +159,8 @@ async def get_dbt_cloud_run_artifact(
     dbt_cloud_credentials: DbtCloudCredentials,
     run_id: int,
     path: str,
-    step: Optional[int] = None,
-) -> Union[Dict, str]:
+    step: int | None = None,
+) -> dict | str:
     """
     A task to get an artifact generated for a completed run. The requested artifact
     is saved to a file in the current working directory.
@@ -249,7 +251,7 @@ async def wait_for_dbt_cloud_job_run(
     dbt_cloud_credentials: DbtCloudCredentials,
     max_wait_seconds: int = 900,
     poll_frequency_seconds: int = 10,
-) -> Tuple[DbtCloudJobRunStatus, Dict]:
+) -> tuple[DbtCloudJobRunStatus, dict]:
     """
     Waits for the given dbt Cloud job run to finish running.
 
@@ -299,5 +301,5 @@ async def wait_for_dbt_cloud_job_run(
 
     raise DbtCloudJobRunTimedOut(
         f"Max wait time of {max_wait_seconds} seconds exceeded while waiting "
-        "for job run with ID {run_id}"
+        f"for job run with ID {run_id}"
     )

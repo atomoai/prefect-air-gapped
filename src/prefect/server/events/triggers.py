@@ -4,6 +4,7 @@ to act on them based on the automations that users have set up.
 """
 
 import asyncio
+import fnmatch
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import timedelta
 from typing import (
@@ -28,6 +29,7 @@ from prefect.logging import get_logger
 from prefect.server.database import PrefectDBInterface, db_injector
 from prefect.server.events import messaging
 from prefect.server.events.actions import ServerActionTypes
+from prefect.server.events.models import automation_held_events
 from prefect.server.events.models.automations import (
     AUTOMATION_CHANGES_CHANNEL,
     AutomationChangeEvent,
@@ -35,6 +37,7 @@ from prefect.server.events.models.automations import (
     read_automation,
 )
 from prefect.server.events.models.composite_trigger_child_firing import (
+    acquire_composite_trigger_lock,
     clear_child_firings,
     clear_old_child_firings,
     get_child_firings,
@@ -74,6 +77,9 @@ logger: "logging.Logger" = get_logger(__name__)
 
 AutomationID: TypeAlias = UUID
 TriggerID: TypeAlias = UUID
+AutomationStateSnapshot: TypeAlias = Tuple[
+    Optional[prefect.types._datetime.DateTime], int
+]
 
 
 AUTOMATION_BUCKET_BATCH_SIZE = 500
@@ -147,6 +153,10 @@ async def evaluate(
             extra=logging_context,
         )
         return bucket
+
+    # increment_bucket replaces the bucket's last_event, and the proactive same-event
+    # reset below may keep the one it replaced as the next window's firing context.
+    previous_last_event = bucket.last_event
 
     if count and (trigger.immediate or bucket.start <= now < bucket.end):
         # we are still within the automation time period, so spend the count in the
@@ -225,6 +235,11 @@ async def evaluate(
         #
         # If we've already reached the proactive threshold, we need to remove the
         # current bucket and start a new one for the latest event.
+        #
+        # The new window counts its `expect`-only events, such as a terminal flow
+        # run state that races the final heartbeat, from the held events, because
+        # every one of them is held whatever order they were evaluated in.  The
+        # count in the current bucket cannot be split by when each event occurred.
         if (
             triggering_event
             and trigger.posture == Posture.Proactive
@@ -233,6 +248,16 @@ async def evaluate(
             and trigger.expects(triggering_event.event)
         ):
             await remove_bucket(session, bucket)
+
+            last_event = triggering_event
+            if (
+                previous_last_event
+                and trigger.expects(previous_last_event.event)
+                and not trigger.starts_after(previous_last_event.event)
+                and previous_last_event.occurred >= triggering_event.occurred
+            ):
+                last_event = previous_last_event
+
             return await start_new_bucket(
                 session,
                 trigger,
@@ -240,7 +265,7 @@ async def evaluate(
                 start=triggering_event.occurred,
                 end=triggering_event.occurred + trigger.within,
                 count=0,
-                last_event=triggering_event,
+                last_event=last_event,
             )
 
         return bucket
@@ -346,6 +371,11 @@ async def evaluate_composite_trigger(session: AsyncSession, firing: Firing) -> N
         )
         return
 
+    # Acquire an advisory lock to serialize concurrent evaluations for this
+    # compound trigger. This prevents a race condition where multiple child
+    # triggers fire concurrently and neither transaction sees both firings.
+    await acquire_composite_trigger_lock(session, trigger)
+
     # If we're only looking within a certain time horizon, remove any older firings that
     # should no longer be considered as satisfying this trigger
     if trigger.within is not None:
@@ -382,8 +412,27 @@ async def evaluate_composite_trigger(session: AsyncSession, firing: Firing) -> N
             },
         )
 
-        # clear by firing id
-        await clear_child_firings(session, trigger, firing_ids=list(firing_ids))
+        # Clear by firing id, and only proceed if we won the race to claim them.
+        # This prevents double-firing when multiple workers evaluate concurrently.
+        deleted_ids = await clear_child_firings(
+            session, trigger, firing_ids=list(firing_ids)
+        )
+
+        if deleted_ids != firing_ids:
+            logger.debug(
+                "Composite trigger %s skipped fire; expected to delete %s firings, "
+                "actually deleted %s (another worker likely claimed them)",
+                trigger.id,
+                len(firing_ids),
+                len(deleted_ids),
+                extra={
+                    "automation": automation.id,
+                    "trigger": trigger.id,
+                    "expected_firing_ids": sorted(str(f) for f in firing_ids),
+                    "deleted_firing_ids": sorted(str(f) for f in deleted_ids),
+                },
+            )
+            return
 
         await fire(
             session,
@@ -411,21 +460,37 @@ async def act(firing: Firing) -> None:
     }
     await messaging.publish(state_change_events.values())
 
-    # By default, all `automation.actions` are fired
-    source_actions: List[Tuple[Optional[ReceivedEvent], ServerActionTypes]] = [
-        (firing.triggering_event, action) for action in automation.actions
+    # Determine the primary state change event ID for linking action events back to
+    # the automation.triggered or automation.resolved event. Prefer Triggered over
+    # Resolved when both are present.
+    primary_state_change_event = state_change_events.get(
+        TriggerState.Triggered
+    ) or state_change_events.get(TriggerState.Resolved)
+    primary_state_change_event_id = (
+        primary_state_change_event.id if primary_state_change_event else None
+    )
+
+    # By default, all `automation.actions` are fired. Each tuple contains:
+    # (triggering_event, action, automation_triggered_event_id)
+    source_actions: List[
+        Tuple[Optional[ReceivedEvent], ServerActionTypes, UUID | None]
+    ] = [
+        (firing.triggering_event, action, primary_state_change_event_id)
+        for action in automation.actions
     ]
 
     # Conditionally add in actions that fire on specific trigger states
     if TriggerState.Triggered in firing.trigger_states:
+        triggered_event = state_change_events[TriggerState.Triggered]
         source_actions += [
-            (state_change_events[TriggerState.Triggered], action)
+            (triggered_event, action, triggered_event.id)
             for action in automation.actions_on_trigger
         ]
 
     if TriggerState.Resolved in firing.trigger_states:
+        resolved_event = state_change_events[TriggerState.Resolved]
         source_actions += [
-            (state_change_events[TriggerState.Resolved], action)
+            (resolved_event, action, resolved_event.id)
             for action in automation.actions_on_resolve
         ]
 
@@ -438,8 +503,13 @@ async def act(firing: Firing) -> None:
             triggering_event=action_triggering_event,
             action=action,
             action_index=index,
+            automation_triggered_event_id=automation_triggered_event_id,
         )
-        for index, (action_triggering_event, action) in enumerate(source_actions)
+        for index, (
+            action_triggering_event,
+            action,
+            automation_triggered_event_id,
+        ) in enumerate(source_actions)
     ]
 
     async with messaging.create_actions_publisher() as publisher:
@@ -544,9 +614,20 @@ async def reactive_evaluation(event: ReceivedEvent, depth: int = 0) -> None:
 
             bucketing_key = trigger.bucketing_key(event)
 
-            async with automations_session(begin_transaction=True) as session:
+            # `with_for_update=True` makes SQLite start with `BEGIN IMMEDIATE` so the
+            # write lock is held before the bucket is read; a deferred transaction
+            # that reads first cannot be upgraded to a write if another connection
+            # commits in between and fails immediately with "database is locked".
+            async with automations_session(
+                begin_transaction=True, with_for_update=True
+            ) as session:
                 try:
                     bucket: Optional["ORMAutomationBucket"] = None
+
+                    if automation_held_events.holds_expect_events(trigger):
+                        await automation_held_events.acquire_bucketing_key_lock(
+                            session, trigger, bucketing_key
+                        )
 
                     if trigger.after and trigger.starts_after(event.event):
                         # When an event matches both the after and expect, each event
@@ -604,7 +685,14 @@ async def reactive_evaluation(event: ReceivedEvent, depth: int = 0) -> None:
                         continue
 
                     if not bucket:
-                        bucket = await read_bucket(session, trigger, bucketing_key)
+                        if automation_held_events.holds_expect_events(trigger):
+                            # Only an `expect`-only event reaches this point.  It
+                            # is held for any bucket that opens later over it.
+                            bucket = await hold_expect_event(
+                                session, trigger, bucketing_key, event
+                            )
+                        else:
+                            bucket = await read_bucket(session, trigger, bucketing_key)
                         if not bucket:
                             continue
 
@@ -632,6 +720,17 @@ async def periodic_evaluation(now: prefect.types._datetime.DateTime) -> None:
     as_of = now + timedelta(seconds=offset)
 
     logger.debug("Running periodic evaluation as of %s (offset %ss)", as_of, offset)
+
+    # Held events are bounded only by this sweep, so a failure in the steps below
+    # must not skip it.
+    try:
+        async with automations_session() as session:
+            await automation_held_events.sweep_held_events(session, now)
+            await session.commit()
+    except Exception:
+        logger.exception("Error sweeping held events")
+
+    await reconcile_automations()
 
     # Any followers that have been sitting around longer than our lookback are never
     # going to see their leader event (maybe it was lost or took too long to arrive).
@@ -666,7 +765,11 @@ async def evaluate_periodically(periodic_granularity: timedelta) -> None:
 # account and workspace
 automations_by_id: Dict[UUID, Automation] = {}
 triggers: Dict[TriggerID, EventTrigger] = {}
+# Event pattern -> exact related name -> trigger IDs; None is the fallback.
+# covers() checks all conditions after candidate selection.
+_triggers_by_expect: dict[str, dict[str | None, set[TriggerID]]] = {}
 next_proactive_runs: Dict[TriggerID, prefect.types._datetime.DateTime] = {}
+automation_state_snapshot: Optional[AutomationStateSnapshot] = None
 
 # This lock governs any changes to the set of loaded automations; any routine that will
 # add/remove automations must be holding this lock when it does so.  It's best to use
@@ -682,8 +785,73 @@ def _automations_lock() -> asyncio.Lock:
 
 
 def find_interested_triggers(event: ReceivedEvent) -> Collection[EventTrigger]:
-    candidates = triggers.values()
+    related_names: set[str | None] = {None}
+    related_names.update(
+        resource.get("prefect.resource.name") for resource in event.related
+    )
+    candidate_ids: set[TriggerID] = set()
+    for expect_pattern, name_buckets in _triggers_by_expect.items():
+        if fnmatch.fnmatchcase(event.event, expect_pattern):
+            for name in related_names:
+                candidate_ids.update(name_buckets.get(name, ()))
+    candidates = [triggers[tid] for tid in candidate_ids if tid in triggers]
     return [trigger for trigger in candidates if trigger.covers(event)]
+
+
+def clear_loaded_automations() -> None:
+    automations_by_id.clear()
+    triggers.clear()
+    _triggers_by_expect.clear()
+    next_proactive_runs.clear()
+
+
+def _index_keys_for(trigger: EventTrigger) -> set[str]:
+    # An empty `expect` means "match any event" (event_pattern is `.+`), so the
+    # trigger must be reachable for every event regardless of its `after` set.
+    if not trigger.expect:
+        return {"*"}
+    return trigger.expect | trigger.after
+
+
+def _index_related_names_for(trigger: EventTrigger) -> set[str | None]:
+    """Use one required literal-name selector, or None for fallback matching."""
+    specifications = trigger.match_related
+    if not isinstance(specifications, list):
+        specifications = [specifications]
+    # All specifications are required; one all-literal selector is enough.
+    for specification in specifications:
+        names = specification.get("prefect.resource.name")
+        if names and all(
+            not name.startswith("!")
+            and not any(character in name for character in "*?[")
+            for name in names
+        ):
+            return set(names)
+    return {None}
+
+
+def _index_trigger(trigger: EventTrigger) -> None:
+    related_names = _index_related_names_for(trigger)
+    for key in _index_keys_for(trigger):
+        name_buckets = _triggers_by_expect.setdefault(key, {})
+        for name in related_names:
+            name_buckets.setdefault(name, set()).add(trigger.id)
+
+
+def _unindex_trigger(trigger: EventTrigger) -> None:
+    related_names = _index_related_names_for(trigger)
+    for key in _index_keys_for(trigger):
+        name_buckets = _triggers_by_expect.get(key)
+        if name_buckets is None:
+            continue
+        for name in related_names:
+            trigger_ids = name_buckets.get(name)
+            if trigger_ids is not None:
+                trigger_ids.discard(trigger.id)
+                if not trigger_ids:
+                    del name_buckets[name]
+        if not name_buckets:
+            del _triggers_by_expect[key]
 
 
 def load_automation(automation: Optional[Automation]) -> None:
@@ -702,6 +870,7 @@ def load_automation(automation: Optional[Automation]) -> None:
     for trigger in event_triggers:
         triggers[trigger.id] = trigger
         next_proactive_runs.pop(trigger.id, None)
+        _index_trigger(trigger)
 
 
 def forget_automation(automation_id: UUID) -> None:
@@ -710,36 +879,104 @@ def forget_automation(automation_id: UUID) -> None:
         for trigger in automation.triggers():
             triggers.pop(trigger.id, None)
             next_proactive_runs.pop(trigger.id, None)
+        for trigger in automation.triggers_of_type(EventTrigger):
+            _unindex_trigger(trigger)
 
 
 async def automation_changed(
     automation_id: UUID,
     event: Literal["automation__created", "automation__updated", "automation__deleted"],
 ) -> None:
+    global automation_state_snapshot
+
     async with _automations_lock():
-        if event in ("automation__deleted", "automation__updated"):
+        if event == "automation__deleted":
             forget_automation(automation_id)
 
-        if event in ("automation__created", "automation__updated"):
-            async with automations_session() as session:
+        async with automations_session() as session:
+            if event in ("automation__created", "automation__updated"):
                 automation = await read_automation(session, automation_id)
+
+                # Swap the automation without awaiting so that concurrent
+                # evaluations never see it missing while it is being re-read
+                if event == "automation__updated":
+                    forget_automation(automation_id)
                 load_automation(automation)
+
+            automation_state_snapshot = await read_automation_state_snapshot(session)
 
 
 @db_injector
 async def load_automations(db: PrefectDBInterface, session: AsyncSession):
-    """Loads all automations for the given set of accounts"""
+    """Replaces the loaded automations with all automations from the database"""
     query = sa.select(db.Automation)
 
     logger.debug("Loading automations")
 
     result = await session.execute(query)
-    for automation in result.scalars().all():
-        load_automation(Automation.model_validate(automation, from_attributes=True))
+    automations = [
+        Automation.model_validate(automation, from_attributes=True)
+        for automation in result.scalars().all()
+    ]
+
+    # Swap the loaded automations without awaiting so that concurrent evaluations
+    # see either the previous set of automations or the new one, never an empty or
+    # partially loaded set
+    previous_automations = automations_by_id.copy()
+    previous_triggers = triggers.copy()
+    # Reload clears the outer index, leaving saved buckets intact.
+    previous_triggers_by_expect = _triggers_by_expect.copy()
+    previous_next_proactive_runs = next_proactive_runs.copy()
+
+    clear_loaded_automations()
+    try:
+        for automation in automations:
+            load_automation(automation)
+    except Exception:
+        clear_loaded_automations()
+        automations_by_id.update(previous_automations)
+        triggers.update(previous_triggers)
+        _triggers_by_expect.update(previous_triggers_by_expect)
+        next_proactive_runs.update(previous_next_proactive_runs)
+        raise
 
     logger.debug(
         "Loaded %s automations with %s triggers", len(automations_by_id), len(triggers)
     )
+
+
+@db_injector
+async def read_automation_state_snapshot(
+    db: PrefectDBInterface, session: AsyncSession
+) -> AutomationStateSnapshot:
+    query = sa.select(
+        sa.func.max(db.Automation.updated),
+        sa.func.count(db.Automation.id),
+    ).select_from(db.Automation)
+
+    latest_updated, count = (await session.execute(query)).one()
+
+    return (
+        prefect.types._datetime.create_datetime_instance(latest_updated)
+        if latest_updated
+        else None,
+        count or 0,
+    )
+
+
+async def reconcile_automations(force: bool = False) -> bool:
+    global automation_state_snapshot
+
+    async with _automations_lock():
+        async with automations_session() as session:
+            current_snapshot = await read_automation_state_snapshot(session)
+            if not force and current_snapshot == automation_state_snapshot:
+                return False
+
+            await load_automations(session)
+
+            automation_state_snapshot = current_snapshot
+            return True
 
 
 @db_injector
@@ -818,17 +1055,39 @@ async def read_bucket_by_trigger_id(
 ) -> "ORMAutomationBucket | None":
     """Gets the bucket this event would fall into for the given Automation, if there is
     one currently"""
-    query = sa.select(db.AutomationBucket).where(
-        db.AutomationBucket.automation_id == automation_id,
-        db.AutomationBucket.trigger_id == trigger_id,
-        db.AutomationBucket.bucketing_key == bucketing_key,
+    query = (
+        sa.select(db.AutomationBucket)
+        .where(
+            db.AutomationBucket.automation_id == automation_id,
+            db.AutomationBucket.trigger_id == trigger_id,
+            db.AutomationBucket.bucketing_key == bucketing_key,
+        )
+        .execution_options(populate_existing=True)
     )
     result = await session.execute(query)
-    bucket = result.scalars().first()
-    if bucket:
-        await session.refresh(bucket)
+    return result.scalars().first()
 
-    return bucket
+
+async def hold_expect_event(
+    session: AsyncSession,
+    trigger: EventTrigger,
+    bucketing_key: Tuple[str, ...],
+    event: ReceivedEvent,
+) -> "ORMAutomationBucket | None":
+    """Holds the event for every bucket that opens later over it, and returns this
+    key's current bucket for the caller to evaluate the event against.  Returns None
+    when the caller has nothing to evaluate: no bucket exists, or an earlier
+    evaluation of the same event held it."""
+    # A held event was already counted by the bucket it was evaluated against or by
+    # a bucket that opened over it, so evaluating it again would count it twice.
+    if await automation_held_events.is_held(session, trigger, bucketing_key, event):
+        return None
+
+    # A bucket that opens later counts the held events in its window, and a bucket
+    # that exists now counts this event only through the caller's evaluation, so
+    # no bucket counts it twice.
+    await automation_held_events.hold_event(session, trigger, bucketing_key, event)
+    return await read_bucket(session, trigger, bucketing_key)
 
 
 @db_injector
@@ -894,9 +1153,18 @@ async def start_new_bucket(
     triggered_at: Optional[prefect.types._datetime.DateTime] = None,
     last_event: Optional[ReceivedEvent] = None,
 ) -> "ORMAutomationBucket":
-    """Ensures that a bucket with the given start and end exists with the given count,
-    returning the new bucket"""
+    """Ensures that a bucket with the given start and end exists with the given count
+    plus any held `expect` events that occurred inside its window, returning the new
+    bucket"""
     automation = trigger.automation
+
+    # The held events are counted inside the upsert rather than in a query of their
+    # own, because this runs on every window roll of a heartbeat-style trigger.
+    new_count: int | sa.ColumnElement[int] = count
+    if automation_held_events.holds_expect_events(trigger):
+        new_count = count + automation_held_events.held_events_in_window(
+            trigger, bucketing_key, start, end
+        )
 
     await session.execute(
         db.queries.insert(db.AutomationBucket)
@@ -906,7 +1174,7 @@ async def start_new_bucket(
             bucketing_key=bucketing_key,
             start=start,
             end=end,
-            count=count,
+            count=new_count,
             last_operation="start_new_bucket[insert]",
             triggered_at=triggered_at,
             last_event=last_event,
@@ -920,7 +1188,7 @@ async def start_new_bucket(
             set_=dict(
                 start=start,
                 end=end,
-                count=count,
+                count=new_count,
                 last_operation="start_new_bucket[update]",
                 updated=prefect.types._datetime.now("UTC"),
                 triggered_at=triggered_at,
@@ -954,11 +1222,20 @@ async def ensure_bucket(
     initial_count: int = 0,
 ) -> "ORMAutomationBucket":
     """Ensures that a bucket has been started for the given automation and key,
-    returning the current bucket.  Will not modify the existing bucket."""
+    returning the current bucket.  Will not modify the existing bucket.  A new bucket
+    starts at `initial_count` plus any held `expect` events that occurred inside its
+    window."""
     automation = trigger.automation
-    additional_updates: dict[str, ReceivedEvent] = (
-        {"last_event": last_event} if last_event else {}
-    )
+
+    # The held events are counted inside the upsert rather than in a query of their
+    # own, because this runs on every `after` event, and the count only matters when
+    # the bucket is new.
+    new_count: int | sa.ColumnElement[int] = initial_count
+    if automation_held_events.holds_expect_events(trigger):
+        new_count = initial_count + automation_held_events.held_events_in_window(
+            trigger, bucketing_key, start, end
+        )
+
     await session.execute(
         db.queries.insert(db.AutomationBucket)
         .values(
@@ -968,7 +1245,7 @@ async def ensure_bucket(
             last_event=last_event,
             start=start,
             end=end,
-            count=initial_count,
+            count=new_count,
             last_operation="ensure_bucket[insert]",
         )
         .on_conflict_do_update(
@@ -978,9 +1255,11 @@ async def ensure_bucket(
                 db.AutomationBucket.bucketing_key,
             ],
             set_=dict(
-                # no-op, but this counts as an update so the query returns a row
+                # no-op, but this counts as an update so the query returns a row.
+                # The existing last_event stays, because evaluation may keep an
+                # `expect`-only event that counted in this bucket as the firing
+                # context of the next window.
                 count=db.AutomationBucket.count,
-                **additional_updates,
             ),
         )
     )
@@ -1022,10 +1301,11 @@ async def sweep_closed_buckets(
 
 async def reset() -> None:
     """Resets the in-memory state of the service"""
+    global automation_state_snapshot
+
     await reset_events_clock()
-    automations_by_id.clear()
-    triggers.clear()
-    next_proactive_runs.clear()
+    clear_loaded_automations()
+    automation_state_snapshot = None
 
 
 async def listen_for_automation_changes() -> None:
@@ -1049,6 +1329,8 @@ async def listen_for_automation_changes() -> None:
             logger.info(
                 f"Listening for automation changes on {AUTOMATION_CHANGES_CHANNEL}"
             )
+
+            await reconcile_automations()
 
             async for payload in pg_listen(
                 conn,
@@ -1105,11 +1387,7 @@ async def consumer(
     `TriggeredAction` for the `actions` service if the automation criteria is met."""
     # Start the automation change listener task
     sync_task = asyncio.create_task(listen_for_automation_changes())
-
-    async with automations_session() as session:
-        await load_automations(session)
-
-    proactive_task = asyncio.create_task(evaluate_periodically(periodic_granularity))
+    proactive_task: asyncio.Task[None] | None = None
 
     ordering = get_triggers_causal_ordering()
 
@@ -1147,13 +1425,20 @@ async def consumer(
             pass  # it's fine to ACK this message, since it is safe in the DB
 
     try:
+        await reconcile_automations(force=True)
+
+        proactive_task = asyncio.create_task(
+            evaluate_periodically(periodic_granularity)
+        )
+
         logger.debug("Starting reactive evaluation task")
         yield message_handler
     finally:
-        sync_task.cancel()
-        proactive_task.cancel()
+        background_tasks = [t for t in (sync_task, proactive_task) if t is not None]
+        for task in background_tasks:
+            task.cancel()
         # Wait for tasks to finish
-        await asyncio.gather(sync_task, proactive_task, return_exceptions=True)
+        await asyncio.gather(*background_tasks, return_exceptions=True)
 
 
 async def proactive_evaluation(
@@ -1181,6 +1466,10 @@ async def proactive_evaluation(
     async with automations_session() as session:
         try:
             if not trigger.for_each:
+                if automation_held_events.holds_expect_events(trigger):
+                    await automation_held_events.acquire_bucketing_key_lock(
+                        session, trigger, tuple()
+                    )
                 await ensure_bucket(
                     session,
                     trigger,

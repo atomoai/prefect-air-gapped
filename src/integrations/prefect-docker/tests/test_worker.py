@@ -1,12 +1,20 @@
 import copy
+import json
+import subprocess
+import threading
 import uuid
-from unittest.mock import MagicMock, call, patch
+import zipfile
+from pathlib import Path
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import anyio.abc
 import docker
 import docker.errors
 import docker.models.containers
+import prefect_docker.worker
 import pytest
+import requests.exceptions
 from docker import DockerClient
 from docker.models.containers import Container
 from prefect_docker.credentials import DockerRegistryCredentials
@@ -15,12 +23,18 @@ from prefect_docker.worker import (
     CONTAINER_LABELS,
     DockerWorker,
     DockerWorkerJobConfiguration,
+    DockerWorkerResult,
 )
 from pydantic import TypeAdapter, ValidationError
 
+import prefect.bundles
 import prefect.main  # noqa
+from prefect import flow, get_client
 from prefect.client.schemas import FlowRun
+from prefect.client.schemas.actions import WorkPoolCreate, WorkPoolUpdate
+from prefect.client.schemas.objects import WorkPool, WorkPoolStorageConfiguration
 from prefect.events import RelatedResource
+from prefect.flows import bind_flow_to_infrastructure
 from prefect.settings import (
     PREFECT_API_URL,
     PREFECT_SERVER_ALLOW_EPHEMERAL_MODE,
@@ -86,6 +100,8 @@ def mock_docker_client(monkeypatch: pytest.MonkeyPatch):
     # Set attributes for infrastructure PID lookup
     fake_api = MagicMock(name="APIClient")
     fake_api.base_url = FAKE_BASE_URL
+    # Default to a successful pull stream (no errors)
+    fake_api.pull.return_value = []
     mock.api = fake_api
 
     monkeypatch.setattr("docker.from_env", MagicMock(return_value=mock))
@@ -242,13 +258,20 @@ async def test_uses_image_setting(
     assert call_image == "foo"
 
 
-async def test_uses_credentials(
+async def test_uses_credentials_when_pulling_image(
     mock_docker_client,
     flow_run,
     default_docker_worker_job_configuration,
-    registry_credentials,
 ):
-    default_docker_worker_job_configuration.registry_credentials = registry_credentials
+    """Test that credentials are used when an image pull is required."""
+    credentials = DockerRegistryCredentials(
+        username="my_username",
+        password="my_password",
+        registry_url="registry.hub.docker.com",
+    )
+    # Use "latest" tag which triggers a pull by default
+    default_docker_worker_job_configuration.image = "prefect:latest"
+    default_docker_worker_job_configuration.registry_credentials = credentials
     async with DockerWorker(work_pool_name="test") as worker:
         await worker.run(
             flow_run=flow_run, configuration=default_docker_worker_job_configuration
@@ -259,6 +282,98 @@ async def test_uses_credentials(
         registry="registry.hub.docker.com",
         reauth=True,
     )
+    mock_docker_client.api.pull.assert_called_once()
+
+
+async def test_does_not_login_when_image_exists_locally(
+    mock_docker_client,
+    flow_run,
+    default_docker_worker_job_configuration,
+):
+    """Test that login is skipped when image already exists locally.
+
+    This improves resilience when registries are unavailable, as flows
+    can still run using cached images without requiring authentication.
+    See: https://github.com/PrefectHQ/prefect/issues/19865
+    """
+    from docker.models.images import Image
+
+    credentials = DockerRegistryCredentials(
+        username="my_username",
+        password="my_password",
+        registry_url="registry.hub.docker.com",
+    )
+
+    # Image exists locally
+    mock_docker_client.images.get.return_value = Image()
+
+    # Use a non-latest tag with IF_NOT_PRESENT policy (the default for non-latest tags)
+    default_docker_worker_job_configuration.image = "prefect:omega"
+    default_docker_worker_job_configuration.registry_credentials = credentials
+    async with DockerWorker(work_pool_name="test") as worker:
+        await worker.run(
+            flow_run=flow_run, configuration=default_docker_worker_job_configuration
+        )
+    # Login should NOT be called since the image exists locally
+    mock_docker_client.login.assert_not_called()
+    # Image should NOT be pulled
+    mock_docker_client.api.pull.assert_not_called()
+
+
+async def test_does_not_login_when_pull_policy_is_never(
+    mock_docker_client,
+    flow_run,
+    default_docker_worker_job_configuration,
+):
+    """Test that login is skipped when pull policy is NEVER."""
+    credentials = DockerRegistryCredentials(
+        username="my_username",
+        password="my_password",
+        registry_url="registry.hub.docker.com",
+    )
+    default_docker_worker_job_configuration.image_pull_policy = "Never"
+    default_docker_worker_job_configuration.registry_credentials = credentials
+    async with DockerWorker(work_pool_name="test") as worker:
+        await worker.run(
+            flow_run=flow_run, configuration=default_docker_worker_job_configuration
+        )
+    # Login should NOT be called since we never pull
+    mock_docker_client.login.assert_not_called()
+    mock_docker_client.api.pull.assert_not_called()
+
+
+async def test_uses_credentials_with_always_pull_policy(
+    mock_docker_client,
+    flow_run,
+    default_docker_worker_job_configuration,
+):
+    """Test that credentials are used when pull policy is ALWAYS."""
+    from docker.models.images import Image
+
+    credentials = DockerRegistryCredentials(
+        username="my_username",
+        password="my_password",
+        registry_url="registry.hub.docker.com",
+    )
+
+    # Even if image exists locally
+    mock_docker_client.images.get.return_value = Image()
+
+    default_docker_worker_job_configuration.image = "prefect:omega"
+    default_docker_worker_job_configuration.image_pull_policy = "Always"
+    default_docker_worker_job_configuration.registry_credentials = credentials
+    async with DockerWorker(work_pool_name="test") as worker:
+        await worker.run(
+            flow_run=flow_run, configuration=default_docker_worker_job_configuration
+        )
+    # Login SHOULD be called because we always pull
+    mock_docker_client.login.assert_called_once_with(
+        username="my_username",
+        password="my_password",
+        registry="registry.hub.docker.com",
+        reauth=True,
+    )
+    mock_docker_client.api.pull.assert_called_once()
 
 
 async def test_uses_volumes_setting(
@@ -275,6 +390,49 @@ async def test_uses_volumes_setting(
     assert "c:d" in call_volumes
 
 
+async def test_relative_volume_sources_resolve_against_worker_cwd(
+    mock_docker_client,
+    flow_run,
+    default_docker_worker_job_configuration,
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.chdir(tmp_path)
+    default_docker_worker_job_configuration.volumes = [
+        ".:/output",
+        "./data:/data:ro",
+        "../sibling:/sibling:rw",
+    ]
+    async with DockerWorker(work_pool_name="test") as worker:
+        await worker.run(
+            flow_run=flow_run, configuration=default_docker_worker_job_configuration
+        )
+    mock_docker_client.containers.create.assert_called_once()
+    call_volumes = mock_docker_client.containers.create.call_args[1].get("volumes")
+    assert f"{tmp_path}:/output" in call_volumes
+    assert f"{tmp_path / 'data'}:/data:ro" in call_volumes
+    assert f"{tmp_path.parent / 'sibling'}:/sibling:rw" in call_volumes
+
+
+async def test_absolute_and_named_volumes_pass_through_unchanged(
+    mock_docker_client, flow_run, default_docker_worker_job_configuration
+):
+    default_docker_worker_job_configuration.volumes = [
+        "/host/path:/container/path",
+        "named_volume:/app/data",
+        "/data",
+    ]
+    async with DockerWorker(work_pool_name="test") as worker:
+        await worker.run(
+            flow_run=flow_run, configuration=default_docker_worker_job_configuration
+        )
+    mock_docker_client.containers.create.assert_called_once()
+    call_volumes = mock_docker_client.containers.create.call_args[1].get("volumes")
+    assert "/host/path:/container/path" in call_volumes
+    assert "named_volume:/app/data" in call_volumes
+    assert "/data" in call_volumes
+
+
 @pytest.mark.parametrize(
     "volume_str",
     [
@@ -286,6 +444,13 @@ async def test_uses_volumes_setting(
         "C:\\path\\on\\windows:/path/in/container",
         "\\\\host\\share:/path/in/container",
         "/data",  # anonymous volume
+        ".:/container/path",
+        "..:/container/path",
+        "./relative/path:/container/path",
+        "../relative/path:/container/path",
+        ".\\relative\\path:/container/path",
+        "./relative/path:/container/path:ro",
+        "./relative/path:/container/path:rw",
     ],
 )
 def test_valid_volume_strings(volume_str: str):
@@ -304,11 +469,24 @@ def test_valid_volume_strings(volume_str: str):
         " : : ",
         "/host:/container:rw:extra",
         "",  # empty string
+        "$(pwd):/container/path",  # shell expressions are not evaluated
+        "${PWD}:/container/path",
+        "relative/path:/container/path",  # not an explicit relative source
     ],
 )
 def test_invalid_volume_strings(volume_str: str):
     with pytest.raises(ValidationError, match="Invalid volume"):
         TypeAdapter(VolumeStr).validate_python(volume_str)
+
+
+def test_shell_expression_volume_error_is_actionable():
+    with pytest.raises(ValidationError, match="not evaluated"):
+        TypeAdapter(VolumeStr).validate_python("$(pwd):/container/path")
+
+
+def test_relative_bind_mount_requires_absolute_container_path():
+    with pytest.raises(ValidationError, match="container path must be absolute"):
+        TypeAdapter(VolumeStr).validate_python("./data:relative-target")
 
 
 async def test_uses_privileged_setting(
@@ -350,6 +528,58 @@ async def test_uses_mem_limit_setting(
         )
     mock_docker_client.containers.create.assert_called_once()
     assert mock_docker_client.containers.create.call_args[1].get("mem_limit") == "1g"
+
+
+async def test_uses_container_wait_timeout_setting(
+    mock_docker_client, flow_run, default_docker_worker_job_configuration
+):
+    default_docker_worker_job_configuration.container_wait_timeout = 120
+    async with DockerWorker(work_pool_name="test") as worker:
+        await worker.run(
+            flow_run=flow_run, configuration=default_docker_worker_job_configuration
+        )
+
+    fake_container = mock_docker_client.containers.get.return_value
+    fake_container.client.api.wait.assert_called_once_with(
+        FAKE_CONTAINER_ID, timeout=120
+    )
+
+
+async def test_waits_indefinitely_by_default(
+    mock_docker_client, flow_run, default_docker_worker_job_configuration
+):
+    assert default_docker_worker_job_configuration.container_wait_timeout is None
+    async with DockerWorker(work_pool_name="test") as worker:
+        await worker.run(
+            flow_run=flow_run, configuration=default_docker_worker_job_configuration
+        )
+
+    fake_container = mock_docker_client.containers.get.return_value
+    fake_container.client.api.wait.assert_called_once_with(
+        FAKE_CONTAINER_ID, timeout=None
+    )
+
+
+async def test_container_wait_timeout_raises_when_exceeded(
+    mock_docker_client, flow_run, default_docker_worker_job_configuration
+):
+    default_docker_worker_job_configuration.container_wait_timeout = 1
+    fake_container = mock_docker_client.containers.get.return_value
+    fake_container.client.api.wait.side_effect = requests.exceptions.ReadTimeout(
+        "Read timed out."
+    )
+    async with DockerWorker(work_pool_name="test") as worker:
+        with pytest.raises(requests.exceptions.ReadTimeout):
+            await worker.run(
+                flow_run=flow_run,
+                configuration=default_docker_worker_job_configuration,
+            )
+
+
+@pytest.mark.parametrize("timeout", [0, -1])
+def test_container_wait_timeout_must_be_positive(timeout: int):
+    with pytest.raises(ValidationError):
+        DockerWorkerJobConfiguration(container_wait_timeout=timeout)
 
 
 @pytest.mark.parametrize("networks", [[], ["a"], ["a", "b"]])
@@ -430,6 +660,7 @@ async def test_uses_env_setting(
     assert call_env == {
         **get_current_settings().to_environment_variables(exclude_unset=True),
         "PREFECT__FLOW_RUN_ID": str(flow_run.id),
+        "PREFECT__FLOW_ID": str(flow_run.flow_id),
         "foo": "FOO",
         "bar": "BAR",
     }
@@ -692,8 +923,10 @@ async def test_default_image_pull_policy_pulls_image_with_latest_tag(
         await worker.run(
             flow_run=flow_run, configuration=default_docker_worker_job_configuration
         )
-    mock_docker_client.images.pull.assert_called_once()
-    mock_docker_client.images.pull.assert_called_with("prefect", "latest")
+    mock_docker_client.api.pull.assert_called_once()
+    mock_docker_client.api.pull.assert_called_with(
+        "prefect", tag="latest", stream=True, decode=True
+    )
 
 
 async def test_default_image_pull_policy_pulls_image_with_no_tag(
@@ -705,16 +938,20 @@ async def test_default_image_pull_policy_pulls_image_with_no_tag(
         await worker.run(
             flow_run=flow_run, configuration=default_docker_worker_job_configuration
         )
-    mock_docker_client.images.pull.assert_called_once()
-    mock_docker_client.images.pull.assert_called_with("prefect", None)
+    mock_docker_client.api.pull.assert_called_once()
+    mock_docker_client.api.pull.assert_called_with(
+        "prefect", tag=None, stream=True, decode=True
+    )
 
 
 async def test_default_image_pull_policy_pulls_image_with_tag_other_than_latest_if_not_present(  # noqa
     mock_docker_client, flow_run, default_docker_worker_job_configuration
 ):
     from docker.errors import ImageNotFound
+    from docker.models.images import Image
 
-    mock_docker_client.images.get.side_effect = ImageNotFound("No way, bub")
+    # First call (in _should_pull_image) raises; second call (in _pull_image) succeeds
+    mock_docker_client.images.get.side_effect = [ImageNotFound("No way, bub"), Image()]
 
     default_docker_worker_job_configuration.image = "prefect:omega"
     default_docker_worker_job_configuration.prepare_for_flow_run(flow_run=flow_run)
@@ -722,8 +959,10 @@ async def test_default_image_pull_policy_pulls_image_with_tag_other_than_latest_
         await worker.run(
             flow_run=flow_run, configuration=default_docker_worker_job_configuration
         )
-    mock_docker_client.images.pull.assert_called_once()
-    mock_docker_client.images.pull.assert_called_with("prefect", "omega")
+    mock_docker_client.api.pull.assert_called_once()
+    mock_docker_client.api.pull.assert_called_with(
+        "prefect", tag="omega", stream=True, decode=True
+    )
 
 
 async def test_default_image_pull_policy_does_not_pull_image_with_tag_other_than_latest_if_present(  # noqa
@@ -739,7 +978,7 @@ async def test_default_image_pull_policy_does_not_pull_image_with_tag_other_than
         await worker.run(
             flow_run=flow_run, configuration=default_docker_worker_job_configuration
         )
-    mock_docker_client.images.pull.assert_not_called()
+    mock_docker_client.api.pull.assert_not_called()
 
 
 async def test_image_pull_policy_always_pulls(
@@ -754,9 +993,10 @@ async def test_image_pull_policy_always_pulls(
         await worker.run(
             flow_run=flow_run, configuration=default_docker_worker_job_configuration
         )
-    mock_docker_client.images.get.assert_not_called()
-    mock_docker_client.images.pull.assert_called_once()
-    mock_docker_client.images.pull.assert_called_with("prefect", None)
+    mock_docker_client.api.pull.assert_called_once()
+    mock_docker_client.api.pull.assert_called_with(
+        "prefect", tag=None, stream=True, decode=True
+    )
 
 
 async def test_image_pull_policy_never_does_not_pull(
@@ -769,15 +1009,118 @@ async def test_image_pull_policy_never_does_not_pull(
         await worker.run(
             flow_run=flow_run, configuration=default_docker_worker_job_configuration
         )
-    mock_docker_client.images.pull.assert_not_called()
+    mock_docker_client.api.pull.assert_not_called()
+
+
+async def test_image_pull_policy_if_possible_pulls_image_if_possible(
+    mock_docker_client, flow_run, default_docker_worker_job_configuration
+):
+    credentials = DockerRegistryCredentials(
+        username="my_username",
+        password="my_password",
+        registry_url="registry.hub.docker.com",
+    )
+
+    default_docker_worker_job_configuration.image_pull_policy = "IfPossible"
+    default_docker_worker_job_configuration.image = "prefect"
+    default_docker_worker_job_configuration.registry_credentials = credentials
+    default_docker_worker_job_configuration.prepare_for_flow_run(flow_run=flow_run)
+    async with DockerWorker(work_pool_name="test") as worker:
+        await worker.run(
+            flow_run=flow_run, configuration=default_docker_worker_job_configuration
+        )
+    # Login SHOULD be called because we always pull (if possible)
+    mock_docker_client.login.assert_called_once_with(
+        username="my_username",
+        password="my_password",
+        registry="registry.hub.docker.com",
+        reauth=True,
+    )
+    mock_docker_client.api.pull.assert_called_once()
+
+
+async def test_image_pull_policy_if_possible_use_existing_local_image_if_pull_not_possible(
+    mock_docker_client, flow_run, default_docker_worker_job_configuration
+):
+    from docker.errors import APIError
+
+    credentials = DockerRegistryCredentials(
+        username="my_username",
+        password="my_password",
+        registry_url="registry.hub.docker.com",
+    )
+
+    mock_docker_client.login.side_effect = APIError(
+        "Server not reachable or image does not exist"
+    )
+
+    default_docker_worker_job_configuration.image_pull_policy = "IfPossible"
+    default_docker_worker_job_configuration.image = "prefect"
+    default_docker_worker_job_configuration.registry_credentials = credentials
+    default_docker_worker_job_configuration.prepare_for_flow_run(flow_run=flow_run)
+    async with DockerWorker(work_pool_name="test") as worker:
+        await worker.run(
+            flow_run=flow_run, configuration=default_docker_worker_job_configuration
+        )
+    # Login SHOULD be called because we try to pull (=> always if possible)
+    mock_docker_client.login.assert_called_once_with(
+        username="my_username",
+        password="my_password",
+        registry="registry.hub.docker.com",
+        reauth=True,
+    )
+    # no pull, because registry is not available
+    mock_docker_client.api.pull.assert_not_called()
+
+
+async def test_image_pull_policy_if_possible_fail_if_local_image_is_not_found(
+    mock_docker_client, flow_run, default_docker_worker_job_configuration
+):
+    from docker.errors import APIError
+
+    credentials = DockerRegistryCredentials(
+        username="my_username",
+        password="my_password",
+        registry_url="registry.hub.docker.com",
+    )
+
+    mock_docker_client.login.side_effect = APIError(
+        "Server not reachable or image does not exist"
+    )
+    mock_docker_client.images.get.side_effect = docker.errors.ImageNotFound(
+        "Image not found locally"
+    )
+
+    default_docker_worker_job_configuration.image_pull_policy = "IfPossible"
+    default_docker_worker_job_configuration.image = "prefect"
+    default_docker_worker_job_configuration.registry_credentials = credentials
+    default_docker_worker_job_configuration.prepare_for_flow_run(flow_run=flow_run)
+    with pytest.raises(RuntimeError, match="Docker operation completely failed for"):
+        async with DockerWorker(work_pool_name="test") as worker:
+            await worker.run(
+                flow_run=flow_run, configuration=default_docker_worker_job_configuration
+            )
+    # Login SHOULD be called because we try to pull (=> always if possible)
+    mock_docker_client.login.assert_called_once_with(
+        username="my_username",
+        password="my_password",
+        registry="registry.hub.docker.com",
+        reauth=True,
+    )
+    # no pull, because registry is not available
+    mock_docker_client.api.pull.assert_not_called()
+    # still we search for a local image
+    mock_docker_client.images.get.assert_called_once()
 
 
 async def test_image_pull_policy_if_not_present_pulls_image_if_not_present(
     mock_docker_client, flow_run, default_docker_worker_job_configuration
 ):
     from docker.errors import ImageNotFound
+    from docker.models.images import Image
 
-    mock_docker_client.images.get.side_effect = ImageNotFound("No way, bub")
+    # First call (in _should_pull_image) raises; second call (in _pull_image) succeeds
+    mock_docker_client.images.get.side_effect = [ImageNotFound("No way, bub"), Image()]
 
     default_docker_worker_job_configuration.image_pull_policy = "IfNotPresent"
     default_docker_worker_job_configuration.image = "prefect"
@@ -786,8 +1129,10 @@ async def test_image_pull_policy_if_not_present_pulls_image_if_not_present(
         await worker.run(
             flow_run=flow_run, configuration=default_docker_worker_job_configuration
         )
-    mock_docker_client.images.pull.assert_called_once()
-    mock_docker_client.images.pull.assert_called_with("prefect", None)
+    mock_docker_client.api.pull.assert_called_once()
+    mock_docker_client.api.pull.assert_called_with(
+        "prefect", tag=None, stream=True, decode=True
+    )
 
 
 async def test_image_pull_policy_if_not_present_does_not_pull_image_if_present(
@@ -805,7 +1150,32 @@ async def test_image_pull_policy_if_not_present_does_not_pull_image_if_present(
             flow_run=flow_run, configuration=default_docker_worker_job_configuration
         )
 
-    mock_docker_client.images.pull.assert_not_called()
+    mock_docker_client.api.pull.assert_not_called()
+
+
+async def test_pull_image_raises_on_stream_error(
+    mock_docker_client, flow_run, default_docker_worker_job_configuration
+):
+    """Test that _pull_image raises RuntimeError when the pull stream contains an error.
+
+    This guards against a docker-py bug where images.pull() silently swallows
+    stream errors (e.g. disk-full) and returns a stale local image.
+    See: https://github.com/docker/docker-py/issues/2286
+    """
+    mock_docker_client.api.pull.return_value = [
+        {"status": "Pulling from library/prefect"},
+        {"error": "write /var/lib/docker/...: no space left on device"},
+    ]
+
+    default_docker_worker_job_configuration.image_pull_policy = "Always"
+    default_docker_worker_job_configuration.image = "prefect:latest"
+    default_docker_worker_job_configuration.prepare_for_flow_run(flow_run=flow_run)
+    with pytest.raises(RuntimeError, match="no space left on device"):
+        async with DockerWorker(work_pool_name="test") as worker:
+            await worker.run(
+                flow_run=flow_run,
+                configuration=default_docker_worker_job_configuration,
+            )
 
 
 @pytest.mark.parametrize("platform", ["win32", "darwin"])
@@ -1143,6 +1513,133 @@ async def test_logs_when_unexpected_docker_error(
     )
 
 
+def podman_missing_container_error() -> docker.errors.APIError:
+    """The HTTP 500 that Podman gives for a container that no longer exists."""
+    return docker.errors.APIError(
+        "500 Server Error for http+docker://localhost/v1.41/containers/"
+        f"{FAKE_CONTAINER_ID}/json: Internal Server Error",
+        explanation=(
+            f"container {FAKE_CONTAINER_ID} does not exist in database: "
+            "no such container"
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        podman_missing_container_error(),
+        docker.errors.NotFound("no such container"),
+    ],
+    ids=["podman_500", "docker_404"],
+)
+async def test_logs_warning_when_auto_removed_container_is_missing(
+    caplog,
+    mock_docker_client,
+    flow_run,
+    default_docker_worker_job_configuration,
+    error,
+):
+    default_docker_worker_job_configuration.auto_remove = True
+    mock_container = mock_docker_client.containers.get.return_value
+    mock_container.logs = MagicMock(side_effect=error)
+
+    async with DockerWorker(work_pool_name="test") as worker:
+        await worker.run(
+            flow_run=flow_run, configuration=default_docker_worker_job_configuration
+        )
+
+    assert (
+        "Docker container fake-name was removed before logs could be retrieved"
+        in caplog.text
+    )
+
+
+@pytest.mark.parametrize("method", ["reload", "wait"])
+@pytest.mark.parametrize(
+    "error",
+    [
+        podman_missing_container_error(),
+        docker.errors.NotFound("no such container"),
+    ],
+    ids=["podman_500", "docker_404"],
+)
+async def test_warns_when_auto_removed_container_disappears_while_watching(
+    caplog,
+    mock_docker_client,
+    flow_run,
+    default_docker_worker_job_configuration,
+    error,
+    method,
+):
+    default_docker_worker_job_configuration.auto_remove = True
+    mock_container = mock_docker_client.containers.get.return_value
+    setattr(mock_container, method, MagicMock(side_effect=error))
+
+    async with DockerWorker(work_pool_name="test") as worker:
+        await worker.run(
+            flow_run=flow_run, configuration=default_docker_worker_job_configuration
+        )
+
+    assert (
+        "Docker container fake-name was removed before we could wait for its completion"
+        in caplog.text
+    )
+
+
+@pytest.mark.parametrize("method", ["reload", "wait"])
+async def test_unrelated_docker_api_error_while_watching_is_raised(
+    mock_docker_client, flow_run, default_docker_worker_job_configuration, method
+):
+    default_docker_worker_job_configuration.auto_remove = True
+    mock_container = mock_docker_client.containers.get.return_value
+    error = docker.errors.APIError(
+        "500 Server Error", explanation="something else went wrong"
+    )
+    setattr(mock_container, method, MagicMock(side_effect=error))
+
+    with pytest.raises(docker.errors.APIError, match="something else went wrong"):
+        async with DockerWorker(work_pool_name="test") as worker:
+            await worker.run(
+                flow_run=flow_run, configuration=default_docker_worker_job_configuration
+            )
+
+
+@pytest.mark.parametrize("method", ["reload", "wait"])
+async def test_missing_container_while_watching_is_raised_without_auto_remove(
+    mock_docker_client, flow_run, default_docker_worker_job_configuration, method
+):
+    assert default_docker_worker_job_configuration.auto_remove is False
+    mock_container = mock_docker_client.containers.get.return_value
+    setattr(
+        mock_container, method, MagicMock(side_effect=podman_missing_container_error())
+    )
+
+    with pytest.raises(docker.errors.APIError, match="no such container"):
+        async with DockerWorker(work_pool_name="test") as worker:
+            await worker.run(
+                flow_run=flow_run, configuration=default_docker_worker_job_configuration
+            )
+
+
+async def test_missing_container_logs_are_unexpected_without_auto_remove(
+    caplog, mock_docker_client, flow_run, default_docker_worker_job_configuration
+):
+    assert default_docker_worker_job_configuration.auto_remove is False
+    mock_container = mock_docker_client.containers.get.return_value
+    mock_container.logs = MagicMock(side_effect=podman_missing_container_error())
+
+    async with DockerWorker(work_pool_name="test") as worker:
+        await worker.run(
+            flow_run=flow_run, configuration=default_docker_worker_job_configuration
+        )
+
+    assert (
+        "An unexpected Docker API error occurred while streaming output from container"
+        " fake-name." in caplog.text
+    )
+
+
 async def test_stream_container_logs_on_real_container(
     capsys, flow_run, default_docker_worker_job_configuration
 ):
@@ -1271,3 +1768,808 @@ async def test_docker_client_overwrite_timeout_configuration(
         _ = worker._get_client()
 
         mocked_from_env.assert_called_once_with(timeout=30)
+
+
+class TestSubmitAdhocRunWithFlowRunParameter:
+    """Tests for _submit_adhoc_run with the flow_run parameter for retry functionality."""
+
+    @pytest.fixture
+    async def work_pool(self):
+        """Create a Docker work pool for testing."""
+        async with get_client() as client:
+            work_pool = await client.create_work_pool(
+                work_pool=WorkPoolCreate(
+                    name=f"test-docker-pool-{uuid.uuid4().hex[:8]}",
+                    type="docker",
+                ),
+            )
+            yield work_pool
+            try:
+                await client.delete_work_pool(work_pool.name)
+            except Exception:
+                pass
+
+    @pytest.fixture
+    def test_flow(self):
+        """Create a test flow for use in tests."""
+        from prefect import flow
+
+        @flow
+        def my_test_flow():
+            return "success"
+
+        return my_test_flow
+
+    @pytest.mark.parametrize(
+        "volume_source", ["default", "override", "hardcoded", "custom_variable"]
+    )
+    async def test_submit_adhoc_run_preserves_configured_volumes(
+        self, mock_docker_client, work_pool, test_flow, volume_source
+    ):
+        template = DockerWorker.get_default_base_job_template()
+        template["variables"]["properties"]["volumes"]["default"] = ["pool:/pool"]
+        job_variables = None
+        expected_volumes = ["pool:/pool"]
+        if volume_source == "override":
+            job_variables = {"volumes": ["override:/override"]}
+            expected_volumes = ["override:/override"]
+        elif volume_source == "hardcoded":
+            template["job_configuration"]["volumes"] = ["literal:/literal"]
+            expected_volumes = ["literal:/literal"]
+        elif volume_source == "custom_variable":
+            template["variables"]["properties"]["custom_volumes"] = {
+                "type": "array",
+                "items": {"type": "string"},
+                "default": ["custom:/custom"],
+            }
+            template["job_configuration"]["volumes"] = "{{ custom_volumes }}"
+            expected_volumes = ["custom:/custom"]
+
+        async with get_client() as client:
+            await client.update_work_pool(
+                work_pool.name, WorkPoolUpdate(base_job_template=template)
+            )
+
+        async with DockerWorker(work_pool_name=work_pool.name) as worker:
+            await worker._submit_adhoc_run(flow=test_flow, job_variables=job_variables)
+
+            mock_docker_client.containers.create.assert_called_once()
+            volumes = mock_docker_client.containers.create.call_args.kwargs["volumes"]
+            assert volumes[:-1] == expected_volumes
+            bundle_source, bundle_target = volumes[-1].rsplit(":", 1)
+            assert bundle_target == "/tmp/"
+            assert Path(bundle_source).parent == Path(worker._tmp_dir)
+
+    async def test_submit_adhoc_run_with_existing_flow_run_reuses_id(
+        self, mock_docker_client, work_pool, test_flow
+    ):
+        """Test that _submit_adhoc_run with flow_run parameter reuses the flow run ID."""
+        from prefect.client.schemas.objects import StateType
+        from prefect.states import Failed
+
+        async with get_client() as client:
+            # Create an initial flow run in a failed state
+            initial_flow_run = await client.create_flow_run(
+                test_flow,
+                parameters={},
+                state=Failed(),
+            )
+
+            async with DockerWorker(work_pool_name=work_pool.name) as worker:
+                # Submit with the existing flow run (retry scenario)
+                await worker._submit_adhoc_run(
+                    flow=test_flow,
+                    parameters={},
+                    flow_run=initial_flow_run,
+                )
+
+            # The flow run should have been reused (same ID) and state set to Pending
+            retried_flow_run = await client.read_flow_run(initial_flow_run.id)
+            assert retried_flow_run.state is not None
+            assert retried_flow_run.state.type == StateType.PENDING
+
+    async def test_submit_adhoc_run_with_existing_flow_run_sets_pending_state(
+        self, mock_docker_client, work_pool, test_flow
+    ):
+        """Test that _submit_adhoc_run sets the state to Pending when retrying."""
+        from prefect.client.schemas.objects import StateType
+        from prefect.states import Failed
+
+        async with get_client() as client:
+            # Create an initial flow run in a failed state
+            initial_flow_run = await client.create_flow_run(
+                test_flow,
+                parameters={},
+                state=Failed(),
+            )
+            assert initial_flow_run.state.type == StateType.FAILED
+
+            # Track the state that was set
+            original_set_flow_run_state = client.set_flow_run_state
+            set_state_calls = []
+
+            async def tracking_set_flow_run_state(flow_run_id, state, **kwargs):
+                set_state_calls.append((flow_run_id, state))
+                return await original_set_flow_run_state(flow_run_id, state, **kwargs)
+
+            client.set_flow_run_state = tracking_set_flow_run_state
+
+            async with DockerWorker(work_pool_name=work_pool.name) as worker:
+                # Override the client in the worker
+                worker._client = client
+
+                await worker._submit_adhoc_run(
+                    flow=test_flow,
+                    parameters={},
+                    flow_run=initial_flow_run,
+                )
+
+            # Verify set_flow_run_state was called with a Pending state
+            assert len(set_state_calls) >= 1
+            flow_run_id, state = set_state_calls[0]
+            assert flow_run_id == initial_flow_run.id
+            assert state.type == StateType.PENDING
+
+    async def test_submit_adhoc_run_without_flow_run_creates_new_run(
+        self, mock_docker_client, work_pool, test_flow
+    ):
+        """Test that _submit_adhoc_run creates a new flow run when flow_run is None."""
+        async with get_client() as client:
+            # Count flow runs before
+            initial_flow_runs = await client.read_flow_runs()
+            initial_count = len(initial_flow_runs)
+
+            async with DockerWorker(work_pool_name=work_pool.name) as worker:
+                await worker._submit_adhoc_run(
+                    flow=test_flow,
+                    parameters={},
+                    # flow_run is None - should create a new one
+                )
+
+            # Verify a new flow run was created
+            final_flow_runs = await client.read_flow_runs()
+            assert len(final_flow_runs) > initial_count
+
+    async def test_submit_adhoc_run_crashes_when_bundle_creation_fails(
+        self,
+        mock_docker_client: MagicMock,
+        work_pool: WorkPool,
+        tmp_path: Path,
+    ):
+        @flow
+        def test_flow() -> None:
+            pass
+
+        bound_flow = bind_flow_to_infrastructure(
+            flow=test_flow,
+            work_pool=work_pool.name,
+            worker_cls=DockerWorker,
+            include_files=["config.yaml"],
+            include_files_base_dir=tmp_path / "missing",
+        )
+
+        async with get_client() as client:
+            async with DockerWorker(work_pool_name=work_pool.name) as worker:
+                with pytest.warns(FutureWarning):
+                    future = await worker.submit(bound_flow)
+
+            flow_run = await client.read_flow_run(future.flow_run_id)
+            assert flow_run.state is not None
+            assert flow_run.state.is_crashed()
+            assert flow_run.state.message is not None
+            assert "include_files_base_dir" in flow_run.state.message
+
+    async def test_submit_adhoc_run_passes_worker_id_for_attribution(
+        self, mock_docker_client, work_pool, test_flow
+    ):
+        """_submit_adhoc_run should pass worker_id to prepare_for_flow_run for attribution."""
+        async with DockerWorker(work_pool_name=work_pool.name) as worker:
+            worker.backend_id = uuid.uuid4()
+
+            original_prepare = DockerWorkerJobConfiguration.prepare_for_flow_run
+            prepare_calls: list[dict] = []
+
+            def tracking_prepare(self, flow_run, **kwargs):
+                prepare_calls.append(kwargs)
+                return original_prepare(self, flow_run, **kwargs)
+
+            with patch.object(
+                DockerWorkerJobConfiguration,
+                "prepare_for_flow_run",
+                tracking_prepare,
+            ):
+                await worker._submit_adhoc_run(
+                    flow=test_flow,
+                    parameters={},
+                )
+
+        assert len(prepare_calls) == 1
+        assert prepare_calls[0]["worker_id"] == worker.backend_id
+        assert prepare_calls[0]["worker_name"] == worker.name
+
+
+class TestSubmitAdhocRunWithIncludeFiles:
+    """Tests for included files transport in _submit_adhoc_run."""
+
+    @pytest.fixture
+    def project_with_flow_file(self, tmp_path: Path):
+        (tmp_path / "config.yaml").write_text("key: value")
+        flow_file = tmp_path / "my_flow.py"
+        flow_file.write_text(
+            "from prefect import flow\n\n\n@flow\ndef my_flow():\n    return 'hello'\n"
+        )
+        return tmp_path, flow_file
+
+    @pytest.fixture
+    def flow_with_include_files(self, project_with_flow_file: tuple[Path, Path]):
+        @flow
+        def flow_with_files():
+            return "success"
+
+        flow_with_files.include_files = ["config.yaml"]
+        _, flow_file = project_with_flow_file
+        with patch("prefect.bundles.inspect.getfile", return_value=str(flow_file)):
+            yield flow_with_files
+
+    @pytest.fixture
+    async def work_pool(self):
+        async with get_client() as client:
+            work_pool = await client.create_work_pool(
+                work_pool=WorkPoolCreate(
+                    name=f"test-docker-pool-{uuid.uuid4().hex[:8]}",
+                    type="docker",
+                ),
+            )
+            yield work_pool
+            try:
+                await client.delete_work_pool(work_pool.name)
+            except Exception:
+                pass
+
+    @pytest.fixture
+    async def work_pool_with_storage(self):
+        upload_step = {"prefect_mock.experimental.bundles.upload": {}}
+        execute_step = {"prefect_mock.experimental.bundles.execute": {}}
+        async with get_client() as client:
+            work_pool = await client.create_work_pool(
+                work_pool=WorkPoolCreate(
+                    name=f"test-docker-pool-{uuid.uuid4().hex[:8]}",
+                    type="docker",
+                    storage_configuration=WorkPoolStorageConfiguration(
+                        bundle_upload_step=upload_step,
+                        bundle_execution_step=execute_step,
+                    ),
+                ),
+            )
+            yield work_pool
+            try:
+                await client.delete_work_pool(work_pool.name)
+            except Exception:
+                pass
+
+    async def test_concurrent_submissions_keep_sidecars_until_their_own_run_exits(
+        self,
+        mock_docker_client: MagicMock,
+        work_pool: WorkPool,
+        flow_with_include_files: prefect.Flow,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        first_staged = anyio.Event()
+        second_staged = anyio.Event()
+        first_finished = anyio.Event()
+        archives: list[Path] = []
+        consumed: list[bytes] = []
+
+        async with DockerWorker(work_pool_name=work_pool.name) as worker:
+
+            async def run(
+                flow_run: FlowRun, configuration: DockerWorkerJobConfiguration
+            ) -> DockerWorkerResult:
+                mount_dir = Path(configuration.volumes[-1].split(":")[0])
+                archive = next(mount_dir.rglob("*.zip"))
+                archives.append(archive)
+                if len(archives) == 1:
+                    first_staged.set()
+                    await second_staged.wait()
+                else:
+                    second_staged.set()
+                    await first_finished.wait()
+                    with zipfile.ZipFile(archive) as zf:
+                        consumed.append(zf.read("config.yaml"))
+                return DockerWorkerResult(status_code=0, identifier=str(flow_run.id))
+
+            monkeypatch.setattr(worker, "run", run)
+
+            async def submit_first() -> None:
+                await worker._submit_adhoc_run(
+                    flow=flow_with_include_files, parameters={}
+                )
+                first_finished.set()
+
+            with anyio.fail_after(20):
+                async with anyio.create_task_group() as group:
+                    group.start_soon(submit_first)
+                    await first_staged.wait()
+                    await worker._submit_adhoc_run(
+                        flow=flow_with_include_files, parameters={}
+                    )
+
+            assert len(archives) == 2
+            assert consumed == [b"key: value"]
+            assert all(not archive.exists() for archive in archives)
+
+    @pytest.mark.parametrize("failed_upload", [1, 2])
+    async def test_upload_failure_crashes_run_and_cleans_sidecars(
+        self,
+        mock_docker_client: MagicMock,
+        work_pool_with_storage: WorkPool,
+        flow_with_include_files: prefect.Flow,
+        monkeypatch: pytest.MonkeyPatch,
+        failed_upload: int,
+    ):
+        uploads: list[Path] = []
+
+        async def upload(command: list[str], cwd: Path) -> None:
+            uploads.append(Path(cwd) / command[-1])
+            if len(uploads) == failed_upload:
+                raise subprocess.CalledProcessError(
+                    1, command, stderr=b"storage unavailable"
+                )
+
+        async with DockerWorker(work_pool_name=work_pool_with_storage.name) as worker:
+            flow_run = await worker.client.create_flow_run(flow_with_include_files)
+            run = AsyncMock()
+            monkeypatch.setattr(worker, "run", run)
+            monkeypatch.setattr(anyio, "run_process", upload)
+            await worker._submit_adhoc_run(
+                flow=flow_with_include_files, parameters={}, flow_run=flow_run
+            )
+            updated_run = await worker.client.read_flow_run(flow_run.id)
+            assert updated_run.state is not None
+            assert updated_run.state.is_crashed()
+            assert "storage unavailable" in (updated_run.state.message or "")
+            run.assert_not_awaited()
+            assert not list(Path(worker._tmp_dir).rglob("*.zip"))
+
+    @pytest.mark.parametrize("storage", [False, True])
+    @pytest.mark.parametrize("failure_stage", ["connect", "pull", "reject_create"])
+    async def test_pre_creation_failure_removes_staging(
+        self,
+        mock_docker_client,
+        work_pool,
+        work_pool_with_storage,
+        flow_with_include_files,
+        monkeypatch,
+        storage,
+        failure_stage,
+    ):
+        pool = work_pool_with_storage if storage else work_pool
+        async with DockerWorker(work_pool_name=pool.name) as worker:
+            flow_run = await worker.client.create_flow_run(flow_with_include_files)
+            monkeypatch.setattr(anyio, "run_process", AsyncMock())
+            if failure_stage == "connect":
+                monkeypatch.setattr(
+                    worker,
+                    "_get_client",
+                    MagicMock(side_effect=RuntimeError("Docker unavailable")),
+                )
+            elif failure_stage == "pull":
+                mock_docker_client.api.pull.side_effect = RuntimeError(
+                    "Registry unavailable"
+                )
+            else:
+                mock_docker_client.containers.create.side_effect = (
+                    docker.errors.APIError(
+                        "Invalid container",
+                        response=MagicMock(
+                            status_code=400,
+                            request=MagicMock(
+                                method="POST",
+                                url="http://docker/v1.45/containers/create",
+                            ),
+                        ),
+                        explanation="Invalid container configuration",
+                    )
+                )
+            await worker._submit_adhoc_run(
+                flow=flow_with_include_files,
+                parameters={},
+                flow_run=flow_run,
+                job_variables={"image_pull_policy": "Always"},
+            )
+            updated = await worker.client.read_flow_run(flow_run.id)
+            assert updated.state.is_crashed()
+            assert not list(Path(worker._tmp_dir).iterdir())
+
+    @pytest.mark.parametrize(
+        "phase", ["before_start", "pull", "create", "start", "watch"]
+    )
+    async def test_cancelled_submission_thread_owns_mount_until_completion(
+        self,
+        mock_docker_client: MagicMock,
+        work_pool: WorkPool,
+        flow_with_include_files: prefect.Flow,
+        monkeypatch: pytest.MonkeyPatch,
+        phase: str,
+    ):
+        started = anyio.Event()
+        release = threading.Event()
+        finished = threading.Event()
+        consumed: list[bytes] = []
+
+        async with DockerWorker(work_pool_name=work_pool.name) as worker:
+            original_lifecycle = worker._run_container_with_bundle
+
+            def block() -> None:
+                anyio.from_thread.run_sync(started.set)
+                assert release.wait(20)
+
+            def lifecycle(*args: Any, **kwargs: Any) -> DockerWorkerResult:
+                try:
+                    if phase == "before_start":
+                        block()
+                    return original_lifecycle(*args, **kwargs)
+                finally:
+                    finished.set()
+
+            monkeypatch.setattr(worker, "_run_container_with_bundle", lifecycle)
+            if phase == "pull":
+
+                def pull(*args: Any, **kwargs: Any) -> None:
+                    block()
+                    raise RuntimeError("Registry unavailable")
+
+                mock_docker_client.api.pull.side_effect = pull
+            elif phase == "create":
+                container = mock_docker_client.containers.create.return_value
+
+                def create(*args: Any, **kwargs: Any) -> Container:
+                    block()
+                    archive = next(Path(worker._tmp_dir).rglob("*.zip"))
+                    with zipfile.ZipFile(archive) as zf:
+                        consumed.append(zf.read("config.yaml"))
+                    return container
+
+                mock_docker_client.containers.create.side_effect = create
+            elif phase == "start":
+
+                def start_container() -> None:
+                    block()
+                    archive = next(Path(worker._tmp_dir).rglob("*.zip"))
+                    with zipfile.ZipFile(archive) as zf:
+                        consumed.append(zf.read("config.yaml"))
+
+                mock_docker_client.containers.create.return_value.start = MagicMock(
+                    side_effect=start_container
+                )
+            elif phase == "watch":
+
+                def wait(*args: Any, **kwargs: Any) -> dict[str, int]:
+                    block()
+                    archive = next(Path(worker._tmp_dir).rglob("*.zip"))
+                    with zipfile.ZipFile(archive) as zf:
+                        consumed.append(zf.read("config.yaml"))
+                    return {"StatusCode": 0}
+
+                mock_docker_client.containers.get.return_value.wait = MagicMock(
+                    side_effect=wait
+                )
+
+            async def submit() -> None:
+                await worker._submit_adhoc_run(
+                    flow=flow_with_include_files,
+                    parameters={},
+                    job_variables={"image_pull_policy": "Always"},
+                )
+
+            try:
+                with anyio.fail_after(20):
+                    async with anyio.create_task_group() as group:
+                        group.start_soon(submit)
+                        await started.wait()
+                        group.cancel_scope.cancel()
+                # The cancellation has returned while the Docker thread is blocked.
+                assert bool(list(Path(worker._tmp_dir).iterdir())) == (
+                    phase != "before_start"
+                )
+            finally:
+                release.set()
+                assert await anyio.to_thread.run_sync(finished.wait, 20)
+
+            assert not list(Path(worker._tmp_dir).iterdir())
+            if phase in ("create", "start", "watch"):
+                assert consumed == [b"key: value"]
+            else:
+                mock_docker_client.containers.create.assert_not_called()
+
+    @pytest.mark.parametrize("storage", [False, True])
+    @pytest.mark.parametrize(
+        "failure_stage", ["create", "inspect", "network", "start", "watch"]
+    )
+    async def test_docker_failure_retains_mount_only_after_start_attempt(
+        self,
+        mock_docker_client: MagicMock,
+        work_pool: WorkPool,
+        work_pool_with_storage: WorkPool,
+        flow_with_include_files: prefect.Flow,
+        monkeypatch: pytest.MonkeyPatch,
+        storage: bool,
+        failure_stage: str,
+    ):
+        pool = work_pool_with_storage if storage else work_pool
+        monkeypatch.setattr(anyio, "run_process", AsyncMock())
+        if failure_stage == "create":
+            mock_docker_client.containers.create.side_effect = RuntimeError(
+                "Docker response lost"
+            )
+        elif failure_stage == "inspect":
+            # ContainerCollection.create performs an inspect GET after creation.
+            mock_docker_client.containers.create.side_effect = docker.errors.APIError(
+                "Inspection forbidden",
+                response=MagicMock(
+                    status_code=403,
+                    request=MagicMock(
+                        method="GET", url="http://docker/v1.45/containers/created/json"
+                    ),
+                ),
+            )
+        elif failure_stage == "network":
+            mock_docker_client.networks.get.side_effect = RuntimeError(
+                "Network unavailable"
+            )
+        elif failure_stage == "start":
+            mock_docker_client.containers.create.return_value.start = MagicMock(
+                side_effect=RuntimeError("Docker response lost")
+            )
+        else:
+            mock_docker_client.containers.get.return_value.wait = MagicMock(
+                side_effect=RuntimeError("Docker response lost")
+            )
+        async with DockerWorker(work_pool_name=pool.name) as worker:
+            flow_run = await worker.client.create_flow_run(flow_with_include_files)
+            await worker._submit_adhoc_run(
+                flow=flow_with_include_files,
+                parameters={},
+                flow_run=flow_run,
+                job_variables={"networks": ["first", "second"]}
+                if failure_stage == "network"
+                else {},
+            )
+            updated = await worker.client.read_flow_run(flow_run.id)
+            assert updated.state is not None and updated.state.is_crashed()
+            archives = list(Path(worker._tmp_dir).rglob("*.zip"))
+            if storage or failure_stage in {"create", "inspect", "network"}:
+                assert not list(Path(worker._tmp_dir).iterdir())
+            else:
+                assert len(archives) == 1
+                with zipfile.ZipFile(archives[0]) as archive:
+                    assert archive.read("config.yaml") == b"key: value"
+
+    @pytest.mark.parametrize("failure_stage", ["copy", "run"])
+    async def test_failure_before_thread_start_cleans_original_and_staged_files(
+        self,
+        mock_docker_client: MagicMock,
+        work_pool: WorkPool,
+        flow_with_include_files: prefect.Flow,
+        monkeypatch: pytest.MonkeyPatch,
+        failure_stage: str,
+    ):
+        original_archives: list[Path] = []
+        original_copy = prefect_docker.worker.shutil.copy2
+
+        def copy(source: Path, destination: Path) -> str:
+            original_archives.append(source)
+            if failure_stage == "copy":
+                raise OSError("staging failed")
+            return original_copy(source, destination)
+
+        monkeypatch.setattr(prefect_docker.worker.shutil, "copy2", copy)
+        async with DockerWorker(work_pool_name=work_pool.name) as worker:
+            flow_run = await worker.client.create_flow_run(flow_with_include_files)
+            run = AsyncMock(side_effect=RuntimeError("container failed"))
+            monkeypatch.setattr(worker, "run", run)
+            await worker._submit_adhoc_run(
+                flow=flow_with_include_files, parameters={}, flow_run=flow_run
+            )
+            updated_run = await worker.client.read_flow_run(flow_run.id)
+            assert updated_run.state is not None
+            assert updated_run.state.is_crashed()
+            if failure_stage == "copy":
+                run.assert_not_awaited()
+                assert not list(Path(worker._tmp_dir).iterdir())
+            else:
+                run.assert_awaited_once()
+                assert not list(Path(worker._tmp_dir).iterdir())
+
+        assert len(original_archives) == 1
+        assert not original_archives[0].exists()
+        assert not original_archives[0].parent.exists()
+
+    async def test_sidecar_zip_is_placed_next_to_mounted_bundle(
+        self, mock_docker_client, work_pool, flow_with_include_files
+    ):
+        """The sidecar zip is available in the directory mounted into the container."""
+        async with DockerWorker(work_pool_name=work_pool.name) as worker:
+            observed: dict[str, object] = {}
+            original_run = worker.run
+
+            async def observing_run(*args, **kwargs):
+                tmp_dir = Path(kwargs["configuration"].volumes[-1].split(":")[0])
+                bundle_files = [path for path in tmp_dir.iterdir() if path.is_file()]
+                assert len(bundle_files) == 1
+                bundle = json.loads(bundle_files[0].read_text())
+                observed["files_key"] = bundle["files_key"]
+                with zipfile.ZipFile(tmp_dir / bundle["files_key"]) as zf:
+                    observed["names"] = zf.namelist()
+                return await original_run(*args, **kwargs)
+
+            worker.run = observing_run
+
+            await worker._submit_adhoc_run(flow=flow_with_include_files, parameters={})
+
+            assert "config.yaml" in observed["names"]
+
+    async def test_mounted_sidecar_zip_is_removed_after_the_container_exits(
+        self, mock_docker_client, work_pool, flow_with_include_files
+    ):
+        """The copy of the sidecar zip does not stay in the worker temporary directory."""
+        async with DockerWorker(work_pool_name=work_pool.name) as worker:
+            await worker._submit_adhoc_run(flow=flow_with_include_files, parameters={})
+
+            assert not list(Path(worker._tmp_dir).iterdir())
+
+    async def test_sidecar_temporary_directory_is_cleaned_up(
+        self, mock_docker_client, work_pool, flow_with_include_files, monkeypatch
+    ):
+        """The zip created for the bundle is removed after submission."""
+        created_zip_paths: list[Path] = []
+        original_create_bundle = prefect.bundles.create_bundle_for_flow_run
+
+        def tracking_create_bundle(*args, **kwargs):
+            result = original_create_bundle(*args, **kwargs)
+            if result["zip_path"]:
+                created_zip_paths.append(result["zip_path"])
+            return result
+
+        monkeypatch.setattr(
+            prefect.bundles,
+            "create_bundle_for_flow_run",
+            tracking_create_bundle,
+        )
+
+        async with DockerWorker(work_pool_name=work_pool.name) as worker:
+            await worker._submit_adhoc_run(flow=flow_with_include_files, parameters={})
+
+        assert len(created_zip_paths) == 1
+        assert not created_zip_paths[0].exists()
+        assert not created_zip_paths[0].parent.exists()
+
+    async def test_sidecar_zip_is_uploaded_to_configured_storage(
+        self,
+        mock_docker_client,
+        work_pool_with_storage,
+        flow_with_include_files,
+        monkeypatch,
+    ):
+        """The sidecar zip is uploaded with its own upload command."""
+        uploaded: dict[str, bytes] = {}
+
+        async def upload(command, cwd):
+            uploaded[command[-1]] = (Path(cwd) / command[-1]).read_bytes()
+
+        run_process = AsyncMock(side_effect=upload)
+        monkeypatch.setattr(prefect_docker.worker.anyio, "run_process", run_process)
+
+        async with DockerWorker(work_pool_name=work_pool_with_storage.name) as worker:
+            await worker._submit_adhoc_run(flow=flow_with_include_files, parameters={})
+
+            assert not list(Path(worker._tmp_dir).iterdir())
+
+        assert run_process.await_count == 2
+        bundle_command = run_process.await_args_list[0].args[0]
+        sidecar_command = run_process.await_args_list[1].args[0]
+        bundle = json.loads(uploaded[bundle_command[-1]])
+        assert sidecar_command[-1] == bundle["files_key"]
+        assert uploaded[sidecar_command[-1]].startswith(b"PK")
+
+    async def test_bundle_without_include_files_has_no_sidecar(
+        self, mock_docker_client, work_pool
+    ):
+        """Flows without included files still submit a lone bundle file."""
+
+        @flow
+        def flow_without_files():
+            return "success"
+
+        async with DockerWorker(work_pool_name=work_pool.name) as worker:
+            original_run = worker.run
+            bundles: list[dict[str, Any]] = []
+
+            async def observing_run(*args, **kwargs):
+                tmp_dir = Path(kwargs["configuration"].volumes[-1].split(":")[0])
+                bundle_files = list(tmp_dir.iterdir())
+                assert len(bundle_files) == 1
+                bundles.append(json.loads(bundle_files[0].read_text()))
+                return await original_run(*args, **kwargs)
+
+            worker.run = observing_run
+            await worker._submit_adhoc_run(flow=flow_without_files, parameters={})
+            assert len(bundles) == 1
+            assert bundles[0]["files_key"] is None
+            assert not list(Path(worker._tmp_dir).iterdir())
+
+
+class TestDockerWorkerKillInfrastructure:
+    """Tests for DockerWorker.kill_infrastructure method."""
+
+    async def test_kill_infrastructure_stops_container(
+        self, mock_docker_client, default_docker_worker_job_configuration
+    ):
+        """Test that kill_infrastructure successfully stops a Docker container."""
+        container_id = "test-container-id"
+        infrastructure_pid = f"{FAKE_BASE_URL}:{container_id}"
+
+        async with DockerWorker(work_pool_name="test") as worker:
+            await worker.kill_infrastructure(
+                infrastructure_pid=infrastructure_pid,
+                configuration=default_docker_worker_job_configuration,
+                grace_seconds=30,
+            )
+
+        mock_docker_client.containers.get.assert_called_with(container_id)
+        mock_docker_client.containers.get.return_value.stop.assert_called_once_with(
+            timeout=30
+        )
+
+    async def test_kill_infrastructure_raises_not_found(
+        self, mock_docker_client, default_docker_worker_job_configuration
+    ):
+        """Test that kill_infrastructure raises InfrastructureNotFound for missing container."""
+        from prefect.exceptions import InfrastructureNotFound
+
+        container_id = "nonexistent-container"
+        infrastructure_pid = f"{FAKE_BASE_URL}:{container_id}"
+
+        mock_docker_client.containers.get.side_effect = docker.errors.NotFound(
+            "Container not found"
+        )
+
+        async with DockerWorker(work_pool_name="test") as worker:
+            with pytest.raises(InfrastructureNotFound):
+                await worker.kill_infrastructure(
+                    infrastructure_pid=infrastructure_pid,
+                    configuration=default_docker_worker_job_configuration,
+                    grace_seconds=30,
+                )
+
+
+@pytest.mark.parametrize("platform", ["linux", "darwin"])
+@pytest.mark.parametrize("options", [{"ports": 123}, {"unsupported_option": True}])
+def test_local_docker_validation_cleans_bundle_staging(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    options: dict[str, Any],
+    platform: str,
+):
+    """Exercise the real SDK's preparation without allowing a Docker request."""
+    staging = prefect_docker.worker._BundleStaging(tmp_path / "submission")
+    staging.path.mkdir()
+    (staging.path / "bundle").write_text("bundle")
+    client = DockerClient(base_url="http://127.0.0.1:1", version="1.45")
+    monkeypatch.setattr(prefect_docker.worker.sys, "platform", platform)
+    monkeypatch.setattr(client, "version", lambda: {"Version": "20.10"})
+    worker = DockerWorker(work_pool_name="test")
+    monkeypatch.setattr(worker, "_get_client", lambda: client)
+    monkeypatch.setattr(worker, "_emit_container_creation_failed_event", MagicMock())
+    send = MagicMock(side_effect=AssertionError("Unexpected Docker request"))
+    monkeypatch.setattr(client.api, "send", send)
+    configuration = DockerWorkerJobConfiguration(
+        image="example:latest",
+        image_pull_policy="Never",
+        network_mode="bridge",
+        container_create_kwargs=options,
+    )
+    with pytest.raises((TypeError, AttributeError)):
+        worker._run_container_with_bundle(configuration, staging)
+    send.assert_not_called()
+    assert not staging.path.exists()

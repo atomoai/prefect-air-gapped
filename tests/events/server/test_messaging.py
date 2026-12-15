@@ -13,6 +13,8 @@ from prefect.types._datetime import now
 
 from .conftest import assert_message_represents_event
 
+pytestmark = pytest.mark.clear_db
+
 
 @pytest.fixture
 def event1() -> ReceivedEvent:
@@ -98,6 +100,7 @@ async def test_maximum_event_message_size(
             await publisher.publish_event(event3)
 
     assert "Refusing to publish event" in caplog.text
+    assert "of size %s" not in caplog.text  # the size must be interpolated
 
     (one, two) = capturing_publisher.messages
 

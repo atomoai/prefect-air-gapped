@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, TypedDict
@@ -8,6 +12,7 @@ from uuid import UUID
 
 import anyio
 
+from prefect.locking._filelock import FileLock
 from prefect.server.concurrency.lease_storage import (
     ConcurrencyLeaseHolder,
     ConcurrencyLimitLeaseMetadata,
@@ -48,6 +53,36 @@ class ConcurrencyLeaseStorage(_ConcurrencyLeaseStorage):
     def _expiration_index_path(self) -> anyio.Path:
         return anyio.Path(self.storage_path / "expirations.json")
 
+    def _atomic_write_json(self, file_path: Path, data: Any) -> None:
+        """
+        Atomically write JSON data to a file.
+
+        Uses write-to-temp-then-rename pattern to ensure readers never see
+        partial/corrupted data, even when multiple processes write the same
+        file. Note that this makes each write atomic; it does not make a
+        read-modify-write of the file atomic, so callers that update part of a
+        file must serialize themselves.
+        """
+        self._ensure_storage_path()
+        # Create temp file in same directory to ensure atomic rename works
+        # (rename across filesystems is not atomic)
+        fd, temp_path = tempfile.mkstemp(
+            dir=self.storage_path, suffix=".tmp", prefix=".lease_"
+        )
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(data, f)
+            # Atomic rename - readers will either see old file or new file,
+            # never partial content
+            os.replace(temp_path, file_path)
+        except Exception:
+            # Clean up temp file on error
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
+            raise
+
     async def _load_expiration_index(self) -> dict[str, str]:
         """Load the expiration index from disk."""
         expiration_file = self._expiration_index_path()
@@ -60,26 +95,60 @@ class ConcurrencyLeaseStorage(_ConcurrencyLeaseStorage):
             return {}
 
     def _save_expiration_index(self, index: dict[str, str]) -> None:
-        """Save the expiration index to disk."""
-        self._ensure_storage_path()
-        expiration_file = self._expiration_index_path()
+        """Save the expiration index to disk atomically."""
+        expiration_file = Path(self._expiration_index_path())
+        self._atomic_write_json(expiration_file, index)
 
-        with open(expiration_file, "w") as f:
-            json.dump(index, f)
+    @asynccontextmanager
+    async def _lock_expiration_index(self) -> AsyncGenerator[None, None]:
+        """Serialize index writers across instances and processes sharing a directory."""
+        lock = FileLock(self.storage_path / "expirations.lock")
+        await lock.aacquire()
+        try:
+            yield
+        finally:
+            lock.release()
 
     async def _update_expiration_index(
         self, lease_id: UUID, expiration: datetime
     ) -> None:
         """Update a single lease's expiration in the index."""
-        index = await self._load_expiration_index()
-        index[str(lease_id)] = expiration.isoformat()
-        self._save_expiration_index(index)
+        async with self._lock_expiration_index():
+            index = await self._load_expiration_index()
+            index[str(lease_id)] = expiration.isoformat()
+            self._save_expiration_index(index)
 
     async def _remove_from_expiration_index(self, lease_id: UUID) -> None:
         """Remove a lease from the expiration index."""
-        index = await self._load_expiration_index()
-        index.pop(str(lease_id), None)
-        self._save_expiration_index(index)
+        async with self._lock_expiration_index():
+            index = await self._load_expiration_index()
+            index.pop(str(lease_id), None)
+            self._save_expiration_index(index)
+
+    async def _repair_expiration_index(
+        self, repairs: dict[UUID, tuple[str, datetime]]
+    ) -> None:
+        """
+        Fix index entries that disagree with their lease files, in one write.
+
+        Each repair carries the index value the scan read. An entry is only
+        rewritten while it still holds that value, so a renewal that landed
+        during the scan is never undone, whether it lengthened or shortened
+        the lease. Entries that have since been removed are left removed.
+        """
+        async with self._lock_expiration_index():
+            index = await self._load_expiration_index()
+            changed = False
+
+            for lease_id, (observed, expiration) in repairs.items():
+                key = str(lease_id)
+                if index.get(key) != observed:
+                    continue
+                index[key] = expiration.isoformat()
+                changed = True
+
+            if changed:
+                self._save_expiration_index(index)
 
     def _serialize_lease(
         self, lease: ResourceLease[ConcurrencyLimitLeaseMetadata]
@@ -130,12 +199,11 @@ class ConcurrencyLeaseStorage(_ConcurrencyLeaseStorage):
             resource_ids=resource_ids, metadata=metadata, expiration=expiration
         )
 
-        self._ensure_storage_path()
         lease_file = self._lease_file_path(lease.id)
         lease_data = self._serialize_lease(lease)
 
-        with open(lease_file, "w") as f:
-            json.dump(lease_data, f)
+        # Use atomic write to prevent race conditions with concurrent readers
+        self._atomic_write_json(lease_file, lease_data)
 
         # Update expiration index
         await self._update_expiration_index(lease.id, expiration)
@@ -158,17 +226,21 @@ class ConcurrencyLeaseStorage(_ConcurrencyLeaseStorage):
 
             return lease
         except (json.JSONDecodeError, KeyError, ValueError):
-            # Clean up corrupted lease file
+            # Clean up corrupted lease file. With atomic writes in place,
+            # corruption indicates a real issue (not a race condition),
+            # so it's safe to clean up.
             lease_file.unlink(missing_ok=True)
             await self._remove_from_expiration_index(lease_id)
             return None
 
     async def renew_lease(self, lease_id: UUID, ttl: timedelta) -> bool:
         """
-        Atomically renew a concurrency lease by updating its expiration.
+        Renew a concurrency lease by updating its expiration.
 
-        Checks if the lease exists and updates both the lease file and index,
-        preventing race conditions from creating orphaned index entries.
+        Checks if the lease exists and updates both the lease file and index.
+        The lease file is written atomically and index updates are serialized
+        across processes, but these writes and revocation are not one atomic
+        operation. The lease file is the authoritative expiration record.
 
         Args:
             lease_id: The ID of the lease to renew
@@ -192,11 +264,8 @@ class ConcurrencyLeaseStorage(_ConcurrencyLeaseStorage):
             new_expiration = datetime.now(timezone.utc) + ttl
             lease_data["expiration"] = new_expiration.isoformat()
 
-            self._ensure_storage_path()
-
-            # Write updated lease file
-            with open(lease_file, "w") as f:
-                json.dump(lease_data, f)
+            # Use atomic write to prevent race conditions with concurrent readers
+            self._atomic_write_json(lease_file, lease_data)
 
             # Verify file still exists after write (could have been deleted)
             if not lease_file.exists():
@@ -243,7 +312,18 @@ class ConcurrencyLeaseStorage(_ConcurrencyLeaseStorage):
         return all_active[offset : offset + limit]
 
     async def read_expired_lease_ids(self, limit: int = 100) -> list[UUID]:
+        """
+        Read the IDs of expired leases.
+
+        The index is an accelerator, not the source of truth: every candidate
+        it reports is confirmed against the lease file, which holds the
+        authoritative expiration. An index entry that is more pessimistic than
+        its lease file is repaired instead of reported. This prevents a stale
+        index timestamp from declaring a live lease expired; it does not make
+        subsequent revocation atomic with renewal.
+        """
         expired_leases: list[UUID] = []
+        repairs: dict[UUID, tuple[str, datetime]] = {}
         now = datetime.now(timezone.utc)
 
         expiration_index = await self._load_expiration_index()
@@ -255,11 +335,31 @@ class ConcurrencyLeaseStorage(_ConcurrencyLeaseStorage):
             try:
                 lease_id = UUID(lease_id_str)
                 expiration = datetime.fromisoformat(expiration_str)
-
-                if expiration < now:
-                    expired_leases.append(lease_id)
+                if expiration >= now:
+                    continue
             except (ValueError, TypeError):
                 continue
+
+            lease = await self.read_lease(lease_id)
+            if lease is None:
+                # The lease file is gone but the index still holds an entry for
+                # it; report it so the entry gets cleaned up.
+                expired_leases.append(lease_id)
+                continue
+
+            try:
+                if lease.expiration < now:
+                    expired_leases.append(lease_id)
+                else:
+                    # The lease was renewed but the index entry was not updated.
+                    repairs[lease_id] = (expiration_str, lease.expiration)
+            except TypeError:
+                # A lease file with a timezone-naive expiration must not stop
+                # the scan.
+                continue
+
+        if repairs:
+            await self._repair_expiration_index(repairs)
 
         return expired_leases
 

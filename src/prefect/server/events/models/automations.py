@@ -1,3 +1,4 @@
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from typing import AsyncGenerator, Optional, Sequence, Union
@@ -10,7 +11,8 @@ from typing_extensions import Literal, TypeAlias
 
 from prefect.logging import get_logger
 from prefect.server.database import PrefectDBInterface, db_injector
-from prefect.server.events import filters
+from prefect.server.events import clients, filters
+from prefect.server.events.schemas import lifecycle
 from prefect.server.events.schemas.automations import (
     Automation,
     AutomationPartialUpdate,
@@ -19,9 +21,34 @@ from prefect.server.events.schemas.automations import (
 )
 from prefect.server.utilities.database import get_dialect
 from prefect.types._datetime import now
-from prefect.utilities.asyncutils import run_coro_as_sync
+from prefect.utilities.asyncutils import create_task, run_coro_as_sync
 
 logger: logging.Logger = get_logger(__name__)
+
+
+async def emit_automation_created_event(automation: Automation) -> None:
+    """Emit an event when an automation is created."""
+    async with clients.PrefectServerEventsClient() as events_client:
+        await events_client.emit(
+            lifecycle.automation_created_event(automation, now("UTC"))
+        )
+
+
+async def emit_automation_updated_event(automation: Automation) -> None:
+    """Emit an event when an automation is updated."""
+    async with clients.PrefectServerEventsClient() as events_client:
+        await events_client.emit(
+            lifecycle.automation_updated_event(automation, now("UTC"))
+        )
+
+
+async def emit_automation_deleted_event(automation: Automation) -> None:
+    """Emit an event when an automation is deleted."""
+    async with clients.PrefectServerEventsClient() as events_client:
+        await events_client.emit(
+            lifecycle.automation_deleted_event(automation, now("UTC"))
+        )
+
 
 AutomationChangeEvent: TypeAlias = Literal[
     "automation__created", "automation__updated", "automation__deleted"
@@ -32,9 +59,13 @@ AUTOMATION_CHANGES_CHANNEL = "prefect_automation_changes"
 @asynccontextmanager
 @db_injector
 async def automations_session(
-    db: PrefectDBInterface, begin_transaction: bool = False
+    db: PrefectDBInterface,
+    begin_transaction: bool = False,
+    with_for_update: bool = False,
 ) -> AsyncGenerator[AsyncSession, None]:
-    async with db.session_context(begin_transaction=begin_transaction) as session:
+    async with db.session_context(
+        begin_transaction=begin_transaction, with_for_update=with_for_update
+    ) as session:
         yield session
 
 
@@ -70,8 +101,12 @@ async def read_automations_for_workspace(
 async def count_automations_for_workspace(
     db: PrefectDBInterface,
     session: AsyncSession,
+    automation_filter: Optional[filters.AutomationFilter] = None,
 ) -> int:
     query = sa.select(sa.func.count(None)).select_from(db.Automation)
+
+    if automation_filter:
+        query = query.where(automation_filter.as_sql_filter())
 
     result = await session.execute(query)
 
@@ -155,13 +190,27 @@ async def _notify(session: AsyncSession, automation: Automation, event: str):
         # For SQLite, we need to update the cache after commit
         @sa.event.listens_for(sync_session, "after_commit", once=True)
         def update_cache_after_commit(session):
+            async def update() -> None:
+                try:
+                    await automation_changed(automation.id, event_key)
+                except Exception as e:
+                    logger.error(
+                        f"Failed to update in-memory cache for automation {automation.id}, event: {event}: {e}",
+                        exc_info=True,
+                    )
+
+            # This listener runs inside `session.commit()` on the committing
+            # thread. When that thread is running an event loop, the update is
+            # scheduled as a task on that loop rather than run to completion
+            # here: `automation_changed` may have to wait on the automations
+            # lock held by other coroutines on the loop, and blocking the
+            # event-loop thread until it finishes would deadlock the server.
             try:
-                run_coro_as_sync(automation_changed(automation.id, event_key))
-            except Exception as e:
-                logger.error(
-                    f"Failed to update in-memory cache for automation {automation.id}, event: {event}: {e}",
-                    exc_info=True,
-                )
+                asyncio.get_running_loop()
+            except RuntimeError:
+                run_coro_as_sync(update())
+            else:
+                create_task(update())
 
 
 @db_injector
@@ -176,6 +225,7 @@ async def create_automation(
     await _sync_automation_related_resources(session, new_automation.id, automation)
 
     await _notify(session, automation, "created")
+    await emit_automation_created_event(automation)
     return automation
 
 
@@ -220,6 +270,11 @@ async def update_automation(
         )
 
     await _notify(session, automation, "updated")
+
+    updated_automation = await read_automation(session, automation_id)
+    if updated_automation is not None:
+        await emit_automation_updated_event(updated_automation)
+
     return result.rowcount > 0  # type: ignore
 
 
@@ -233,6 +288,25 @@ async def delete_automation(
     if not automation:
         return False
 
+    # Delete child tables in a consistent order to prevent deadlocks
+    # when multiple automations are deleted concurrently
+    await session.execute(
+        sa.delete(db.AutomationBucket).where(
+            db.AutomationBucket.automation_id == automation_id,
+        )
+    )
+    await session.execute(
+        sa.delete(db.AutomationRelatedResource).where(
+            db.AutomationRelatedResource.automation_id == automation_id,
+        )
+    )
+    await session.execute(
+        sa.delete(db.CompositeTriggerChildFiring).where(
+            db.CompositeTriggerChildFiring.automation_id == automation_id,
+        )
+    )
+
+    # Now delete the parent automation
     await session.execute(
         sa.delete(db.Automation).where(
             db.Automation.id == automation_id,
@@ -241,6 +315,7 @@ async def delete_automation(
     await _sync_automation_related_resources(session, automation_id, None)
 
     await _notify(session, automation, "deleted")
+    await emit_automation_deleted_event(automation)
     return True
 
 
@@ -252,6 +327,14 @@ async def delete_automations_for_workspace(
     automations = await read_automations_for_workspace(
         session,
     )
+
+    # Delete child tables in a consistent order to prevent deadlocks
+    # when multiple workspace deletions occur concurrently
+    await session.execute(sa.delete(db.AutomationBucket))
+    await session.execute(sa.delete(db.AutomationRelatedResource))
+    await session.execute(sa.delete(db.CompositeTriggerChildFiring))
+
+    # Now delete all automations
     result = await session.execute(sa.delete(db.Automation))
     for automation in automations:
         await _notify(session, automation, "deleted")

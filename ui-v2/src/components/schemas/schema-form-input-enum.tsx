@@ -9,6 +9,7 @@ import {
 	ComboboxContent,
 	ComboboxTrigger,
 } from "../ui/combobox";
+import { TagBadge } from "../ui/tag-badge";
 import type { PrimitiveProperty } from "./types/primitives";
 import type { WithPrimitiveEnum } from "./types/schemas";
 
@@ -36,16 +37,37 @@ export function SchemaFormInputEnum<T extends PrimitiveProperty>({
 }: SchemaFormInputArrayComboboxProps<T>) {
 	const [search, setSearch] = useState("");
 
+	const getLabel = useMemo(() => {
+		const names: unknown = property["x-enum-varnames"];
+		const labels =
+			Array.isArray(names) &&
+			names.length === property.enum.length &&
+			names.every((name) => typeof name === "string")
+				? names
+				: undefined;
+
+		return (value: PrimitiveProperty | undefined): string => {
+			const index =
+				labels && value !== undefined ? property.enum.indexOf(value) : -1;
+
+			return labels && index !== -1 ? labels[index] : String(value);
+		};
+	}, [property]);
+
 	const options = useMemo(() => {
 		return Object.fromEntries(
 			Object.entries(property.enum).filter(([, value]) =>
-				String(value).toLowerCase().includes(search.toLowerCase()),
+				getLabel(value).toLowerCase().includes(search.toLowerCase()),
 			),
 		);
-	}, [property.enum, search]);
+	}, [property.enum, getLabel, search]);
 
-	const selected = Boolean(props.multiple ? props.values?.length : props.value);
-	const label = props.multiple ? props.values?.join(", ") : String(props.value);
+	const selected = props.multiple
+		? Boolean(props.values?.length)
+		: props.value !== undefined;
+	const label = props.multiple
+		? props.values?.map(getLabel).join(", ")
+		: getLabel(props.value);
 
 	function isSelected(key: string) {
 		const value = options[key] as T;
@@ -90,35 +112,48 @@ export function SchemaFormInputEnum<T extends PrimitiveProperty>({
 	}
 
 	return (
-		<Combobox>
-			<ComboboxTrigger
-				selected={selected}
-				aria-label={`Select ${property.title}`}
-				id={id}
-			>
-				{selected ? label : "Select"}
-			</ComboboxTrigger>
-			<ComboboxContent>
-				<ComboboxCommandInput
-					value={search}
-					onValueChange={setSearch}
-					placeholder="Search..."
-				/>
-				<ComboboxCommandEmtpy>No values found</ComboboxCommandEmtpy>
-				<ComboboxCommandList>
-					{Object.entries(options).map(([index, value]) => (
-						<ComboboxCommandItem
-							key={index}
-							value={index}
-							onSelect={onSelect}
-							selected={isSelected(index)}
-							closeOnSelect={!props.multiple}
-						>
-							{String(value)}
-						</ComboboxCommandItem>
+		<div className="flex flex-col gap-1">
+			<Combobox>
+				<ComboboxTrigger
+					selected={selected && !props.multiple}
+					aria-label={`Select ${property.title}`}
+					id={id}
+				>
+					{selected && !props.multiple ? label : "Select"}
+				</ComboboxTrigger>
+				<ComboboxContent>
+					<ComboboxCommandInput
+						value={search}
+						onValueChange={setSearch}
+						placeholder="Search..."
+					/>
+					<ComboboxCommandEmtpy>No values found</ComboboxCommandEmtpy>
+					<ComboboxCommandList>
+						{Object.entries(options).map(([index, value]) => (
+							<ComboboxCommandItem
+								key={index}
+								value={index}
+								onSelect={onSelect}
+								selected={isSelected(index)}
+								closeOnSelect={!props.multiple}
+							>
+								{getLabel(value)}
+							</ComboboxCommandItem>
+						))}
+					</ComboboxCommandList>
+				</ComboboxContent>
+			</Combobox>
+			{props.multiple && props.values && props.values.length > 0 && (
+				<div className="flex flex-wrap gap-1">
+					{props.values.map((value) => (
+						<TagBadge
+							key={String(value)}
+							tag={getLabel(value)}
+							onRemove={() => onSelectMultiple(value)}
+						/>
 					))}
-				</ComboboxCommandList>
-			</ComboboxContent>
-		</Combobox>
+				</div>
+			)}
+		</div>
 	);
 }

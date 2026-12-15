@@ -1,6 +1,7 @@
 ---
 sidebarTitle: Contribute to integrations
 title: Contribute to integrations
+description: "How to contribute to an existing Prefect integration: fork the repository, make your change under src/integrations, test it, and open a pull request."
 ---
 
 Prefect welcomes contributions to existing integrations.
@@ -38,7 +39,7 @@ To contribute to an existing integration, please follow these steps:
     cd src/integrations/my-integration
     uv venv --python 3.12
     source .venv/bin/activate
-    uv pip install -e ".[dev]"
+    uv sync
     ```
   </Step>
 

@@ -1,6 +1,5 @@
 import type { ObjectSubtype, SchemaObject } from "openapi-typescript";
-import { useCallback, useMemo, useRef } from "react";
-import useDebounceCallback from "@/hooks/use-debounce-callback";
+import { useCallback, useEffect, useMemo, useRef } from "react";
 import { Card } from "../ui/card";
 import { SchemaFormProperty } from "./schema-form-property";
 import {
@@ -18,6 +17,13 @@ export type SchemaFormInputObjectProps = {
 	nested: boolean;
 };
 
+function hasDefinedProperties(property: SchemaObject & ObjectSubtype): boolean {
+	return (
+		property.properties !== undefined &&
+		Object.keys(property.properties).length > 0
+	);
+}
+
 export function SchemaFormInputObject({
 	values,
 	onValuesChange,
@@ -25,36 +31,81 @@ export function SchemaFormInputObject({
 	errors,
 	nested,
 }: SchemaFormInputObjectProps) {
-	const patches = useRef<{ key: string; value: unknown }[]>([]);
+	const isOpenObject = !hasDefinedProperties(property);
+	// Child inputs can emit in the same turn and parents can echo stale values.
+	// Retain patches until acknowledged, but flush before the next browser event.
+	const pendingPatches = useRef(new Map<string, unknown>());
+	const flushScheduled = useRef(false);
+	const currentProps = useRef({ values, onValuesChange });
+	currentProps.current = { values, onValuesChange };
 
-	const flush = useDebounceCallback(
-		useCallback(() => {
-			const newValues = { ...values };
+	useEffect(() => {
+		if (isOpenObject && nested) {
+			onValuesChange({
+				__prefect_kind: "json",
+				value:
+					values === undefined ? undefined : JSON.stringify(values, null, 2),
+			});
+		}
+	}, [isOpenObject, nested, values, onValuesChange]);
 
-			for (const { key, value } of patches.current) {
-				newValues[key] = value;
+	const flushPatches = useCallback(() => {
+		flushScheduled.current = false;
+		const { values: currentValues, onValuesChange: emitValues } =
+			currentProps.current;
+		const newValues = { ...currentValues };
 
-				if (value === undefined) {
-					delete newValues[key];
-				}
+		for (const [key, value] of pendingPatches.current) {
+			newValues[key] = value;
+
+			if (value === undefined) {
+				delete newValues[key];
 			}
+		}
 
-			patches.current = [];
+		emitValues(Object.keys(newValues).length === 0 ? undefined : newValues);
+	}, []);
 
-			if (Object.keys(newValues).length === 0) {
-				onValuesChange(undefined);
-				return;
+	const scheduleFlush = useCallback(() => {
+		if (flushScheduled.current) {
+			return;
+		}
+
+		flushScheduled.current = true;
+		queueMicrotask(flushPatches);
+	}, [flushPatches]);
+
+	useEffect(() => {
+		for (const [key, value] of pendingPatches.current) {
+			const acknowledged =
+				value === undefined
+					? !Object.hasOwn(values ?? {}, key)
+					: Object.is(values?.[key], value);
+
+			if (acknowledged) {
+				pendingPatches.current.delete(key);
 			}
+		}
 
-			onValuesChange(newValues);
-		}, [values, onValuesChange]),
-		10,
-	);
+		if (pendingPatches.current.size > 0) {
+			scheduleFlush();
+		}
+	}, [values, scheduleFlush]);
+
+	const properties = useMemo(() => {
+		return Object.entries(property.properties ?? {}).sort(([, a], [, b]) =>
+			sortByPropertyPosition(a, b),
+		);
+	}, [property.properties]);
+
+	if (isOpenObject && nested) {
+		return null;
+	}
 
 	function onPropertyValueChange(key: string, value: unknown) {
-		patches.current.push({ key, value });
+		pendingPatches.current.set(key, value);
 
-		flush();
+		scheduleFlush();
 	}
 
 	function getPropertyValue(key: string): unknown {
@@ -67,12 +118,6 @@ export function SchemaFormInputObject({
 			.filter((error) => error.property === key)
 			.flatMap((error) => error.errors);
 	}
-
-	const properties = useMemo(() => {
-		return Object.entries(property.properties ?? {}).sort(([, a], [, b]) =>
-			sortByPropertyPosition(a, b),
-		);
-	}, [property.properties]);
 
 	const output = (
 		<div className="flex flex-col gap-4">

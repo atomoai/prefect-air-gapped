@@ -3,11 +3,22 @@ from uuid import uuid4
 
 import pytest
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from prefect.server import models, schemas
+from prefect.server.database import (
+    PrefectDBInterface,
+    orm_models,
+    provide_database_interface,
+)
+from prefect.server.database.orm_models import ORMWorkQueue
+from prefect.server.events.clients import AssertingEventsClient
 from prefect.server.exceptions import ObjectNotFoundError
 from prefect.server.models.workers import DEFAULT_AGENT_WORK_POOL_NAME
+from prefect.server.schemas.statuses import DeploymentStatus, WorkQueueStatus
 from prefect.types._datetime import now
+
+pytestmark = pytest.mark.clear_db
 
 
 @pytest.fixture
@@ -21,6 +32,104 @@ async def work_queue(session):
     )
     await session.commit()
     return work_queue
+
+
+class TestMarkWorkQueuesReady:
+    @pytest.mark.parametrize("mark_ready", [False, True])
+    async def test_direct_call_without_docket(
+        self,
+        db: PrefectDBInterface,
+        session: AsyncSession,
+        deployment: orm_models.Deployment,
+        monkeypatch: pytest.MonkeyPatch,
+        mark_ready: bool,
+    ):
+        work_queue = await session.get(db.WorkQueue, deployment.work_queue_id)
+        assert work_queue is not None
+        monkeypatch.setattr(
+            models.work_queues, "PrefectServerEventsClient", AssertingEventsClient
+        )
+        AssertingEventsClient.reset()
+        await models.work_queues.mark_work_queues_ready(
+            db=db,
+            polled_work_queue_ids=[] if mark_ready else [work_queue.id],
+            ready_work_queue_ids=[work_queue.id] if mark_ready else [],
+        )
+        await session.refresh(work_queue)
+        await session.refresh(deployment)
+        assert work_queue.last_polled is not None
+        assert work_queue.status == (
+            WorkQueueStatus.READY if mark_ready else WorkQueueStatus.NOT_READY
+        )
+        assert deployment.status == DeploymentStatus.NOT_READY
+        assert [
+            event.event
+            for client in AssertingEventsClient.all
+            for event in client.events
+        ] == (["prefect.work-queue.ready"] if mark_ready else [])
+
+    @pytest.mark.parametrize("mark_ready", [False, True])
+    async def test_late_poll_preserves_newer_queue_timestamp(
+        self,
+        db: PrefectDBInterface,
+        session: AsyncSession,
+        work_queue: orm_models.WorkQueue,
+        monkeypatch: pytest.MonkeyPatch,
+        mark_ready: bool,
+    ):
+        newer = now("UTC")
+        monkeypatch.setattr(models.work_queues, "now", lambda _: newer)
+        await models.work_queues.mark_work_queues_ready(
+            db=db,
+            polled_work_queue_ids=[],
+            ready_work_queue_ids=[work_queue.id],
+        )
+        await session.refresh(work_queue)
+
+        if mark_ready:
+            work_queue.status = WorkQueueStatus.NOT_READY
+            await session.commit()
+
+        # A poll can capture its timestamp before a newer poll, then write last.
+        older = newer - datetime.timedelta(seconds=25)
+        monkeypatch.setattr(models.work_queues, "now", lambda _: older)
+        await models.work_queues.mark_work_queues_ready(
+            db=db,
+            polled_work_queue_ids=[] if mark_ready else [work_queue.id],
+            ready_work_queue_ids=[work_queue.id] if mark_ready else [],
+        )
+
+        await session.refresh(work_queue)
+        assert work_queue.last_polled == newer
+        assert work_queue.status == WorkQueueStatus.READY
+
+    async def test_emits_ready_event_once_for_repeated_calls(
+        self, work_queue: ORMWorkQueue, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr(
+            "prefect.server.models.work_queues.PrefectServerEventsClient",
+            AssertingEventsClient,
+        )
+        await models.work_queues.mark_work_queues_not_ready(
+            work_queue_ids=[work_queue.id]
+        )
+        AssertingEventsClient.reset()
+
+        for _ in range(2):
+            await models.work_queues.mark_work_queues_ready(
+                db=provide_database_interface(),
+                polled_work_queue_ids=[],
+                ready_work_queue_ids=[work_queue.id],
+            )
+
+        ready_events = [
+            event
+            for client in AssertingEventsClient.all
+            for event in client.events
+            if event.event == "prefect.work-queue.ready"
+            and event.resource.id == f"prefect.work-queue.{work_queue.id}"
+        ]
+        assert len(ready_events) == 1
 
 
 class TestCreateWorkQueue:
@@ -412,3 +521,95 @@ class TestGetRunsInWorkQueue:
         assert len(runs_wq1) == min(
             limit, concurrency_limit - len(self.running_flow_states)
         )
+
+
+class TestCountWorkQueueActiveSlots:
+    async def test_zero_runs(self, session, work_queue):
+        result = await models.work_queues.count_work_queue_active_slots(
+            session=session, work_queue_id=work_queue.id
+        )
+        assert result == 0
+
+    async def test_counts_running_pending_cancelling(self, session, work_queue, flow):
+        """Standard queues count RUNNING, PENDING, and CANCELLING."""
+        for state_cls in [
+            schemas.states.Running,
+            schemas.states.Pending,
+            schemas.states.Cancelling,
+        ]:
+            await models.flow_runs.create_flow_run(
+                session=session,
+                flow_run=schemas.core.FlowRun(
+                    flow_id=flow.id,
+                    state=state_cls(),
+                    work_queue_id=work_queue.id,
+                ),
+            )
+        await session.commit()
+
+        result = await models.work_queues.count_work_queue_active_slots(
+            session=session, work_queue_id=work_queue.id
+        )
+        assert result == 3
+
+    async def test_legacy_queue_counts_by_filter(self, session, flow, deployment):
+        """Legacy tag-based queues should count by tag/deployment filter."""
+        wq = await models.work_queues.create_work_queue(
+            session=session,
+            work_queue=schemas.actions.WorkQueueCreate(
+                name="legacy-q",
+                filter=schemas.core.QueueFilter(
+                    deployment_ids=[deployment.id],
+                ),
+            ),
+        )
+        # Running run matching the deployment filter
+        await models.flow_runs.create_flow_run(
+            session=session,
+            flow_run=schemas.core.FlowRun(
+                flow_id=flow.id,
+                state=schemas.states.Running(),
+                deployment_id=deployment.id,
+            ),
+        )
+        # Running run NOT matching the deployment filter (different deployment)
+        await models.flow_runs.create_flow_run(
+            session=session,
+            flow_run=schemas.core.FlowRun(
+                flow_id=flow.id,
+                state=schemas.states.Running(),
+            ),
+        )
+        await session.commit()
+
+        result = await models.work_queues.count_work_queue_active_slots(
+            session=session, work_queue_id=wq.id
+        )
+        # Only the run matching the deployment filter should count
+        assert result == 1
+
+    async def test_legacy_queue_excludes_cancelling(self, session, flow, deployment):
+        """Legacy queues only count PENDING and RUNNING, not CANCELLING."""
+        wq = await models.work_queues.create_work_queue(
+            session=session,
+            work_queue=schemas.actions.WorkQueueCreate(
+                name="legacy-q",
+                filter=schemas.core.QueueFilter(
+                    deployment_ids=[deployment.id],
+                ),
+            ),
+        )
+        await models.flow_runs.create_flow_run(
+            session=session,
+            flow_run=schemas.core.FlowRun(
+                flow_id=flow.id,
+                state=schemas.states.Cancelling(),
+                deployment_id=deployment.id,
+            ),
+        )
+        await session.commit()
+
+        result = await models.work_queues.count_work_queue_active_slots(
+            session=session, work_queue_id=wq.id
+        )
+        assert result == 0

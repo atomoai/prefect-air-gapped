@@ -46,15 +46,14 @@ export function DateTimePicker({
 			const newDate = new Date(date);
 			if (type === "hour") {
 				newDate.setHours(
-					(Number.parseInt(value) % 12) + (newDate.getHours() >= 12 ? 12 : 0),
+					(Number.parseInt(value, 10) % 12) +
+						(newDate.getHours() >= 12 ? 12 : 0),
 				);
 			} else if (type === "minute") {
-				newDate.setMinutes(Number.parseInt(value));
+				newDate.setMinutes(Number.parseInt(value, 10));
 			} else if (type === "ampm") {
 				const currentHours = newDate.getHours();
-				newDate.setHours(
-					value === "PM" ? currentHours + 12 : currentHours - 12,
-				);
+				newDate.setHours((currentHours % 12) + (value === "PM" ? 12 : 0));
 			}
 
 			handleDateChange(newDate);
@@ -67,7 +66,7 @@ export function DateTimePicker({
 				<Button
 					variant="outline"
 					className={cn(
-						"w-full justify-start text-left font-normal",
+						"w-full justify-start text-left font-normal bg-card dark:bg-background",
 						!date && "text-muted-foreground",
 					)}
 					id={id}
@@ -80,14 +79,14 @@ export function DateTimePicker({
 					)}
 				</Button>
 			</PopoverTrigger>
-			<PopoverContent className="w-auto p-0">
+			<PopoverContent className="w-auto p-0" align="start">
 				<div className="sm:flex">
 					<Calendar
 						mode="single"
 						selected={date}
 						onSelect={handleDateChange}
 						defaultMonth={defaultMonth}
-						initialFocus
+						autoFocus
 					/>
 					<div className="flex flex-col sm:flex-row sm:h-[300px] divide-y sm:divide-y-0 sm:divide-x">
 						<ScrollArea className="w-64 sm:w-auto">

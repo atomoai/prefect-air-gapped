@@ -11,7 +11,7 @@ Replace `my-work-pool` with the name of the work pool you want the worker
 to poll for flow runs.
 
 For more information about work pools and workers,
-checkout out the [Prefect docs](https://docs.prefect.io/latest/deploy/infrastructure-concepts).
+checkout out the [Prefect docs](https://www.prefect.io/docs/v3/concepts/workers).
 """
 
 from __future__ import annotations
@@ -20,12 +20,17 @@ import enum
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import urllib.parse
 import uuid
 import warnings
+from _thread import LockType
+from dataclasses import dataclass, field
+from pathlib import Path
+from threading import Lock
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -42,31 +47,48 @@ import packaging.version
 from docker import DockerClient
 from docker.constants import DEFAULT_TIMEOUT_SECONDS as DEFAULT_DOCKER_TIMEOUT_SECONDS
 from docker.models.containers import Container
-from pydantic import Field
+from pydantic import Field, PrivateAttr
 from slugify import slugify
 from typing_extensions import Literal, ParamSpec
 
 import prefect
+
+# Import from the new GA path with a fallback to the legacy
+# `_experimental` path so that this worker keeps working against the
+# Prefect floor declared in this package's pyproject.toml.
+try:
+    from prefect._internal.launchers import (
+        get_launcher_for_side,
+        resolve_bundle_step_with_launcher,
+    )
+except ImportError:
+    from prefect._experimental._launchers import (  # type: ignore[no-redef]
+        get_launcher_for_side,
+        resolve_bundle_step_with_launcher,
+    )
 from prefect.client.orchestration import ServerType, get_client
 from prefect.client.schemas.objects import (
     Flow as APIFlow,
 )
 from prefect.client.schemas.objects import FlowRun
 from prefect.events import Event, RelatedResource, emit_event
+from prefect.exceptions import InfrastructureNotFound
 from prefect.settings import PREFECT_API_URL
 from prefect.states import Pending
 from prefect.utilities.asyncutils import run_sync_in_worker_thread
-from prefect.utilities.collections import get_from_dict
 from prefect.utilities.dockerutils import (
     format_outlier_version_name,
     get_prefect_image_name,
     parse_image_tag,
 )
+from prefect.utilities.processutils import command_to_string
 from prefect.workers.base import BaseJobConfiguration, BaseWorker, BaseWorkerResult
 from prefect_docker.credentials import DockerRegistryCredentials
-from prefect_docker.types import VolumeStr
+from prefect_docker.types import VolumeStr, is_relative_bind_source
 
 if TYPE_CHECKING:
+    from uuid import UUID
+
     from prefect.client.schemas.objects import (
         FlowRun,
         WorkPool,
@@ -78,12 +100,72 @@ CONTAINER_LABELS = {
 }
 
 
+@dataclass
+class _BundleStaging:
+    """Transfer a mounted bundle's cleanup from submission to the Docker thread."""
+
+    path: Path
+    start_attempted: bool = False
+    container_id: str | None = None
+    _claimed: bool = False
+    _closed: bool = False
+    _lock: LockType = field(default_factory=Lock, repr=False)
+
+    def claim(self) -> bool:
+        """Claim cleanup unless submission was cancelled before the thread started."""
+        with self._lock:
+            if self._closed:
+                return False
+            self._claimed = True
+            return True
+
+    def cleanup_if_unclaimed(self) -> None:
+        """Clean staging only when no Docker thread can still consume it."""
+        with self._lock:
+            if self._claimed:
+                return
+            self._closed = True
+        shutil.rmtree(self.path, ignore_errors=True)
+
+
+def _resolve_volumes(volumes: list[str]) -> list[str]:
+    """
+    Resolve explicit relative bind-mount sources (e.g. `.`, `./dir`, `../dir`)
+    against the worker process's current working directory, leaving absolute
+    paths, named volumes, and anonymous volumes unchanged.
+    """
+    resolved: list[str] = []
+    for volume in volumes:
+        source, sep, rest = volume.partition(":")
+        if sep and is_relative_bind_source(source):
+            volume = f"{os.path.abspath(source)}{sep}{rest}"
+        resolved.append(volume)
+    return resolved
+
+
 class ImagePullPolicy(enum.Enum):
     """Enum representing the image pull policy options for a Docker container."""
 
     IF_NOT_PRESENT = "IfNotPresent"
     ALWAYS = "Always"
+    # tries to pull the image, but if not possible it still continues
+    IF_POSSIBLE = "IfPossible"
     NEVER = "Never"
+
+
+def _is_missing_container_error(exc: docker.errors.APIError) -> bool:
+    """
+    Report if a Docker API error says that a container does not exist.
+
+    The Docker Engine gives a 404 for a container that does not exist, but
+    Docker-compatible APIs are less consistent. Podman, for example, gives a 500
+    with the explanation `container <id> does not exist in database: no such
+    container`.
+    """
+    return (
+        isinstance(exc, docker.errors.NotFound)
+        or "no such container" in str(exc).lower()
+    )
 
 
 class DockerWorkerJobConfiguration(BaseJobConfiguration):
@@ -108,8 +190,12 @@ class DockerWorkerJobConfiguration(BaseJobConfiguration):
             If 'networks' is set, this cannot be set.
         auto_remove: If set, containers will be deleted on completion.
         volumes: Docker volumes that should be mounted in created containers.
+            Relative bind-mount sources (e.g. `.` or `./data`) are resolved
+            against the worker's current working directory.
         stream_output: If set, the output from created containers will be streamed
             to local standard output.
+        container_wait_timeout: Maximum number of seconds to wait for a created
+            container to exit. If not set, the worker waits indefinitely.
         mem_limit: Memory limit of created containers. Accepts a value
             with a unit identifier (e.g. 100000b, 1000k, 128m, 1g.) If a value is
             given without a unit, bytes are assumed.
@@ -122,6 +208,8 @@ class DockerWorkerJobConfiguration(BaseJobConfiguration):
         container_create_kwargs: Extra args for docker py when creating container.
     """
 
+    _bundle_staging: _BundleStaging | None = PrivateAttr(default=None)
+
     image: str = Field(
         default_factory=get_prefect_image_name,
         description="The image reference of a container image to use for created jobs. "
@@ -133,7 +221,9 @@ class DockerWorkerJobConfiguration(BaseJobConfiguration):
         description="Credentials for logging into a Docker registry to pull"
         " images from.",
     )
-    image_pull_policy: Optional[Literal["IfNotPresent", "Always", "Never"]] = Field(
+    image_pull_policy: Optional[
+        Literal["IfNotPresent", "Always", "IfPossible", "Never"]
+    ] = Field(
         default=None,
         description="The image pull policy to use when pulling images.",
     )
@@ -154,8 +244,10 @@ class DockerWorkerJobConfiguration(BaseJobConfiguration):
     )
     volumes: list[VolumeStr] = Field(
         default_factory=list,
-        description="A list of volume to mount into created containers.",
-        examples=["/my/local/path:/path/in/container"],
+        description="A list of volumes to mount into created containers."
+        " Relative bind-mount sources (e.g. '.' or './data') are resolved"
+        " against the worker's current working directory.",
+        examples=["/my/local/path:/path/in/container", "./data:/path/in/container"],
     )
     stream_output: bool = Field(
         default=True,
@@ -163,6 +255,17 @@ class DockerWorkerJobConfiguration(BaseJobConfiguration):
             "If set, the output from created containers will be streamed to local "
             "standard output."
         ),
+    )
+    container_wait_timeout: Optional[int] = Field(
+        default=None,
+        title="Container Wait Timeout",
+        description=(
+            "Maximum number of seconds the worker waits for a created container "
+            "to exit. If the container has not exited within this time, the "
+            "worker stops watching it; the container itself is not stopped. If "
+            "not set, the worker waits indefinitely."
+        ),
+        gt=0,
     )
     mem_limit: Optional[str] = Field(
         default=None,
@@ -265,12 +368,15 @@ class DockerWorkerJobConfiguration(BaseJobConfiguration):
         flow: "APIFlow | None" = None,
         work_pool: "WorkPool | None" = None,
         worker_name: "str | None" = None,
+        worker_id: "UUID | None" = None,
     ):
         """
         Prepares the flow run by setting the image, labels, and name
         attributes.
         """
-        super().prepare_for_flow_run(flow_run, deployment, flow, work_pool, worker_name)
+        super().prepare_for_flow_run(
+            flow_run, deployment, flow, work_pool, worker_name, worker_id=worker_id
+        )
 
         self.image = self.image or get_prefect_image_name()
         self.labels = self._convert_labels_to_docker_format(
@@ -370,7 +476,7 @@ class DockerWorkerJobConfiguration(BaseJobConfiguration):
            a tag other than "latest", use ImagePullPolicy.if_not_present.
 
         This logic matches the behavior of Kubernetes.
-        See:https://kubernetes.io/docs/concepts/containers/images/#imagepullpolicy-defaulting
+        See: https://kubernetes.io/docs/concepts/containers/images/#imagepullpolicy-defaulting
         """
         if not self.image_pull_policy:
             _, tag = parse_image_tag(self.image)
@@ -399,7 +505,7 @@ class DockerWorker(BaseWorker[DockerWorkerJobConfiguration, Any, DockerWorkerRes
         "Docker daemon."
     )
     _display_name = "Docker"
-    _documentation_url = "https://docs.prefect.io/integrations/prefect-docker"
+    _documentation_url = "https://www.prefect.io/docs/integrations/prefect-docker"
     _logo_url = "https://images.ctfassets.net/gm98wzqotmnx/2IfXXfMq66mrzJBDFFCHTp/6d8f320d9e4fc4393f045673d61ab612/Moby-logo.png?h=250"  # noqa
 
     def __init__(
@@ -452,6 +558,13 @@ class DockerWorker(BaseWorker[DockerWorkerJobConfiguration, Any, DockerWorkerRes
         Executes a flow run within a Docker container and waits for the flow run
         to complete.
         """
+        if configuration._bundle_staging is not None:
+            return await run_sync_in_worker_thread(
+                self._run_container_with_bundle,
+                configuration,
+                configuration._bundle_staging,
+            )
+
         # The `docker` library uses requests instead of an async http library so it must
         # be run in a thread to avoid blocking the event loop.
         container, created_event = await run_sync_in_worker_thread(
@@ -474,20 +587,63 @@ class DockerWorker(BaseWorker[DockerWorkerJobConfiguration, Any, DockerWorkerRes
             identifier=container_pid,
         )
 
+    def _run_container_with_bundle(
+        self, configuration: DockerWorkerJobConfiguration, staging: _BundleStaging
+    ) -> DockerWorkerResult:
+        """Own a mounted bundle through Docker execution, even after cancellation."""
+        if not staging.claim():
+            raise RuntimeError("Docker submission was cancelled before launch")
+        completed = False
+        try:
+            container, created_event = self._create_and_start_container(
+                configuration, staging=staging
+            )
+            container_pid = self._get_infrastructure_pid(container_id=container.id)
+            container = self._watch_container_safe(
+                container, configuration, created_event
+            )
+            completed = True
+            exit_code = container.attrs["State"].get("ExitCode")
+            return DockerWorkerResult(
+                status_code=exit_code if exit_code is not None else -1,
+                identifier=container_pid,
+            )
+        finally:
+            if completed or not staging.start_attempted:
+                shutil.rmtree(staging.path, ignore_errors=True)
+            else:
+                self._logger.warning(
+                    "Retaining bundle directory %s because Docker container %s "
+                    "may still be running. Remove it after confirming the container has stopped.",
+                    staging.path,
+                    staging.container_id,
+                )
+
     async def _submit_adhoc_run(
         self,
         flow: prefect.Flow[..., R],
         parameters: dict[str, Any] | None = None,
         job_variables: dict[str, Any] | None = None,
         task_status: anyio.abc.TaskStatus[FlowRun] | None = None,
+        flow_run: FlowRun | None = None,
     ):
         """
         Submit a flow to run in a Docker container.
         """
-        from prefect._experimental.bundles import (
-            convert_step_to_command,
-            create_bundle_for_flow_run,
-        )
+        try:
+            from prefect.bundles import (
+                convert_step_to_command,
+                create_bundle_for_flow_run,
+            )
+
+            _bundle_execute_module = "prefect.bundles.execute"
+        except ImportError:
+            from prefect._experimental.bundles import (  # type: ignore[no-redef]
+                convert_step_to_command,
+                create_bundle_for_flow_run,
+            )
+
+            _bundle_execute_module = "prefect._experimental.bundles.execute"
 
         storage_configured_on_work_pool = (
             self.work_pool.storage_configuration.bundle_upload_step is not None
@@ -495,30 +651,24 @@ class DockerWorker(BaseWorker[DockerWorkerJobConfiguration, Any, DockerWorkerRes
         )
 
         bundle_key = str(uuid.uuid4())
+        submission_dir = Path(self._tmp_dir) / bundle_key
         upload_command = None
+        upload_step = None
+        flow_launcher = getattr(flow, "launcher", None)
         if not storage_configured_on_work_pool:
+            execution_launcher = get_launcher_for_side(flow_launcher, "execution")
+            execute_step_args: dict[str, Any] = {}
+            if execution_launcher is None:
+                execute_step_args["requires"] = "prefect"
+            else:
+                execute_step_args["launcher"] = execution_launcher
+
             execute_command = convert_step_to_command(
-                {"prefect._experimental.bundles.execute": {"requires": "prefect"}},
+                {_bundle_execute_module: execute_step_args},
                 f"/tmp/{bundle_key}",
             )
-            existing_volumes: list[str] = (
-                get_from_dict(
-                    self.work_pool.base_job_template,
-                    "configuration.properties.volumes.default",
-                )
-                or []
-            )
-            job_variable_volumes: list[str] = (
-                job_variables.get("volumes", []) if job_variables else []
-            )
             job_variables = (job_variables or {}) | {
-                "command": " ".join(execute_command),
-                "volumes": [
-                    *existing_volumes,
-                    *job_variable_volumes,
-                    # This is a temporary volume for the bundle
-                    f"{self._tmp_dir}:/tmp/",
-                ],
+                "command": command_to_string(execute_command),
             }
         else:
             if TYPE_CHECKING:
@@ -529,26 +679,42 @@ class DockerWorker(BaseWorker[DockerWorkerJobConfiguration, Any, DockerWorkerRes
                     self.work_pool.storage_configuration.bundle_execution_step
                     is not None
                 )
-            upload_command = convert_step_to_command(
+            upload_step = resolve_bundle_step_with_launcher(
                 self.work_pool.storage_configuration.bundle_upload_step,
+                flow_launcher,
+                "upload",
+            )
+            execute_step = resolve_bundle_step_with_launcher(
+                self.work_pool.storage_configuration.bundle_execution_step,
+                flow_launcher,
+                "execution",
+            )
+            upload_command = convert_step_to_command(
+                upload_step,
                 bundle_key,
                 quiet=True,
             )
-            execute_command = convert_step_to_command(
-                self.work_pool.storage_configuration.bundle_execution_step,
-                bundle_key,
-            )
+            execute_command = convert_step_to_command(execute_step, bundle_key)
 
             job_variables = (job_variables or {}) | {
-                "command": " ".join(execute_command)
+                "command": command_to_string(execute_command)
             }
-        flow_run = await self.client.create_flow_run(
-            flow,
-            parameters=parameters,
-            state=Pending(),
-            job_variables=job_variables,
-            work_pool_name=self.work_pool.name,
-        )
+
+        if flow_run is None:
+            flow_run = await self.client.create_flow_run(
+                flow,
+                parameters=parameters,
+                state=Pending(),
+                job_variables=job_variables,
+                work_pool_name=self.work_pool.name,
+            )
+        else:
+            # Reuse existing flow run - set state to Pending for retry
+            await self.client.set_flow_run_state(
+                flow_run.id,
+                Pending(),
+                force=True,
+            )
         if task_status is not None:
             # Emit the flow run object to .submit to allow it to return a future as soon as possible
             task_status.started(flow_run)
@@ -561,37 +727,70 @@ class DockerWorker(BaseWorker[DockerWorkerJobConfiguration, Any, DockerWorkerRes
             values=job_variables,
             client=self._client,
         )
+        if not storage_configured_on_work_pool:
+            # Add the bundle mount after resolving the template's configured volumes.
+            configuration.volumes = [*configuration.volumes, f"{submission_dir}:/tmp/"]
         configuration.prepare_for_flow_run(
             flow_run=flow_run,
             flow=api_flow,
             work_pool=self.work_pool,
             worker_name=self.name,
+            worker_id=self.backend_id,
         )
-
-        bundle = create_bundle_for_flow_run(flow=flow, flow_run=flow_run)
-
-        await (
-            anyio.Path(self._tmp_dir)
-            .joinpath(bundle_key)
-            .write_bytes(json.dumps(bundle).encode("utf-8"))
-        )
-
-        if upload_command:
-            try:
-                full_command = upload_command + [bundle_key]
-                logger.debug(
-                    "Uploading execution bundle with command: %s", full_command
-                )
-                await anyio.run_process(
-                    full_command,
-                    cwd=self._tmp_dir,
-                )
-            except subprocess.CalledProcessError as e:
-                raise RuntimeError(e.stderr.decode("utf-8")) from e
-
-        logger.debug("Successfully uploaded execution bundle")
 
         try:
+            creation_result = create_bundle_for_flow_run(flow=flow, flow_run=flow_run)
+        except Exception as exc:
+            logger.exception(
+                "Failed to create execution bundle for flow run '%s'.", flow_run.id
+            )
+            message = (
+                f"Flow run bundle could not be created: {type(exc).__name__}: {exc}"
+            )
+            await self._propose_crashed_state(flow_run, message)
+            return
+
+        bundle = creation_result["bundle"]
+        zip_path = creation_result["zip_path"]
+        files_key = bundle.get("files_key")
+        staging = _BundleStaging(submission_dir)
+        try:
+            # Each submission owns its staging directory even when included files
+            # have the same content-addressed storage key.
+            submission_dir.mkdir()
+            await anyio.Path(submission_dir / bundle_key).write_bytes(
+                json.dumps(bundle).encode("utf-8")
+            )
+
+            if zip_path and files_key:
+                sidecar_dest = submission_dir / files_key
+                sidecar_dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(zip_path, sidecar_dest)
+
+            if upload_command:
+                try:
+                    full_command = upload_command + [bundle_key]
+                    logger.debug(
+                        "Uploading execution bundle with command: %s", full_command
+                    )
+                    await anyio.run_process(full_command, cwd=submission_dir)
+
+                    if zip_path and files_key and upload_step is not None:
+                        sidecar_command = convert_step_to_command(
+                            upload_step, files_key, quiet=True
+                        ) + [files_key]
+                        logger.debug(
+                            "Uploading sidecar zip with command: %s", sidecar_command
+                        )
+                        await anyio.run_process(sidecar_command, cwd=submission_dir)
+                except subprocess.CalledProcessError as e:
+                    raise RuntimeError(e.stderr.decode("utf-8")) from e
+
+            if storage_configured_on_work_pool:
+                # Storage-backed containers never consume the local staging files.
+                staging.cleanup_if_unclaimed()
+            else:
+                configuration._bundle_staging = staging
             result = await self.run(flow_run=flow_run, configuration=configuration)
 
             if result.status_code != 0:
@@ -603,12 +802,20 @@ class DockerWorker(BaseWorker[DockerWorkerJobConfiguration, Any, DockerWorkerRes
                     ),
                 )
         except Exception as exc:
-            # This flow run was being submitted and did not start successfully
             logger.exception(
                 f"Failed to submit flow run '{flow_run.id}' to infrastructure."
             )
             message = f"Flow run could not be submitted to infrastructure:\n{exc!r}"
             await self._propose_crashed_state(flow_run, message)
+        finally:
+            staging.cleanup_if_unclaimed()
+            if zip_path:
+                try:
+                    zip_path.unlink(missing_ok=True)
+                    if zip_path.parent.name.startswith("prefect-zip-"):
+                        shutil.rmtree(zip_path.parent, ignore_errors=True)
+                except OSError as cleanup_error:
+                    logger.debug("Failed to clean up sidecar zip: %s", cleanup_error)
 
     def _get_client(self):
         """Returns a docker client."""
@@ -709,7 +916,7 @@ class DockerWorker(BaseWorker[DockerWorkerJobConfiguration, Any, DockerWorkerRes
             labels=configuration.labels,
             extra_hosts=extra_hosts,
             name=configuration.name,
-            volumes=configuration.volumes,
+            volumes=_resolve_volumes(configuration.volumes),
             mem_limit=configuration.mem_limit,
             memswap_limit=configuration.memswap_limit,
             privileged=configuration.privileged,
@@ -717,55 +924,103 @@ class DockerWorker(BaseWorker[DockerWorkerJobConfiguration, Any, DockerWorkerRes
         )
 
     def _create_and_start_container(
-        self, configuration: DockerWorkerJobConfiguration
+        self,
+        configuration: DockerWorkerJobConfiguration,
+        *,
+        staging: _BundleStaging | None = None,
     ) -> Tuple["Container", Event]:
         """Creates and starts a Docker container."""
         docker_client = self._get_client()
-        if configuration.registry_credentials:
-            self._logger.info("Logging into Docker registry...")
-            docker_client.login(
-                username=configuration.registry_credentials.username,
-                password=configuration.registry_credentials.password.get_secret_value(),
-                registry=configuration.registry_credentials.registry_url,
-                reauth=configuration.registry_credentials.reauth,
-            )
-        container_settings = self._build_container_settings(
-            docker_client, configuration
-        )
-
-        if self._should_pull_image(docker_client, configuration=configuration):
-            self._logger.info(f"Pulling image {configuration.image!r}...")
-            self._pull_image(docker_client, configuration)
-
         try:
-            self._logger.info(
-                f"Creating Docker container {container_settings['name']!r}..."
+            container_settings = self._build_container_settings(
+                docker_client, configuration
             )
-            container = self._create_container(docker_client, **container_settings)
-            self._logger.info(
-                f"Docker container {container.name!r} created successfully."
+
+            if self._should_pull_image(docker_client, configuration=configuration):
+                try:
+                    # Only authenticate to the registry when we actually need to pull an image.
+                    # This prevents unnecessary authentication attempts when the image already
+                    # exists locally, improving resilience when registries are unavailable.
+                    if configuration.registry_credentials:
+                        self._logger.info("Logging into Docker registry...")
+                        docker_client.login(
+                            username=configuration.registry_credentials.username,
+                            password=configuration.registry_credentials.password.get_secret_value(),
+                            registry=configuration.registry_credentials.registry_url,
+                            reauth=configuration.registry_credentials.reauth,
+                        )
+                    self._logger.info(f"Pulling image {configuration.image!r}...")
+
+                    self._pull_image(docker_client, configuration)
+                except Exception as exc:
+                    image_pull_policy = configuration._determine_image_pull_policy()
+                    if image_pull_policy is not ImagePullPolicy.IF_POSSIBLE:
+                        raise exc
+                    else:
+                        self._logger.warning(
+                            f"We could not pull the image {configuration.image!r}. But because ImagePullPolicy is set to '{ImagePullPolicy.IF_POSSIBLE}' we still continue. Maybe we have an local one."
+                            f"\nPulling failed with:\n{exc}"
+                        )
+                        # if pull policy is if_possible, we check if a local image exists. If yes this will be used, otherwise it will raise a detailed exception
+                        try:
+                            docker_client.images.get(configuration.image)
+                        except docker.errors.ImageNotFound as exc_image_not_found:
+                            # this fail results from different exceptions
+                            """
+                            # if we use one day python >=3.11
+                            docker_errors = [exc, exc_image_not_found]
+                            raise ExceptionGroup(
+                                f"Docker image {configuration.image!r} could neither be pulled online nor found locally.",
+                                docker_errors,
+                            )
+                            """
+                            error_message = (
+                                f"Docker operation completely failed for {configuration.image!r}:\n"
+                                f"-> [1. Login/Pull Error]: {exc}\n\n"
+                                f"-> [2. Local Error]: {exc_image_not_found}\n\n"
+                                f"-> NOTE: Because ImagePullPolicy was set to '{ImagePullPolicy.IF_POSSIBLE}', "
+                                f"a local fallback was attempted after the pull failed, but the image could not be found locally either."
+                            )
+                            raise RuntimeError(error_message) from exc_image_not_found
+
+            try:
+                self._logger.info(
+                    f"Creating Docker container {container_settings['name']!r}..."
+                )
+                container = self._create_container(docker_client, **container_settings)
+                if staging is not None:
+                    staging.container_id = container.id
+                self._logger.info(
+                    f"Docker container {container.name!r} created successfully."
+                )
+            except Exception as exc:
+                self._emit_container_creation_failed_event(configuration)
+                raise exc
+
+            created_event = self._emit_container_status_change_event(
+                container, configuration
             )
-        except Exception as exc:
-            self._emit_container_creation_failed_event(configuration)
-            raise exc
 
-        created_event = self._emit_container_status_change_event(
-            container, configuration
-        )
+            # Add additional networks after the container is created; only one network can
+            # be attached at creation time
+            if len(configuration.networks) > 1:
+                for network_name in configuration.networks[1:]:
+                    network = docker_client.networks.get(network_name)
+                    network.connect(container)
 
-        # Add additional networks after the container is created; only one network can
-        # be attached at creation time
-        if len(configuration.networks) > 1:
-            for network_name in configuration.networks[1:]:
-                network = docker_client.networks.get(network_name)
-                network.connect(container)
+            # A created container cannot consume the mount until we start it.
+            # Keep all local validation, creation, inspection, and network setup
+            # in the preparation phase. Once start is attempted, a lost response
+            # can hide a running container, so only confirmed completion permits
+            # cleanup. This boundary does not depend on exception types.
+            if staging is not None:
+                staging.start_attempted = True
+            container.start()
 
-        # Start the container
-        container.start()
+            return container, created_event
 
-        docker_client.close()
-
-        return container, created_event
+        finally:
+            docker_client.close()
 
     def _watch_container_safe(
         self,
@@ -791,8 +1046,13 @@ class DockerWorker(BaseWorker[DockerWorkerJobConfiguration, Any, DockerWorkerRes
                         container, configuration, last_event=last_event
                     )
 
-        except docker.errors.NotFound:
+        except docker.errors.APIError as exc:
             # The container was removed during watching
+            if not (
+                isinstance(exc, docker.errors.NotFound)
+                or (configuration.auto_remove and _is_missing_container_error(exc))
+            ):
+                raise
             self._logger.warning(
                 f"Docker container {container.name} was removed before we could wait "
                 "for its completion."
@@ -832,6 +1092,11 @@ class DockerWorker(BaseWorker[DockerWorkerJobConfiguration, Any, DockerWorkerRes
                         " before logs could be retrieved. Output will not be"
                         " streamed. "
                     )
+                elif configuration.auto_remove and _is_missing_container_error(exc):
+                    self._logger.warning(
+                        f"Docker container {container.name} was removed before logs"
+                        " could be retrieved. Output will not be streamed."
+                    )
                 else:
                     self._logger.exception(
                         "An unexpected Docker API error occurred while streaming output "
@@ -846,7 +1111,7 @@ class DockerWorker(BaseWorker[DockerWorkerJobConfiguration, Any, DockerWorkerRes
                 )
             yield container
 
-        container.wait()
+        container.wait(timeout=configuration.container_wait_timeout)
         self._logger.info(
             f"Docker container {container.name!r} has status {container.status!r}"
         )
@@ -860,7 +1125,10 @@ class DockerWorker(BaseWorker[DockerWorkerJobConfiguration, Any, DockerWorkerRes
         """
         image_pull_policy = configuration._determine_image_pull_policy()
 
-        if image_pull_policy is ImagePullPolicy.ALWAYS:
+        if image_pull_policy in (
+            ImagePullPolicy.ALWAYS,
+            ImagePullPolicy.IF_POSSIBLE,
+        ):
             return True
         elif image_pull_policy is ImagePullPolicy.NEVER:
             return False
@@ -881,10 +1149,24 @@ class DockerWorker(BaseWorker[DockerWorkerJobConfiguration, Any, DockerWorkerRes
     ):
         """
         Pull the image we're going to use to create the container.
+
+        Uses the low-level Docker API with streaming to detect errors that the
+        high-level docker_client.images.pull() silently swallows. The high-level
+        API discards every stream chunk without checking for errors, then returns
+        whatever image exists locally — including a stale cached version if the
+        pull failed silently (e.g. due to disk-full or network errors).
+
+        See: https://github.com/docker/docker-py/issues/2286
         """
         image, tag = parse_image_tag(configuration.image)
 
-        return docker_client.images.pull(image, tag)
+        for line in docker_client.api.pull(image, tag=tag, stream=True, decode=True):
+            if "error" in line:
+                raise RuntimeError(
+                    f"Docker pull failed for {configuration.image}: {line['error']}"
+                )
+
+        return docker_client.images.get(configuration.image)
 
     def _create_container(self, docker_client: "DockerClient", **kwargs) -> "Container":
         """
@@ -955,3 +1237,50 @@ class DockerWorker(BaseWorker[DockerWorkerJobConfiguration, Any, DockerWorkerRes
             related=related + [worker_related_resource],
             follows=last_event,
         )
+
+    async def kill_infrastructure(
+        self,
+        infrastructure_pid: str,
+        configuration: DockerWorkerJobConfiguration,
+        grace_seconds: int = 30,
+    ) -> None:
+        """
+        Kill a Docker container.
+
+        Args:
+            infrastructure_pid: The infrastructure identifier in format
+                "docker_host_base_url:container_id".
+            configuration: The job configuration (not used for Docker but kept
+                for API compatibility).
+            grace_seconds: Time to allow for graceful shutdown before force killing.
+
+        Raises:
+            InfrastructureNotFound: If the container doesn't exist.
+        """
+        base_url, container_id = self._parse_infrastructure_pid(infrastructure_pid)
+
+        await run_sync_in_worker_thread(
+            self._stop_container, container_id, grace_seconds
+        )
+
+    def _stop_container(self, container_id: str, grace_seconds: int) -> None:
+        """
+        Stop a Docker container.
+
+        Args:
+            container_id: The ID of the container to stop.
+            grace_seconds: Time to allow for graceful shutdown before force killing.
+
+        Raises:
+            InfrastructureNotFound: If the container doesn't exist.
+        """
+        docker_client = self._get_client()
+
+        try:
+            container = docker_client.containers.get(container_id)
+            container.stop(timeout=grace_seconds)
+            self._logger.info(f"Stopped Docker container {container_id!r}")
+        except docker.errors.NotFound:
+            raise InfrastructureNotFound(f"Docker container {container_id!r} not found")
+        finally:
+            docker_client.close()

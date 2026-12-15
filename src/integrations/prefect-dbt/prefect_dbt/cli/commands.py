@@ -2,38 +2,168 @@
 
 import os
 from pathlib import Path, PosixPath
-from typing import Any, Dict, List, Optional, Union
+from typing import Any
 
 import yaml
-from dbt.artifacts.schemas.freshness.v3.freshness import FreshnessResult
-from dbt.artifacts.schemas.run.v5.run import RunResult, RunResultOutput
 from dbt.cli.main import dbtRunner, dbtRunnerResult
-from dbt.contracts.results import ExecutionResult, NodeStatus
+from dbt.contracts.results import (
+    ExecutionResult,
+    FreshnessResult,
+    NodeStatus,
+    RunResult,
+)
+
+try:
+    from dbt.artifacts.schemas.run.v5.run import RunResultOutput
+except ImportError:
+    from dbt.contracts.results import (
+        RunResultOutput,  # type: ignore[attr-defined,no-redef]
+    )
 from prefect_shell.commands import ShellOperation
 from pydantic import Field
 
 from prefect import task
-from prefect.artifacts import acreate_markdown_artifact
+from prefect._internal.compatibility.async_dispatch import async_dispatch
+from prefect.artifacts import acreate_markdown_artifact, create_markdown_artifact
 from prefect.logging import get_run_logger
 from prefect.states import Failed
-from prefect.utilities.asyncutils import sync_compatible
 from prefect.utilities.filesystem import relative_path_to_current_platform
 from prefect_dbt.cli.credentials import DbtCliProfile
 
 
-@task
-@sync_compatible
-async def trigger_dbt_cli_command(
+def _run_dbt_command(
     command: str,
-    profiles_dir: Optional[Union[Path, str]] = None,
-    project_dir: Optional[Union[Path, str]] = None,
+    profiles_dir: Path | str | None,
+    project_dir: Path | str | None,
+    overwrite_profiles: bool,
+    dbt_cli_profile: DbtCliProfile | None,
+    extra_command_args: list[str] | None,
+    stream_output: bool,
+) -> dbtRunnerResult:
+    """Shared implementation for running dbt commands."""
+    logger = get_run_logger()
+
+    if profiles_dir is None:
+        profiles_dir = os.getenv("DBT_PROFILES_DIR", str(Path.home()) + "/.dbt")
+
+    profiles_path = profiles_dir + "/profiles.yml"
+    logger.debug(f"Using this profiles path: {profiles_path}")
+
+    if overwrite_profiles or not Path(profiles_path).expanduser().exists():
+        if dbt_cli_profile is None:
+            raise ValueError(
+                "Profile not found. Provide `dbt_cli_profile` or"
+                f" ensure profiles.yml exists at {profiles_path}."
+            )
+        profile = dbt_cli_profile.get_profile()
+        Path(profiles_dir).expanduser().mkdir(exist_ok=True)
+        with open(profiles_path, "w+") as f:
+            yaml.dump(profile, f, default_flow_style=False)
+        logger.info(f"Wrote profile to {profiles_path}")
+    elif dbt_cli_profile is not None:
+        raise ValueError(
+            f"Since overwrite_profiles is False and profiles_path ({profiles_path}) "
+            f"already exists, the profile within dbt_cli_profile could not be used; "
+            f"if the existing profile is satisfactory, do not pass dbt_cli_profile"
+        )
+
+    cli_args = [arg for arg in command.split() if arg != "dbt"]
+    cli_args.append("--profiles-dir")
+    cli_args.append(profiles_dir)
+    if project_dir is not None:
+        project_dir = Path(project_dir).expanduser()
+        cli_args.append("--project-dir")
+        cli_args.append(project_dir)
+
+    if extra_command_args:
+        for value in extra_command_args:
+            cli_args.append(value)
+
+    callbacks = []
+    if stream_output:
+
+        def _stream_output(event):
+            if event.info.level != "debug":
+                logger.info(event.info.msg)
+
+        callbacks.append(_stream_output)
+
+    dbt_runner_client = dbtRunner(callbacks=callbacks)
+    logger.info(f"Running dbt command: {cli_args}")
+    result: dbtRunnerResult = dbt_runner_client.invoke(cli_args)
+
+    if result.exception is not None:
+        logger.error(f"dbt task failed with exception: {result.exception}")
+        raise result.exception
+
+    return result
+
+
+@task
+async def atrigger_dbt_cli_command(
+    command: str,
+    profiles_dir: Path | str | None = None,
+    project_dir: Path | str | None = None,
     overwrite_profiles: bool = False,
-    dbt_cli_profile: Optional[DbtCliProfile] = None,
+    dbt_cli_profile: DbtCliProfile | None = None,
     create_summary_artifact: bool = False,
-    summary_artifact_key: Optional[str] = "dbt-cli-command-summary",
-    extra_command_args: Optional[List[str]] = None,
+    summary_artifact_key: str | None = "dbt-cli-command-summary",
+    extra_command_args: list[str] | None = None,
     stream_output: bool = True,
-) -> Optional[dbtRunnerResult]:
+) -> dbtRunnerResult | None:
+    """Async task for running dbt commands. See trigger_dbt_cli_command for full docs."""
+    logger = get_run_logger()
+    result = _run_dbt_command(
+        command=command,
+        profiles_dir=profiles_dir,
+        project_dir=project_dir,
+        overwrite_profiles=overwrite_profiles,
+        dbt_cli_profile=dbt_cli_profile,
+        extra_command_args=extra_command_args,
+        stream_output=stream_output,
+    )
+
+    if create_summary_artifact and isinstance(result.result, ExecutionResult):
+        run_results = consolidate_run_results(result)
+        markdown = create_summary_markdown(run_results, command)
+        artifact_id = await acreate_markdown_artifact(
+            markdown=markdown, key=summary_artifact_key
+        )
+        if not artifact_id:
+            logger.error(f"Summary Artifact was not created for dbt {command} task")
+        else:
+            logger.info(
+                f"dbt {command} task completed successfully with artifact {artifact_id}"
+            )
+    else:
+        logger.debug(
+            f"Artifacts were not created for dbt {command} this task "
+            "due to create_artifact=False or the dbt command did not "
+            "return any RunExecutionResults. "
+            "See https://docs.getdbt.com/reference/programmatic-invocations "
+            "for more details on dbtRunnerResult."
+        )
+
+    if isinstance(result.result, ExecutionResult) and not result.success:
+        return Failed(
+            message=f"dbt task result success: {result.success} with exception: {result.exception}"
+        )
+    return result
+
+
+@task
+@async_dispatch(atrigger_dbt_cli_command)
+def trigger_dbt_cli_command(
+    command: str,
+    profiles_dir: Path | str | None = None,
+    project_dir: Path | str | None = None,
+    overwrite_profiles: bool = False,
+    dbt_cli_profile: DbtCliProfile | None = None,
+    create_summary_artifact: bool = False,
+    summary_artifact_key: str | None = "dbt-cli-command-summary",
+    extra_command_args: list[str] | None = None,
+    stream_output: bool = True,
+) -> dbtRunnerResult | None:
     """
     Task for running dbt commands.
 
@@ -67,11 +197,7 @@ async def trigger_dbt_cli_command(
             Defaults to True.
 
     Returns:
-        last_line_cli_output (str): The last line of the CLI output will be returned
-            if `return_all` in `shell_run_command_kwargs` is False. This is the default
-            behavior.
-        full_cli_output (List[str]): Full CLI output will be returned if `return_all`
-            in `shell_run_command_kwargs` is True.
+        dbtRunnerResult: The result from the dbt CLI invocation.
 
     Examples:
         Execute `dbt debug` with a pre-populated profiles.yml.
@@ -86,115 +212,22 @@ async def trigger_dbt_cli_command(
 
         trigger_dbt_cli_command_flow()
         ```
-
-        Execute `dbt debug` without a pre-populated profiles.yml.
-        ```python
-        from prefect import flow
-        from prefect_dbt.cli.credentials import DbtCliProfile
-        from prefect_dbt.cli.commands import trigger_dbt_cli_command
-        from prefect_dbt.cli.configs import SnowflakeTargetConfigs
-        from prefect_snowflake.credentials import SnowflakeCredentials
-
-        @flow
-        def trigger_dbt_cli_command_flow():
-            credentials = SnowflakeCredentials(
-                user="user",
-                password="password",
-                account="account.region.aws",
-                role="role",
-            )
-            connector = SnowflakeConnector(
-                schema="public",
-                database="database",
-                warehouse="warehouse",
-                credentials=credentials,
-            )
-            target_configs = SnowflakeTargetConfigs(
-                connector=connector
-            )
-            dbt_cli_profile = DbtCliProfile(
-                name="jaffle_shop",
-                target="dev",
-                target_configs=target_configs,
-            )
-            result = trigger_dbt_cli_command(
-                "dbt run",
-                overwrite_profiles=True,
-                dbt_cli_profile=dbt_cli_profile,
-                extra_command_args=["--model", "foo_model"]
-            )
-            return result
-
-        trigger_dbt_cli_command_flow()
-        ```
     """
     logger = get_run_logger()
+    result = _run_dbt_command(
+        command=command,
+        profiles_dir=profiles_dir,
+        project_dir=project_dir,
+        overwrite_profiles=overwrite_profiles,
+        dbt_cli_profile=dbt_cli_profile,
+        extra_command_args=extra_command_args,
+        stream_output=stream_output,
+    )
 
-    if profiles_dir is None:
-        profiles_dir = os.getenv("DBT_PROFILES_DIR", str(Path.home()) + "/.dbt")
-
-    # https://docs.getdbt.com/dbt-cli/configure-your-profile
-    # Note that the file always needs to be called profiles.yml,
-    # regardless of which directory it is in.
-    profiles_path = profiles_dir + "/profiles.yml"
-    logger.debug(f"Using this profiles path: {profiles_path}")
-
-    # write the profile if overwrite or no profiles exist
-    if overwrite_profiles or not Path(profiles_path).expanduser().exists():
-        if dbt_cli_profile is None:
-            raise ValueError(
-                "Profile not found. Provide `dbt_cli_profile` or"
-                f" ensure profiles.yml exists at {profiles_path}."
-            )
-        profile = dbt_cli_profile.get_profile()
-        Path(profiles_dir).expanduser().mkdir(exist_ok=True)
-        with open(profiles_path, "w+") as f:
-            yaml.dump(profile, f, default_flow_style=False)
-        logger.info(f"Wrote profile to {profiles_path}")
-    elif dbt_cli_profile is not None:
-        raise ValueError(
-            f"Since overwrite_profiles is False and profiles_path ({profiles_path}) "
-            f"already exists, the profile within dbt_cli_profile could not be used; "
-            f"if the existing profile is satisfactory, do not pass dbt_cli_profile"
-        )
-
-    # append the options
-    cli_args = [arg for arg in command.split() if arg != "dbt"]
-    cli_args.append("--profiles-dir")
-    cli_args.append(profiles_dir)
-    if project_dir is not None:
-        project_dir = Path(project_dir).expanduser()
-        cli_args.append("--project-dir")
-        cli_args.append(project_dir)
-
-    if extra_command_args:
-        for value in extra_command_args:
-            cli_args.append(value)
-
-    # Add the dbt event log callback if enabled
-    callbacks = []
-    if stream_output:
-
-        def _stream_output(event):
-            if event.info.level != "debug":
-                logger.info(event.info.msg)
-
-        callbacks.append(_stream_output)
-
-    # fix up empty shell_run_command_kwargs
-    dbt_runner_client = dbtRunner(callbacks=callbacks)
-    logger.info(f"Running dbt command: {cli_args}")
-    result: dbtRunnerResult = dbt_runner_client.invoke(cli_args)
-
-    if result.exception is not None:
-        logger.error(f"dbt task failed with exception: {result.exception}")
-        raise result.exception
-
-    # Creating the dbt Summary Markdown if enabled
     if create_summary_artifact and isinstance(result.result, ExecutionResult):
         run_results = consolidate_run_results(result)
         markdown = create_summary_markdown(run_results, command)
-        artifact_id = await acreate_markdown_artifact(
+        artifact_id = create_markdown_artifact(
             markdown=markdown, key=summary_artifact_key
         )
         if not artifact_id:
@@ -211,6 +244,7 @@ async def trigger_dbt_cli_command(
             "See https://docs.getdbt.com/reference/programmatic-invocations "
             "for more details on dbtRunnerResult."
         )
+
     if isinstance(result.result, ExecutionResult) and not result.success:
         return Failed(
             message=f"dbt task result success: {result.success} with exception: {result.exception}"
@@ -291,9 +325,9 @@ class DbtCoreOperation(ShellOperation):
 
     _block_type_name = "dbt Core Operation"
     _logo_url = "https://images.ctfassets.net/gm98wzqotmnx/5zE9lxfzBHjw3tnEup4wWL/9a001902ed43a84c6c96d23b24622e19/dbt-bit_tm.png?h=250"  # noqa
-    _documentation_url = "https://docs.prefect.io/integrations/prefect-dbt"  # noqa
+    _documentation_url = "https://www.prefect.io/docs/integrations/prefect-dbt"  # noqa
 
-    profiles_dir: Optional[Path] = Field(
+    profiles_dir: Path | None = Field(
         default=None,
         description=(
             "The directory to search for the profiles.yml file. "
@@ -303,7 +337,7 @@ class DbtCoreOperation(ShellOperation):
             "set, will use the default directory `$HOME/.dbt/`."
         ),
     )
-    project_dir: Optional[Path] = Field(
+    project_dir: Path | None = Field(
         default=None,
         description=(
             "The directory to search for the dbt_project.yml file. "
@@ -317,7 +351,7 @@ class DbtCoreOperation(ShellOperation):
             "should be overwritten with a new profile."
         ),
     )
-    dbt_cli_profile: Optional[DbtCliProfile] = Field(
+    dbt_cli_profile: DbtCliProfile | None = Field(
         default=None,
         description=(
             "Profiles class containing the profile written to profiles.yml. "
@@ -366,7 +400,7 @@ class DbtCoreOperation(ShellOperation):
             )
         return profiles_dir
 
-    def _append_dirs_to_commands(self, profiles_dir) -> List[str]:
+    def _append_dirs_to_commands(self, profiles_dir) -> list[str]:
         """
         Append profiles_dir and project_dir options to dbt commands.
         """
@@ -381,10 +415,10 @@ class DbtCoreOperation(ShellOperation):
             commands.append(command)
         return commands
 
-    def _compile_kwargs(self, **open_kwargs: Dict[str, Any]) -> Dict[str, Any]:
+    def _compile_kwargs(self, **open_kwargs: dict[str, Any]) -> dict[str, Any]:
         """
         Helper method to compile the kwargs for `open_process` so it's not repeated
-        across the run and trigger methods.
+        across the run and trigger methods (async version).
         """
         profiles_dir = self._find_valid_profiles_dir()
         commands = self._append_dirs_to_commands(profiles_dir=profiles_dir)
@@ -397,17 +431,57 @@ class DbtCoreOperation(ShellOperation):
         modified_self.commands = commands
         return super(type(self), modified_self)._compile_kwargs(**open_kwargs)
 
+    def _compile_kwargs_sync(self, **open_kwargs: dict[str, Any]) -> dict[str, Any]:
+        """
+        Helper method to compile the kwargs for `subprocess.Popen` so it's not repeated
+        across the run and trigger methods (sync version).
+        """
+        profiles_dir = self._find_valid_profiles_dir()
+        commands = self._append_dirs_to_commands(profiles_dir=profiles_dir)
 
-@sync_compatible
+        # _compile_kwargs_sync is called within trigger() and run(), prior to execution.
+        # However _compile_kwargs_sync directly uses self.commands, but here we modified
+        # the commands without saving back to self.commands so we need to create a copy.
+        modified_self = self.copy()
+        modified_self.commands = commands
+        return super(type(self), modified_self)._compile_kwargs_sync(**open_kwargs)
+
+
 @task
-async def run_dbt_build(
-    profiles_dir: Optional[Union[Path, str]] = None,
-    project_dir: Optional[Union[Path, str]] = None,
+async def arun_dbt_build(
+    profiles_dir: Path | str | None = None,
+    project_dir: Path | str | None = None,
     overwrite_profiles: bool = False,
-    dbt_cli_profile: Optional[DbtCliProfile] = None,
+    dbt_cli_profile: DbtCliProfile | None = None,
     create_summary_artifact: bool = False,
     summary_artifact_key: str = "dbt-build-task-summary",
-    extra_command_args: Optional[List[str]] = None,
+    extra_command_args: list[str] | None = None,
+    stream_output: bool = True,
+):
+    """Async version of run_dbt_build. See run_dbt_build for full documentation."""
+    return await atrigger_dbt_cli_command.fn(
+        command="build",
+        profiles_dir=profiles_dir,
+        project_dir=project_dir,
+        overwrite_profiles=overwrite_profiles,
+        dbt_cli_profile=dbt_cli_profile,
+        create_summary_artifact=create_summary_artifact,
+        summary_artifact_key=summary_artifact_key,
+        extra_command_args=extra_command_args,
+        stream_output=stream_output,
+    )
+
+
+@task
+@async_dispatch(arun_dbt_build)
+def run_dbt_build(
+    profiles_dir: Path | str | None = None,
+    project_dir: Path | str | None = None,
+    overwrite_profiles: bool = False,
+    dbt_cli_profile: DbtCliProfile | None = None,
+    create_summary_artifact: bool = False,
+    summary_artifact_key: str = "dbt-build-task-summary",
+    extra_command_args: list[str] | None = None,
     stream_output: bool = True,
 ):
     """
@@ -438,27 +512,13 @@ async def run_dbt_build(
             as it happens.
             Defaults to True.
 
-    Example:
-    ```python
-        from prefect import flow
-        from prefect_dbt.cli.tasks import dbt_build_task
-
-        @flow
-        def dbt_test_flow():
-            dbt_build_task(
-                project_dir="/Users/test/my_dbt_project_dir",
-                extra_command_args=["--model", "foo_model"]
-            )
-    ```
-
     Raises:
         ValueError: If required dbt_cli_profile is not provided
                     when needed for profile writing.
         RuntimeError: If the dbt build fails for any reason,
                     it will be indicated by the exception raised.
     """
-
-    results = await trigger_dbt_cli_command.fn(
+    return trigger_dbt_cli_command.fn(
         command="build",
         profiles_dir=profiles_dir,
         project_dir=project_dir,
@@ -469,19 +529,43 @@ async def run_dbt_build(
         extra_command_args=extra_command_args,
         stream_output=stream_output,
     )
-    return results
 
 
-@sync_compatible
 @task
-async def run_dbt_model(
-    profiles_dir: Optional[Union[Path, str]] = None,
-    project_dir: Optional[Union[Path, str]] = None,
+async def arun_dbt_model(
+    profiles_dir: Path | str | None = None,
+    project_dir: Path | str | None = None,
     overwrite_profiles: bool = False,
-    dbt_cli_profile: Optional[DbtCliProfile] = None,
+    dbt_cli_profile: DbtCliProfile | None = None,
     create_summary_artifact: bool = False,
     summary_artifact_key: str = "dbt-run-task-summary",
-    extra_command_args: Optional[List[str]] = None,
+    extra_command_args: list[str] | None = None,
+    stream_output: bool = True,
+):
+    """Async version of run_dbt_model. See run_dbt_model for full documentation."""
+    return await atrigger_dbt_cli_command.fn(
+        command="run",
+        profiles_dir=profiles_dir,
+        project_dir=project_dir,
+        overwrite_profiles=overwrite_profiles,
+        dbt_cli_profile=dbt_cli_profile,
+        create_summary_artifact=create_summary_artifact,
+        summary_artifact_key=summary_artifact_key,
+        extra_command_args=extra_command_args,
+        stream_output=stream_output,
+    )
+
+
+@task
+@async_dispatch(arun_dbt_model)
+def run_dbt_model(
+    profiles_dir: Path | str | None = None,
+    project_dir: Path | str | None = None,
+    overwrite_profiles: bool = False,
+    dbt_cli_profile: DbtCliProfile | None = None,
+    create_summary_artifact: bool = False,
+    summary_artifact_key: str = "dbt-run-task-summary",
+    extra_command_args: list[str] | None = None,
     stream_output: bool = True,
 ):
     """
@@ -512,27 +596,13 @@ async def run_dbt_model(
             as it happens.
             Defaults to True.
 
-    Example:
-    ```python
-        from prefect import flow
-        from prefect_dbt.cli.tasks import dbt_run_task
-
-        @flow
-        def dbt_test_flow():
-            dbt_run_task(
-                project_dir="/Users/test/my_dbt_project_dir",
-                extra_command_args=["--model", "foo_model"]
-            )
-    ```
-
     Raises:
         ValueError: If required dbt_cli_profile is not provided
                     when needed for profile writing.
         RuntimeError: If the dbt build fails for any reason,
                     it will be indicated by the exception raised.
     """
-
-    results = await trigger_dbt_cli_command.fn(
+    return trigger_dbt_cli_command.fn(
         command="run",
         profiles_dir=profiles_dir,
         project_dir=project_dir,
@@ -544,19 +614,42 @@ async def run_dbt_model(
         stream_output=stream_output,
     )
 
-    return results
 
-
-@sync_compatible
 @task
-async def run_dbt_test(
-    profiles_dir: Optional[Union[Path, str]] = None,
-    project_dir: Optional[Union[Path, str]] = None,
+async def arun_dbt_test(
+    profiles_dir: Path | str | None = None,
+    project_dir: Path | str | None = None,
     overwrite_profiles: bool = False,
-    dbt_cli_profile: Optional[DbtCliProfile] = None,
+    dbt_cli_profile: DbtCliProfile | None = None,
     create_summary_artifact: bool = False,
     summary_artifact_key: str = "dbt-test-task-summary",
-    extra_command_args: Optional[List[str]] = None,
+    extra_command_args: list[str] | None = None,
+    stream_output: bool = True,
+):
+    """Async version of run_dbt_test. See run_dbt_test for full documentation."""
+    return await atrigger_dbt_cli_command.fn(
+        command="test",
+        profiles_dir=profiles_dir,
+        project_dir=project_dir,
+        overwrite_profiles=overwrite_profiles,
+        dbt_cli_profile=dbt_cli_profile,
+        create_summary_artifact=create_summary_artifact,
+        summary_artifact_key=summary_artifact_key,
+        extra_command_args=extra_command_args,
+        stream_output=stream_output,
+    )
+
+
+@task
+@async_dispatch(arun_dbt_test)
+def run_dbt_test(
+    profiles_dir: Path | str | None = None,
+    project_dir: Path | str | None = None,
+    overwrite_profiles: bool = False,
+    dbt_cli_profile: DbtCliProfile | None = None,
+    create_summary_artifact: bool = False,
+    summary_artifact_key: str = "dbt-test-task-summary",
+    extra_command_args: list[str] | None = None,
     stream_output: bool = True,
 ):
     """
@@ -587,27 +680,13 @@ async def run_dbt_test(
             as it happens.
             Defaults to True.
 
-    Example:
-    ```python
-        from prefect import flow
-        from prefect_dbt.cli.tasks import dbt_test_task
-
-        @flow
-        def dbt_test_flow():
-            dbt_test_task(
-                project_dir="/Users/test/my_dbt_project_dir",
-                extra_command_args=["--model", "foo_model"]
-            )
-    ```
-
     Raises:
         ValueError: If required dbt_cli_profile is not provided
                     when needed for profile writing.
         RuntimeError: If the dbt build fails for any reason,
                     it will be indicated by the exception raised.
     """
-
-    results = await trigger_dbt_cli_command.fn(
+    return trigger_dbt_cli_command.fn(
         command="test",
         profiles_dir=profiles_dir,
         project_dir=project_dir,
@@ -619,19 +698,42 @@ async def run_dbt_test(
         stream_output=stream_output,
     )
 
-    return results
 
-
-@sync_compatible
 @task
-async def run_dbt_snapshot(
-    profiles_dir: Optional[Union[Path, str]] = None,
-    project_dir: Optional[Union[Path, str]] = None,
+async def arun_dbt_snapshot(
+    profiles_dir: Path | str | None = None,
+    project_dir: Path | str | None = None,
     overwrite_profiles: bool = False,
-    dbt_cli_profile: Optional[DbtCliProfile] = None,
+    dbt_cli_profile: DbtCliProfile | None = None,
     create_summary_artifact: bool = False,
     summary_artifact_key: str = "dbt-snapshot-task-summary",
-    extra_command_args: Optional[List[str]] = None,
+    extra_command_args: list[str] | None = None,
+    stream_output: bool = True,
+):
+    """Async version of run_dbt_snapshot. See run_dbt_snapshot for full documentation."""
+    return await atrigger_dbt_cli_command.fn(
+        command="snapshot",
+        profiles_dir=profiles_dir,
+        project_dir=project_dir,
+        overwrite_profiles=overwrite_profiles,
+        dbt_cli_profile=dbt_cli_profile,
+        create_summary_artifact=create_summary_artifact,
+        summary_artifact_key=summary_artifact_key,
+        extra_command_args=extra_command_args,
+        stream_output=stream_output,
+    )
+
+
+@task
+@async_dispatch(arun_dbt_snapshot)
+def run_dbt_snapshot(
+    profiles_dir: Path | str | None = None,
+    project_dir: Path | str | None = None,
+    overwrite_profiles: bool = False,
+    dbt_cli_profile: DbtCliProfile | None = None,
+    create_summary_artifact: bool = False,
+    summary_artifact_key: str = "dbt-snapshot-task-summary",
+    extra_command_args: list[str] | None = None,
     stream_output: bool = True,
 ):
     """
@@ -662,27 +764,13 @@ async def run_dbt_snapshot(
             as it happens.
             Defaults to True.
 
-    Example:
-    ```python
-        from prefect import flow
-        from prefect_dbt.cli.tasks import dbt_snapshot_task
-
-        @flow
-        def dbt_test_flow():
-            dbt_snapshot_task(
-                project_dir="/Users/test/my_dbt_project_dir",
-                extra_command_args=["--fail-fast"]
-            )
-    ```
-
     Raises:
         ValueError: If required dbt_cli_profile is not provided
                     when needed for profile writing.
         RuntimeError: If the dbt build fails for any reason,
                     it will be indicated by the exception raised.
     """
-
-    results = await trigger_dbt_cli_command.fn(
+    return trigger_dbt_cli_command.fn(
         command="snapshot",
         profiles_dir=profiles_dir,
         project_dir=project_dir,
@@ -694,19 +782,42 @@ async def run_dbt_snapshot(
         stream_output=stream_output,
     )
 
-    return results
 
-
-@sync_compatible
 @task
-async def run_dbt_seed(
-    profiles_dir: Optional[Union[Path, str]] = None,
-    project_dir: Optional[Union[Path, str]] = None,
+async def arun_dbt_seed(
+    profiles_dir: Path | str | None = None,
+    project_dir: Path | str | None = None,
     overwrite_profiles: bool = False,
-    dbt_cli_profile: Optional[DbtCliProfile] = None,
+    dbt_cli_profile: DbtCliProfile | None = None,
     create_summary_artifact: bool = False,
     summary_artifact_key: str = "dbt-seed-task-summary",
-    extra_command_args: Optional[List[str]] = None,
+    extra_command_args: list[str] | None = None,
+    stream_output: bool = True,
+):
+    """Async version of run_dbt_seed. See run_dbt_seed for full documentation."""
+    return await atrigger_dbt_cli_command.fn(
+        command="seed",
+        profiles_dir=profiles_dir,
+        project_dir=project_dir,
+        overwrite_profiles=overwrite_profiles,
+        dbt_cli_profile=dbt_cli_profile,
+        create_summary_artifact=create_summary_artifact,
+        summary_artifact_key=summary_artifact_key,
+        extra_command_args=extra_command_args,
+        stream_output=stream_output,
+    )
+
+
+@task
+@async_dispatch(arun_dbt_seed)
+def run_dbt_seed(
+    profiles_dir: Path | str | None = None,
+    project_dir: Path | str | None = None,
+    overwrite_profiles: bool = False,
+    dbt_cli_profile: DbtCliProfile | None = None,
+    create_summary_artifact: bool = False,
+    summary_artifact_key: str = "dbt-seed-task-summary",
+    extra_command_args: list[str] | None = None,
     stream_output: bool = True,
 ):
     """
@@ -737,27 +848,13 @@ async def run_dbt_seed(
             as it happens.
             Defaults to True.
 
-    Example:
-    ```python
-        from prefect import flow
-        from prefect_dbt.cli.tasks import dbt_seed_task
-
-        @flow
-        def dbt_test_flow():
-            dbt_seed_task(
-                project_dir="/Users/test/my_dbt_project_dir",
-                extra_command_args=["--fail-fast"]
-            )
-    ```
-
     Raises:
         ValueError: If required dbt_cli_profile is not provided
                     when needed for profile writing.
         RuntimeError: If the dbt build fails for any reason,
                     it will be indicated by the exception raised.
     """
-
-    results = await trigger_dbt_cli_command.fn(
+    return trigger_dbt_cli_command.fn(
         command="seed",
         profiles_dir=profiles_dir,
         project_dir=project_dir,
@@ -769,19 +866,42 @@ async def run_dbt_seed(
         stream_output=stream_output,
     )
 
-    return results
 
-
-@sync_compatible
 @task
-async def run_dbt_source_freshness(
-    profiles_dir: Optional[Union[Path, str]] = None,
-    project_dir: Optional[Union[Path, str]] = None,
+async def arun_dbt_source_freshness(
+    profiles_dir: Path | str | None = None,
+    project_dir: Path | str | None = None,
     overwrite_profiles: bool = False,
-    dbt_cli_profile: Optional[DbtCliProfile] = None,
+    dbt_cli_profile: DbtCliProfile | None = None,
     create_summary_artifact: bool = False,
     summary_artifact_key: str = "dbt-source-freshness-task-summary",
-    extra_command_args: Optional[List[str]] = None,
+    extra_command_args: list[str] | None = None,
+    stream_output: bool = True,
+):
+    """Async version of run_dbt_source_freshness. See run_dbt_source_freshness for full documentation."""
+    return await atrigger_dbt_cli_command.fn(
+        command="source freshness",
+        profiles_dir=profiles_dir,
+        project_dir=project_dir,
+        overwrite_profiles=overwrite_profiles,
+        dbt_cli_profile=dbt_cli_profile,
+        create_summary_artifact=create_summary_artifact,
+        summary_artifact_key=summary_artifact_key,
+        extra_command_args=extra_command_args,
+        stream_output=stream_output,
+    )
+
+
+@task
+@async_dispatch(arun_dbt_source_freshness)
+def run_dbt_source_freshness(
+    profiles_dir: Path | str | None = None,
+    project_dir: Path | str | None = None,
+    overwrite_profiles: bool = False,
+    dbt_cli_profile: DbtCliProfile | None = None,
+    create_summary_artifact: bool = False,
+    summary_artifact_key: str = "dbt-source-freshness-task-summary",
+    extra_command_args: list[str] | None = None,
     stream_output: bool = True,
 ):
     """
@@ -812,27 +932,13 @@ async def run_dbt_source_freshness(
             as it happens.
             Defaults to True.
 
-    Example:
-    ```python
-        from prefect import flow
-        from prefect_dbt.cli.commands import run_dbt_source_freshness
-
-        @flow
-        def dbt_test_flow():
-            run_dbt_source_freshness(
-                project_dir="/Users/test/my_dbt_project_dir",
-                extra_command_args=["--fail-fast"]
-            )
-    ```
-
     Raises:
         ValueError: If required dbt_cli_profile is not provided
                     when needed for profile writing.
         RuntimeError: If the dbt build fails for any reason,
                     it will be indicated by the exception raised.
     """
-
-    results = await trigger_dbt_cli_command.fn(
+    return trigger_dbt_cli_command.fn(
         command="source freshness",
         profiles_dir=profiles_dir,
         project_dir=project_dir,
@@ -843,8 +949,6 @@ async def run_dbt_source_freshness(
         extra_command_args=extra_command_args,
         stream_output=stream_output,
     )
-
-    return results
 
 
 def create_summary_markdown(run_results: dict[str, Any], command: str) -> str:
@@ -988,7 +1092,7 @@ def _create_unsuccessful_markdown(run_results: dict) -> str:
 
 
 def consolidate_run_results(results: dbtRunnerResult) -> dict:
-    run_results: Dict[str, List[str]] = {
+    run_results: dict[str, list[str]] = {
         "Success": [],
         "Fail": [],
         "Skipped": [],

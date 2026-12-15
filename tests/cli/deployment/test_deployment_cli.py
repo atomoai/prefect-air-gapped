@@ -1,3 +1,4 @@
+import itertools
 import json
 import sys
 from datetime import timedelta
@@ -5,7 +6,6 @@ from typing import Any
 from uuid import UUID
 
 import pytest
-from typer import Exit
 
 from prefect import flow
 from prefect.client.orchestration import PrefectClient
@@ -20,10 +20,12 @@ from prefect.settings import (
 from prefect.testing.cli import invoke_and_assert
 from prefect.utilities.asyncutils import run_sync_in_worker_thread
 
+pytestmark = pytest.mark.clear_db
+
 
 @pytest.fixture
 def interactive_console(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr("prefect.cli.deployment.is_interactive", lambda: True)
+    monkeypatch.setattr("prefect.cli._app.is_interactive", lambda: True)
 
     # `readchar` does not like the fake stdin provided by typer isolation so we provide
     # a version that does not require a fd to be attached
@@ -32,7 +34,7 @@ def interactive_console(monkeypatch: pytest.MonkeyPatch):
         position = sys.stdin.tell()
         if not sys.stdin.read():
             print("TEST ERROR: CLI is attempting to read input but stdin is empty.")
-            raise Exit(-2)
+            raise SystemExit(-2)
         else:
             sys.stdin.seek(position)
         return sys.stdin.read(1)
@@ -88,6 +90,18 @@ async def flojo_deployment(
     return await prefect_client.read_deployment(create_flojo_deployment)
 
 
+@pytest.fixture
+async def flojo_deployment_with_schedule_parameters(
+    flojo_deployment: DeploymentResponse, prefect_client: PrefectClient
+) -> DeploymentResponse:
+    await prefect_client.update_deployment_schedule(
+        flojo_deployment.id,
+        flojo_deployment.schedules[0].id,
+        parameters={"foo": "baz"},
+    )
+    return await prefect_client.read_deployment(flojo_deployment.id)
+
+
 def test_list_schedules(flojo_deployment: DeploymentResponse):
     create_commands = [
         "deployment",
@@ -121,10 +135,85 @@ def test_list_schedules(flojo_deployment: DeploymentResponse):
             str(flojo_deployment.schedules[0].id)[:8],
             "interval: 0:00:10.760000s",
             "cron: 5 4 * * *",
-            "rrule: RRULE:FREQ=HOURLY",
+            # `DeploymentScheduleCreate` prepends `DTSTART:...` to the rrule
+            # (#21362), so the literal `rrule: RRULE:...` line no longer
+            # appears as one substring; assert on the rrule body instead.
+            "RRULE:FREQ=HOURLY",
             "True",
         ],
         expected_output_does_not_contain="False",
+    )
+
+
+def test_list_schedules_with_json_output(flojo_deployment: DeploymentResponse):
+    create_commands = [
+        "deployment",
+        "schedule",
+        "create",
+        "rence-griffith/test-deployment",
+    ]
+
+    invoke_and_assert(
+        [
+            *create_commands,
+            "--cron",
+            "5 4 * * *",
+        ],
+        expected_code=0,
+    )
+
+    invoke_and_assert(
+        [
+            *create_commands,
+            "--rrule",
+            '{"rrule": "RRULE:FREQ=HOURLY"}',
+        ],
+        expected_code=0,
+    )
+
+    invoke_and_assert(
+        [
+            "deployment",
+            "schedule",
+            "ls",
+            "-o",
+            "json",
+            "rence-griffith/test-deployment",
+        ],
+        expected_code=0,
+        expected_output_contains=[
+            str(flojo_deployment.schedules[0].id)[:8],
+            "interval: 0:00:10.760000s",
+            "cron: 5 4 * * *",
+            # `DeploymentScheduleCreate` prepends `DTSTART:...` to the rrule
+            # (#21362), so assert on the rrule body rather than the full
+            # `rrule: RRULE:...` line.
+            "RRULE:FREQ=HOURLY",
+            "true",
+        ],
+        expected_output_does_not_contain="false",
+    )
+
+
+@pytest.mark.parametrize(
+    "command,extra_args",
+    [
+        (["inspect"], []),
+        (["schedule", "create"], ["--interval", "60"]),
+        (["schedule", "delete"], ["ccb86ed0-e824-4d8b-b825-880401320e41"]),
+        (["schedule", "pause"], ["ccb86ed0-e824-4d8b-b825-880401320e41"]),
+        (["schedule", "resume"], ["ccb86ed0-e824-4d8b-b825-880401320e41"]),
+        (["schedule", "ls"], []),
+        (["schedule", "clear"], []),
+    ],
+)
+def test_deployment_name_with_extra_slash(command: list[str], extra_args: list[str]):
+    invoke_and_assert(
+        ["deployment", *command, "rence-griffith/test-deployment/extra", *extra_args],
+        expected_code=1,
+        expected_output_contains=(
+            "Invalid deployment name. Expected '<flow-name>/<deployment-name>'"
+        ),
     )
 
 
@@ -582,6 +671,32 @@ class TestDeploymentSchedules:
             ],
             expected_output_contains=["'active': True"],
         )
+
+    def test_pausing_and_resuming_schedule_keeps_its_parameters(
+        self, flojo_deployment_with_schedule_parameters: DeploymentResponse
+    ):
+        schedule_id = str(flojo_deployment_with_schedule_parameters.schedules[0].id)
+
+        for command in ("pause", "resume"):
+            invoke_and_assert(
+                [
+                    "deployment",
+                    "schedule",
+                    command,
+                    "rence-griffith/test-deployment",
+                    schedule_id,
+                ],
+                expected_code=0,
+            )
+
+            invoke_and_assert(
+                [
+                    "deployment",
+                    "inspect",
+                    "rence-griffith/test-deployment",
+                ],
+                expected_output_contains=["'parameters': {'foo': 'baz'}"],
+            )
 
     @pytest.mark.usefixtures("create_flojo_deployment")
     def test_schedule_pause_deployment_not_found_raises(
@@ -1220,6 +1335,26 @@ class TestDeploymentRun:
             expected_output_contains="Failed to parse JSON for parameter 'x'",
         )
 
+    @pytest.mark.parametrize(
+        "option,display_name",
+        [("--param", "parameter"), ("--job-variable", "job variable")],
+    )
+    async def test_rejects_key_value_option_without_equals_sign(
+        self,
+        deployment_name: str,
+        prefect_client: PrefectClient,
+        option: str,
+        display_name: str,
+    ):
+        await run_sync_in_worker_thread(
+            invoke_and_assert,
+            ["deployment", "run", deployment_name, option, "name"],
+            expected_code=1,
+            expected_output_contains=f"Invalid {display_name} option 'name'",
+        )
+
+        assert await prefect_client.read_flow_runs() == []
+
     def test_validates_parameters_are_in_deployment_schema(
         self,
         deployment_name: str,
@@ -1376,6 +1511,26 @@ class TestDeploymentDelete:
             expected_code=0,
         )
 
+    def test_delete_deployment_by_id_not_found(self):
+        missing_deployment_id = "ccb86ed0-e824-4d8b-b825-880401320e41"
+        invoke_and_assert(
+            ["deployment", "delete", "--id", missing_deployment_id],
+            expected_code=1,
+            expected_output_contains=f"Deployment '{missing_deployment_id}' not found!",
+        )
+
+    @pytest.mark.parametrize(
+        "name", ["rence-griffith", "rence-griffith/test-deployment/extra"]
+    )
+    def test_delete_deployment_by_invalid_name(self, name: str):
+        invoke_and_assert(
+            ["deployment", "delete", name],
+            expected_code=1,
+            expected_output_contains=(
+                "Invalid deployment name. Expected '<flow-name>/<deployment-name>'"
+            ),
+        )
+
     @pytest.fixture
     async def setup_many_deployments(
         self,
@@ -1400,6 +1555,61 @@ class TestDeploymentDelete:
         deployments = await prefect_client.read_deployments()
         assert len(deployments) == 0
 
+    @pytest.fixture
+    def small_unstable_pages(self, monkeypatch: pytest.MonkeyPatch):
+        """Serve deployments two at a time, rotating the full ordering on every
+        request to mimic a server whose ordering of tied names is unstable."""
+        original_read_deployments = PrefectClient.read_deployments
+        calls = itertools.count()
+
+        async def read_deployments(
+            self: PrefectClient, *, offset: int = 0, **kwargs: Any
+        ):
+            rows = await original_read_deployments(self, **kwargs)
+            if rows:
+                shift = next(calls) % len(rows)
+                rows = rows[shift:] + rows[:shift]
+            return rows[offset : offset + 2]
+
+        monkeypatch.setattr(PrefectClient, "read_deployments", read_deployments)
+
+    @pytest.fixture
+    async def setup_tied_name_deployments(self, prefect_client: PrefectClient):
+        for i in range(5):
+
+            @flow(name=f"tied-flow-{i}")
+            def tied_flow():
+                pass
+
+            flow_id = await prefect_client.create_flow(tied_flow)
+            await prefect_client.create_deployment(flow_id=flow_id, name="daily")
+
+    @pytest.mark.usefixtures("setup_tied_name_deployments", "small_unstable_pages")
+    async def test_delete_all_deployments_across_pages(
+        self, prefect_client: PrefectClient
+    ):
+        await run_sync_in_worker_thread(
+            invoke_and_assert,
+            ["deployment", "delete", "--all"],
+            expected_code=0,
+            expected_output_contains="Deleted 5 deployments.",
+        )
+        assert await prefect_client.read_deployments() == []
+
+    @pytest.mark.usefixtures(
+        "setup_tied_name_deployments", "small_unstable_pages", "interactive_console"
+    )
+    def test_delete_all_deployments_confirmation_counts_all_pages(self):
+        invoke_and_assert(
+            ["deployment", "delete", "--all"],
+            expected_code=0,
+            user_input="y",
+            expected_output_contains=[
+                "Are you sure you want to delete all 5 deployments?",
+                "Deleted 5 deployments.",
+            ],
+        )
+
     @pytest.mark.usefixtures("setup_many_deployments", "interactive_console")
     def test_delete_all_deployments_needs_confirmation_with_interactive_console(
         self,
@@ -1420,4 +1630,77 @@ class TestDeploymentDelete:
             ["deployment", "delete", "--all", "test-deployment"],
             expected_code=1,
             expected_output_contains="Cannot provide a deployment name or id when deleting all deployments.",
+        )
+
+
+class TestDeploymentList:
+    @pytest.fixture
+    async def setup_many_deployments(
+        self,
+        prefect_client: PrefectClient,
+        flojo_deployment: DeploymentResponse,
+    ):
+        for i in range(3):
+            await prefect_client.create_deployment(
+                flow_id=flojo_deployment.flow_id,
+                name=f"test-deployment-{i}",
+            )
+
+    @pytest.mark.usefixtures("setup_many_deployments")
+    def test_list_deployments_output_json(self):
+        invoke_and_assert(
+            ["deployment", "ls", "-o", "json"],
+            expected_code=0,
+            expected_output_contains=[
+                "id",
+                "name",
+                "work_pool_name",
+                "version",
+                "flow_id",
+            ],
+        )
+
+    @pytest.fixture
+    async def deployment_with_multiline_description(
+        self, prefect_client: PrefectClient
+    ):
+        @flow
+        async def multiline_desc_flow():
+            pass
+
+        flow_id = await prefect_client.create_flow(multiline_desc_flow)
+        await prefect_client.create_deployment(
+            flow_id=flow_id,
+            name="multiline-test",
+            description="line one\nline two\nline three",
+        )
+
+    @pytest.mark.usefixtures("deployment_with_multiline_description")
+    def test_list_deployments_json_with_multiline_description(self):
+        """Regression test: console.print must not word-wrap JSON output,
+        which would insert literal newlines inside JSON string values and
+        produce invalid JSON."""
+        result = invoke_and_assert(
+            ["deployment", "ls", "-o", "json"],
+            expected_code=0,
+        )
+        parsed = json.loads(result.stdout.strip())
+        descriptions = [d["description"] for d in parsed if d.get("description")]
+        assert any("\n" in desc for desc in descriptions)
+
+    @pytest.mark.usefixtures("setup_many_deployments")
+    def test_list_deployments_by_created(self):
+        """Regression test for https://github.com/PrefectHQ/prefect/issues/21768"""
+        invoke_and_assert(
+            ["deployment", "ls", "--by-created"],
+            expected_code=0,
+            expected_output_contains="Deployments",
+        )
+
+    @pytest.mark.usefixtures("setup_many_deployments")
+    def test_list_deployments_output_is_not_json(self):
+        invoke_and_assert(
+            ["deployment", "ls", "-o", "xml"],
+            expected_code=1,
+            expected_output_contains="Only 'json' output format is supported.",
         )
